@@ -8,7 +8,7 @@ impl PlayDeck {
             return;
         };
         let focus = menu.focus;
-        let Some(game) = self.library.games.get(self.selected).cloned() else {
+        let Some(game) = self.lib.library().games.get(self.selected).cloned() else {
             self.context_menu = None;
             return;
         };
@@ -18,28 +18,31 @@ impl PlayDeck {
             egui::Order::Foreground,
             egui::Id::new("context_menu"),
         ));
-        painter.rect_filled(screen, CornerRadius::ZERO, alpha(Color32::BLACK, 150));
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Menu, 165);
 
         let card_w = 520.0_f32.min(screen.width() - 48.0);
         let item_h = 62.0;
-        let card_h = 132.0 + items.len() as f32 * (item_h + 8.0) + 24.0;
-        let card = Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h));
+        let card_h = 154.0 + items.len() as f32 * (item_h + 8.0) + 24.0;
+        let card = self.transition_rect(
+            ScreenKind::Menu,
+            Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h)),
+        );
         painter.rect_filled(
             card.translate(Vec2::new(0.0, 14.0)),
             CornerRadius::same(28),
             alpha(Color32::BLACK, 150),
         );
-        painter.rect_filled(card, CornerRadius::same(28), Color32::from_rgb(15, 19, 31));
+        painter.rect_filled(card, CornerRadius::same(28), self.theme.surface);
         painter.rect_stroke(
             card,
             CornerRadius::same(28),
-            Stroke::new(1.0_f32, alpha(INK, 52)),
+            Stroke::new(1.0_f32, alpha(self.theme.ink, 52)),
             egui::StrokeKind::Inside,
         );
         // Заголовок: название (ужимается) и источник.
         let mut shown_title = game.title.clone();
         while painter
-            .layout_no_wrap(shown_title.clone(), extrabold(28.0), INK)
+            .layout_no_wrap(shown_title.clone(), extrabold(28.0), self.theme.ink)
             .size()
             .x
             > card_w - 72.0
@@ -52,15 +55,51 @@ impl PlayDeck {
             Align2::LEFT_CENTER,
             shown_title,
             extrabold(28.0),
-            INK,
+            self.theme.ink,
         );
         painter.text(
             Pos2::new(card.left() + 36.0, card.top() + 82.0),
             Align2::LEFT_CENTER,
             source_label(self.lang(), &game.source),
             font(15.0),
-            MUTED,
+            self.theme.muted,
         );
+        // Полный путь запуска — видно, что именно откроется
+        // (безопасность запуска), плюс параметры запуска источника.
+        let detail = game
+            .target
+            .clone()
+            .or_else(|| game.launch_uri.clone())
+            .map(|target| match &game.extra.launch_options {
+                Some(options) => format!("{target}  {options}"),
+                None => target,
+            });
+        if let Some(detail) = detail {
+            let mut shown = detail;
+            while painter
+                .layout_no_wrap(shown.clone(), font(13.5), self.theme.muted)
+                .size()
+                .x
+                > card_w - 72.0
+                && shown.chars().count() > 8
+            {
+                // Ужимаем середину пути, начало и имя файла важнее.
+                let chars: Vec<char> = shown.chars().collect();
+                let keep = chars.len() / 2;
+                shown = format!(
+                    "{}…{}",
+                    chars[..keep / 2].iter().collect::<String>(),
+                    chars[chars.len() - keep / 2..].iter().collect::<String>()
+                );
+            }
+            painter.text(
+                Pos2::new(card.left() + 36.0, card.top() + 104.0),
+                Align2::LEFT_CENTER,
+                shown,
+                font(13.5),
+                alpha(self.theme.muted, 200),
+            );
+        }
 
         let mut activate: Option<ContextItem> = None;
         for (i, item) in items.iter().enumerate() {
@@ -81,7 +120,7 @@ impl PlayDeck {
             let btn = Rect::from_min_size(
                 Pos2::new(
                     card.left() + 28.0,
-                    card.top() + 112.0 + i as f32 * (item_h + 8.0),
+                    card.top() + 134.0 + i as f32 * (item_h + 8.0),
                 ),
                 Vec2::new(card_w - 56.0, item_h),
             );
@@ -94,7 +133,7 @@ impl PlayDeck {
                     .unwrap_or(false);
                 (hovered, hovered && input.pointer.primary_clicked())
             });
-            if hovered && self.mouse_moved {
+            if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
                 if let Some(menu) = &mut self.context_menu {
                     menu.focus = i;
                 }
@@ -103,7 +142,7 @@ impl PlayDeck {
                 painter.rect_stroke(
                     btn.expand(3.0),
                     CornerRadius::same(19),
-                    Stroke::new(2.5_f32, INK),
+                    Stroke::new(2.5_f32, self.theme.ink),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -111,9 +150,9 @@ impl PlayDeck {
                 btn,
                 CornerRadius::same(16),
                 if focused {
-                    Color32::WHITE
+                    self.theme.focus_fill
                 } else {
-                    alpha(INK, 24)
+                    alpha(self.theme.ink, 24)
                 },
             );
             let glyph = match item {
@@ -125,11 +164,11 @@ impl PlayDeck {
                 ContextItem::Remove => "×",
             };
             let text_color = if focused {
-                Color32::from_rgb(8, 11, 18)
+                self.theme.on_focus
             } else if *item == ContextItem::Remove {
-                Color32::from_rgb(255, 130, 130)
+                self.theme.danger
             } else {
-                INK
+                self.theme.ink
             };
             painter.text(
                 Pos2::new(btn.left() + 30.0, btn.center().y),
@@ -137,7 +176,7 @@ impl PlayDeck {
                 glyph,
                 semibold(19.0),
                 if *item == ContextItem::Favorite && game.favorite {
-                    Color32::from_rgb(255, 201, 64)
+                    self.theme.warning
                 } else {
                     text_color
                 },
@@ -155,9 +194,10 @@ impl PlayDeck {
                     Pos2::new(btn.right() - 36.0, btn.center().y),
                     14.0,
                     self.pads.kind,
-                    bound_button(&self.settings, "confirm"),
+                    bound_button(self.lib.settings(), "confirm"),
                     "Enter",
                     true,
+                    self.theme,
                 );
             }
             if clicked {
@@ -186,7 +226,7 @@ impl PlayDeck {
         let layout = self.kb_layout(layout_ru);
         let is_search = mode == KbMode::Search;
         let results = if is_search {
-            search_indices(&self.library.games, &buffer)
+            search_indices(&self.lib.library().games, &buffer)
         } else {
             Vec::new()
         };
@@ -195,44 +235,49 @@ impl PlayDeck {
             egui::Order::Foreground,
             egui::Id::new("keyboard"),
         ));
-        painter.rect_filled(screen, CornerRadius::ZERO, alpha(Color32::BLACK, 172));
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Search, 190);
 
         let card_w = 980.0_f32.min(screen.width() - 64.0);
         let card_h = (if is_search { 760.0_f32 } else { 580.0 }).min(screen.height() - 48.0);
-        let card = Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h));
+        let card = self.transition_rect(
+            ScreenKind::Search,
+            Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h)),
+        );
         painter.rect_filled(
             card.translate(Vec2::new(0.0, 14.0)),
             CornerRadius::same(28),
             alpha(Color32::BLACK, 150),
         );
-        painter.rect_filled(card, CornerRadius::same(28), Color32::from_rgb(15, 19, 31));
+        painter.rect_filled(card, CornerRadius::same(28), self.theme.surface);
         painter.rect_stroke(
             card,
             CornerRadius::same(28),
-            Stroke::new(1.0_f32, alpha(INK, 52)),
+            Stroke::new(1.0_f32, alpha(self.theme.ink, 52)),
             egui::StrokeKind::Inside,
         );
         painter.text(
             Pos2::new(card.left() + 40.0, card.top() + 44.0),
             Align2::LEFT_CENTER,
-            if is_search {
-                self.t("search_title")
-            } else {
-                self.t("rename_title")
+            match &mode {
+                KbMode::Search => self.t("search_title"),
+                KbMode::Rename(_) => self.t("rename_title"),
+                KbMode::NewProfile => self.t("new_profile"),
+                KbMode::ProfileRename(_) => self.t("profile_name"),
+                KbMode::SettingsSearch => self.t("settings_search"),
             },
             extrabold(30.0),
-            INK,
+            self.theme.ink,
         );
         // Поле ввода с курсором.
         let field = Rect::from_min_size(
             Pos2::new(card.left() + 40.0, card.top() + 76.0),
             Vec2::new(card_w - 80.0, 58.0),
         );
-        painter.rect_filled(field, CornerRadius::same(16), alpha(INK, 18));
+        painter.rect_filled(field, CornerRadius::same(16), alpha(self.theme.ink, 18));
         painter.rect_stroke(
             field,
             CornerRadius::same(16),
-            Stroke::new(1.5_f32, alpha(ACCENT, 200)),
+            Stroke::new(1.5_f32, alpha(self.theme.accent, 200)),
             egui::StrokeKind::Inside,
         );
         let shown = if buffer.is_empty() {
@@ -246,7 +291,11 @@ impl PlayDeck {
             Align2::LEFT_CENTER,
             shown,
             semibold(22.0),
-            if buffer.is_empty() { MUTED } else { INK },
+            if buffer.is_empty() {
+                self.theme.muted
+            } else {
+                self.theme.ink
+            },
         );
 
         // Клавиши.
@@ -282,7 +331,7 @@ impl PlayDeck {
                         .unwrap_or(false);
                     (hovered, hovered && input.pointer.primary_clicked())
                 });
-                if hovered && self.mouse_moved {
+                if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
                     if let Some(kb) = &mut self.keyboard {
                         kb.focus_row = row_idx;
                         kb.focus_col = col_idx;
@@ -296,7 +345,7 @@ impl PlayDeck {
                     painter.rect_stroke(
                         btn.expand(3.0),
                         CornerRadius::same(15),
-                        Stroke::new(2.5_f32, INK),
+                        Stroke::new(2.5_f32, self.theme.ink),
                         egui::StrokeKind::Outside,
                     );
                 }
@@ -306,7 +355,7 @@ impl PlayDeck {
                     if focused {
                         Color32::WHITE
                     } else {
-                        alpha(INK, 24)
+                        alpha(self.theme.ink, 24)
                     },
                 );
                 painter.text(
@@ -315,9 +364,9 @@ impl PlayDeck {
                     label,
                     semibold(if is_actions { 16.5 } else { 21.0 }),
                     if focused {
-                        Color32::from_rgb(8, 11, 18)
+                        self.theme.on_focus
                     } else {
-                        INK
+                        self.theme.ink
                     },
                 );
             }
@@ -340,7 +389,7 @@ impl PlayDeck {
                 Align2::LEFT_CENTER,
                 self.t("row_search"),
                 extrabold(19.0),
-                INK,
+                self.theme.ink,
             );
             if results.is_empty() {
                 painter.text(
@@ -348,7 +397,7 @@ impl PlayDeck {
                     Align2::LEFT_CENTER,
                     self.t("search_empty"),
                     font(17.0),
-                    MUTED,
+                    self.theme.muted,
                 );
             } else {
                 let card_w_r = 104.0;
@@ -368,7 +417,7 @@ impl PlayDeck {
                     );
                     let focused = in_results && result_focus == slot;
                     let (game_id, cover, title) = {
-                        let game = &self.library.games[game_idx];
+                        let game = &self.lib.library().games[game_idx];
                         (game.id.clone(), game.cover.clone(), game.title.clone())
                     };
                     let tex = self.texture_for(&game_id, cover.as_ref());
@@ -377,31 +426,15 @@ impl PlayDeck {
                             draw_rounded_image(&painter, rect_r, 12.0, &tex, Color32::WHITE)
                         }
                         None => {
-                            let (deep, glow, _) = palette_for(&title);
-                            painter.rect_filled(
-                                rect_r,
-                                CornerRadius::same(12),
-                                mix(glow, deep, 0.4),
-                            );
-                            painter.text(
-                                rect_r.center(),
-                                Align2::CENTER_CENTER,
-                                title
-                                    .chars()
-                                    .next()
-                                    .unwrap_or('▶')
-                                    .to_uppercase()
-                                    .to_string(),
-                                extrabold(44.0),
-                                INK,
-                            );
+                            let game = self.lib.library().games[game_idx].clone();
+                            self.draw_cover_placeholder(&painter, rect_r, &game, false);
                         }
                     }
                     if focused {
                         painter.rect_stroke(
                             rect_r.expand(3.0),
                             CornerRadius::same(15),
-                            Stroke::new(2.5_f32, INK),
+                            Stroke::new(2.5_f32, self.theme.ink),
                             egui::StrokeKind::Outside,
                         );
                     }
@@ -411,7 +444,7 @@ impl PlayDeck {
                         Align2::LEFT_CENTER,
                         truncate(&title, 12),
                         semibold(11.5),
-                        INK,
+                        self.theme.ink,
                     );
                     let (hovered, clicked) = ctx.input(|input| {
                         let hovered = input
@@ -421,7 +454,7 @@ impl PlayDeck {
                             .unwrap_or(false);
                         (hovered, hovered && input.pointer.primary_clicked())
                     });
-                    if hovered && self.mouse_moved {
+                    if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
                         if let Some(kb) = &mut self.keyboard {
                             kb.in_results = true;
                             kb.result_focus = slot;
@@ -456,11 +489,12 @@ impl PlayDeck {
                 Pos2::new(x + bw / 2.0, hint_y),
                 12.0,
                 self.pads.kind,
-                bound_button(&self.settings, action),
+                bound_button(self.lib.settings(), action),
                 key,
+                self.theme,
             );
             let label_w = painter
-                .layout_no_wrap(label.to_string(), font(14.0), MUTED)
+                .layout_no_wrap(label.to_string(), font(14.0), self.theme.muted)
                 .size()
                 .x;
             painter.text(
@@ -468,7 +502,7 @@ impl PlayDeck {
                 Align2::LEFT_CENTER,
                 label,
                 font(14.0),
-                MUTED,
+                self.theme.muted,
             );
             x += bw + 8.0 + label_w + 28.0;
         }
