@@ -12,7 +12,7 @@
 #
 # В CI не запускается (workflow не трогаем): локально перед
 # релизом или через `cargo test -- --ignored snapshot_screens`.
-# Результат: target/snapshots/*.png; ключевые кадры v0.4 также
+# Результат: target/snapshots/*.png; ключевые кадры v0.5 также
 # копируются в docs/ (docs/*.png в .gitignore).
 set -u
 cd "$(dirname "$0")/.."
@@ -55,7 +55,7 @@ cat > "$FIXTURE/config/PlayDeck/profiles.json" <<'JSON'
         ],
         "hidden_ids": []
       },
-      "settings": {"version": 2, "fullscreen": false, "boot_animation": false,
+      "settings": {"version": 3, "fullscreen": false, "boot_animation": false,
                    "sound": false, "vibration": false, "language": "ru",
                    "onboarded": true}
     },
@@ -65,7 +65,7 @@ cat > "$FIXTURE/config/PlayDeck/profiles.json" <<'JSON'
       "color_index": 3,
       "created_unix": 1700001000,
       "library": {"games": [], "hidden_ids": []},
-      "settings": {"version": 2, "fullscreen": false, "boot_animation": false,
+      "settings": {"version": 3, "fullscreen": false, "boot_animation": false,
                    "sound": false, "vibration": false, "language": "ru",
                    "onboarded": true}
     }
@@ -135,10 +135,10 @@ shoot search PLAYDECK_OPEN_SEARCH=1 PLAYDECK_SEARCH_QUERY=dota
 shoot context PLAYDECK_OPEN_CONTEXT=1
 shoot power PLAYDECK_OPEN_POWER=1
 
-# Ключевые кадры v0.4 — в docs/ для просмотра (в .gitignore).
+# Ключевые кадры v0.5 — в docs/ для просмотра (в .gitignore).
 mkdir -p docs
-for name in profiles onboarding settings game uninstall light; do
-    [ -f "$OUT/$name.png" ] && cp "$OUT/$name.png" "docs/v0.4-$name.png"
+for name in library profiles onboarding settings settings-appearance diagnostics game uninstall light search context power; do
+    [ -f "$OUT/$name.png" ] && cp "$OUT/$name.png" "docs/v0.5-$name.png"
 done
 
 if [ "$fail" -eq 0 ]; then

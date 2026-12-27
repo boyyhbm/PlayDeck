@@ -3,11 +3,15 @@
 //! Тёмная тема — основная «приставочная», светлая — полноценная
 //! альтернатива, «авто» выбирает по местному времени (светлая
 //! днём 07:00–19:00, тёмная ночью). Акцент выбирается из палитры
-//! и применяется к фокусу, прогрессу, бейджам и свечению.
-//! Типографическая шкала — здесь же, чтобы размеры не плодились
-//! магическими числами по экранам.
+//! и применяется к фокусу, прогрессу, бейджам и свечению: фон и
+//! поверхности слегка подмешивают акцент, поэтому смена акцента
+//! перекрашивает всю сцену, а не только логотип. Светлая тема —
+//! не инверсия тёмной: мягкий холодный фон, почти белые панели,
+//! тени вместо свечения, тёмный текст с запасом контраста.
+//! Типографическая шкала, радиусы и сетка контента — здесь же,
+//! чтобы размеры не плодились магическими числами по экранам.
 
-use eframe::egui::Color32;
+use eframe::egui::{Color32, CornerRadius};
 
 /// Режим темы из настроек.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,18 +66,18 @@ impl ThemeMode {
     }
 }
 
-/// Акцентные цвета: (код, RGB для тёмной темы, RGB для светлой).
-/// Светлые варианты темнее — контраст на белом фоне.
 /// Акцент: (код, RGB для тёмной темы, RGB для светлой).
+/// Светлые варианты темнее — контраст на белом фоне не ниже
+/// ~4.5:1, чтобы акцент годился и для мелкого текста.
 pub type AccentDef = (&'static str, (u8, u8, u8), (u8, u8, u8));
 
 pub const ACCENTS: [AccentDef; 6] = [
     ("blue", (64, 156, 255), (0, 102, 204)),
     ("violet", (176, 110, 255), (124, 58, 237)),
-    ("teal", (52, 224, 196), (0, 138, 122)),
-    ("orange", (255, 140, 66), (214, 90, 0)),
+    ("teal", (52, 224, 196), (0, 120, 106)),
+    ("orange", (255, 140, 66), (196, 80, 0)),
     ("pink", (255, 92, 168), (214, 0, 110)),
-    ("green", (96, 220, 110), (22, 140, 52)),
+    ("green", (96, 220, 110), (18, 122, 46)),
 ];
 
 pub fn accent_index(code: &str) -> usize {
@@ -87,12 +91,17 @@ pub fn accent_code(index: usize) -> &'static str {
     ACCENTS[index % ACCENTS.len()].0
 }
 
+fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.0, b.0), l(a.1, b.1), l(a.2, b.2))
+}
+
 /// Полная палитра одного кадра. `Copy`: кладётся в приложение и
 /// обновляется раз в кадр (авто-тема и акцент применяются сразу).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub light: bool,
-    /// Фон окна за артом.
+    /// Фон окна за артом (с лёгкой примесью акцента).
     pub bg: Color32,
     /// Поверхность панелей/диалогов.
     pub surface: Color32,
@@ -104,13 +113,22 @@ pub struct Theme {
     pub muted: Color32,
     /// Акцент пользователя.
     pub accent: Color32,
-    /// Текст поверх акцента/белой кнопки фокуса.
+    /// Полупрозрачная заливка акцентом: пилюли счётчиков,
+    /// гало фокуса, активные подложки.
+    pub accent_soft: Color32,
+    /// Текст/глиф поверх акцента. На тёмной теме акценты яркие,
+    /// поэтому поверх них тёмный текст (белый даёт <3:1).
     pub on_accent: Color32,
     /// Заливка сфокусированной кнопки (белая на тёмной, тёмная на светлой).
     pub focus_fill: Color32,
     pub on_focus: Color32,
     /// Затемнение/осветление фона под оверлеями.
     pub scrim: Color32,
+    /// Волосяная обводка панелей/чипов (альфа уже в цвете).
+    pub border: Color32,
+    /// Цвет мягкой тени панелей и карточек (альфа уже в цвете):
+    /// чёрная на тёмной теме, холодная сине-серая на светлой.
+    pub shadow: Color32,
     pub danger: Color32,
     pub success: Color32,
     pub warning: Color32,
@@ -120,37 +138,49 @@ impl Theme {
     pub fn resolve(mode: ThemeMode, accent: &str, hour: u32) -> Theme {
         let (_, dark_accent, light_accent) = ACCENTS[accent_index(accent)];
         if mode.is_light(hour) {
-            let (r, g, b) = light_accent;
+            let a = light_accent;
             Theme {
                 light: true,
-                bg: Color32::from_rgb(238, 240, 246),
-                surface: Color32::from_rgb(250, 251, 253),
-                surface2: Color32::from_rgb(232, 235, 243),
-                ink: Color32::from_rgb(16, 20, 32),
-                muted: Color32::from_rgb(84, 94, 116),
-                accent: Color32::from_rgb(r, g, b),
+                // Мягкий холодный фон с примесью акцента: сцена
+                // розовеет/зеленеет вместе с выбором пользователя,
+                // но не спорит с белыми панелями поверх.
+                bg: mix_rgb((234, 237, 245), a, 0.06),
+                surface: Color32::from_rgb(252, 253, 255),
+                surface2: mix_rgb((237, 240, 248), a, 0.07),
+                ink: Color32::from_rgb(18, 22, 36),
+                muted: Color32::from_rgb(82, 92, 114),
+                accent: Color32::from_rgb(a.0, a.1, a.2),
+                accent_soft: Color32::from_rgba_unmultiplied(a.0, a.1, a.2, 34),
                 on_accent: Color32::WHITE,
-                focus_fill: Color32::from_rgb(16, 20, 32),
+                focus_fill: Color32::from_rgb(18, 22, 36),
                 on_focus: Color32::WHITE,
-                scrim: Color32::from_rgb(226, 230, 240),
-                danger: Color32::from_rgb(200, 30, 45),
-                success: Color32::from_rgb(18, 138, 72),
-                warning: Color32::from_rgb(178, 106, 0),
+                scrim: Color32::from_rgb(230, 234, 243),
+                border: Color32::from_rgba_unmultiplied(18, 22, 36, 38),
+                shadow: Color32::from_rgba_unmultiplied(32, 40, 68, 74),
+                danger: Color32::from_rgb(196, 28, 44),
+                success: Color32::from_rgb(16, 128, 66),
+                warning: Color32::from_rgb(172, 100, 0),
             }
         } else {
-            let (r, g, b) = dark_accent;
+            let a = dark_accent;
             Theme {
                 light: false,
-                bg: Color32::from_rgb(7, 9, 15),
-                surface: Color32::from_rgb(15, 19, 31),
-                surface2: Color32::from_rgb(26, 34, 56),
+                // Глубокий фон и поверхности подмешивают акцент:
+                // розовый акцент делает сцену розовой, а не только
+                // красит логотип и кольцо фокуса.
+                bg: mix_rgb((7, 9, 15), a, 0.08),
+                surface: mix_rgb((15, 19, 31), a, 0.06),
+                surface2: mix_rgb((26, 34, 56), a, 0.09),
                 ink: Color32::from_rgb(246, 248, 253),
                 muted: Color32::from_rgb(196, 204, 222),
-                accent: Color32::from_rgb(r, g, b),
-                on_accent: Color32::WHITE,
+                accent: Color32::from_rgb(a.0, a.1, a.2),
+                accent_soft: Color32::from_rgba_unmultiplied(a.0, a.1, a.2, 46),
+                on_accent: Color32::from_rgb(8, 11, 18),
                 focus_fill: Color32::WHITE,
                 on_focus: Color32::from_rgb(8, 11, 18),
                 scrim: Color32::BLACK,
+                border: Color32::from_rgba_unmultiplied(246, 248, 253, 46),
+                shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 150),
                 danger: Color32::from_rgb(255, 110, 110),
                 success: Color32::from_rgb(96, 220, 140),
                 warning: Color32::from_rgb(255, 201, 64),
@@ -161,14 +191,15 @@ impl Theme {
     /// Альфа затемнения поверх кадра фона по его средней яркости
     /// (0..=1): яркий кадр затемняется сильнее, чтобы белый текст
     /// читался; тёмный — слабее, чтобы арт не умирал. В светлой
-    /// теме наоборот осветляем под тёмный текст.
+    /// теме наоборот осветляем под тёмный текст, но вуаль тоньше:
+    /// арт на светлой теме не должен выцветать в молоко.
     pub fn backdrop_shade_alpha(&self, brightness: f32) -> u8 {
         let b = brightness.clamp(0.0, 1.0);
         if self.light {
             // Чем темнее кадр, тем сильнее светлая вуаль.
-            (90.0 + (1.0 - b) * 130.0) as u8
+            (64.0 + (1.0 - b) * 112.0) as u8
         } else {
-            (70.0 + b * 150.0) as u8
+            (58.0 + b * 142.0) as u8
         }
     }
 }
@@ -189,6 +220,46 @@ pub mod type_scale {
     pub const MICRO: f32 = 12.5;
 }
 
+/// Система радиусов: одна шкала на весь интерфейс вместо
+/// случайных 16/17/22/29/30 по экранам. Пилюля — половина высоты
+/// элемента (см. `pill`), а не магическое число.
+pub mod radius {
+    use super::CornerRadius;
+
+    /// Карточки игр в рядах и поиске.
+    pub const CARD: f32 = 18.0;
+    /// Крупная обложка экрана игры.
+    pub const CARD_LARGE: f32 = 24.0;
+    /// Панели: подсказки, настройки, hero-подложки.
+    pub const PANEL: f32 = 28.0;
+    /// Диалоги и экранные клавиатуры (для экранов диалогов).
+    #[allow(dead_code)]
+    pub const DIALOG: f32 = 32.0;
+    /// Чипы, бейджи, мелкие подложки под текстом.
+    pub const CHIP: f32 = 16.0;
+
+    pub fn corner(r: f32) -> CornerRadius {
+        CornerRadius::same(r.clamp(0.0, 255.0) as u8)
+    }
+
+    /// Радиус пилюли высотой `height`.
+    pub fn pill(height: f32) -> CornerRadius {
+        corner(height / 2.0)
+    }
+}
+
+/// Сетка контента: на ultrawide интерфейс не растягивается и не
+/// прижимается влево, а живёт в центрированной колонке с
+/// симметричными полями; фон при этом остаётся на весь экран.
+pub mod layout {
+    /// Максимальная ширина колонки контента (логические точки).
+    pub const CONTENT_MAX_W: f32 = 1840.0;
+    /// Боковое поле на широком экране.
+    pub const GUTTER: f32 = 64.0;
+    /// Боковое поле на узком экране.
+    pub const GUTTER_NARROW: f32 = 40.0;
+}
+
 /// Относительная яркость RGB (WCAG), 0..=1.
 pub fn luminance(r: u8, g: u8, b: u8) -> f32 {
     let f = |v: u8| {
@@ -205,6 +276,12 @@ pub fn luminance(r: u8, g: u8, b: u8) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let la = luminance(a.r(), a.g(), a.b());
+        let lb = luminance(b.r(), b.g(), b.b());
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
 
     #[test]
     fn auto_theme_follows_time_of_day() {
@@ -234,6 +311,19 @@ mod tests {
     }
 
     #[test]
+    fn accent_tints_the_scene_not_only_the_logo() {
+        // Фон и поверхности следуют за акцентом в обеих темах.
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let blue = Theme::resolve(mode, "blue", 12);
+            let pink = Theme::resolve(mode, "pink", 12);
+            assert_ne!(blue.bg, pink.bg, "фон не следует за акцентом: {mode:?}");
+            assert_ne!(blue.surface2, pink.surface2);
+            let soft_r = pink.accent_soft.to_srgba_unmultiplied()[0] as i16;
+            assert!((soft_r - pink.accent.r() as i16).abs() <= 8);
+        }
+    }
+
+    #[test]
     fn shade_alpha_reacts_to_frame_brightness() {
         let dark = Theme::resolve(ThemeMode::Dark, "blue", 0);
         // Яркий кадр затемняется сильнее тёмного.
@@ -252,10 +342,34 @@ mod tests {
     fn ink_contrasts_with_surface_in_both_themes() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let th = Theme::resolve(mode, "blue", 12);
-            let ink = luminance(th.ink.r(), th.ink.g(), th.ink.b());
-            let surface = luminance(th.surface.r(), th.surface.g(), th.surface.b());
-            let ratio = (ink.max(surface) + 0.05) / (ink.min(surface) + 0.05);
+            let ratio = contrast(th.ink, th.surface);
             assert!(ratio > 7.0, "контраст текста {ratio} для {mode:?}");
+            // Вторичный текст — не ниже WCAG AA для обычного текста.
+            let muted = contrast(th.muted, th.surface);
+            assert!(muted > 4.5, "контраст muted {muted} для {mode:?}");
         }
+    }
+
+    #[test]
+    fn every_accent_is_legible_in_both_themes() {
+        for (code, _, _) in ACCENTS {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let th = Theme::resolve(mode, code, 12);
+                // Акцент как текст/иконка на фоне — крупный/UI порог.
+                let on_bg = contrast(th.accent, th.bg);
+                assert!(on_bg > 3.0, "{code} на фоне {mode:?}: {on_bg}");
+                // Текст поверх акцентной заливки.
+                let on_accent = contrast(th.on_accent, th.accent);
+                assert!(on_accent > 4.5, "{code} on_accent {mode:?}: {on_accent}");
+            }
+        }
+    }
+
+    #[test]
+    fn radius_scale_is_ordered() {
+        const { assert!(radius::CHIP < radius::CARD) };
+        const { assert!(radius::CARD < radius::CARD_LARGE) };
+        const { assert!(radius::CARD_LARGE < radius::PANEL) };
+        const { assert!(radius::PANEL < radius::DIALOG) };
     }
 }
