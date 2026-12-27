@@ -2,6 +2,10 @@ use super::*;
 
 impl PlayDeck {
     pub(super) fn open_dialog(&mut self, dialog: Dialog) {
+        // Родительский контроль: удаление игры — только после PIN.
+        if matches!(dialog, Dialog::Remove) && !self.parental_gate() {
+            return;
+        }
         self.dialog = Some(dialog);
         self.dialog_yes = false; // безопасный выбор по умолчанию — «Нет»/«Отмена»
         let origin = self.screen_rect.center();
@@ -17,7 +21,9 @@ impl PlayDeck {
                 self.feedback(UiSound::Enter);
             }
             Err(error) => {
-                self.toast_error(self.tf("uninstall_plan_error", &[("error", &error)]));
+                crate::log::error(format!("план удаления: {error}"));
+                let text = localize_error(self.lang(), &error, "toast_generic_error");
+                self.toast_error(self.tf("uninstall_plan_error", &[("error", &text)]));
                 self.feedback_error();
             }
         }
@@ -39,14 +45,17 @@ impl PlayDeck {
             self.uninstalling = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
-            self.toast_error(self.tf("uninstall_failed", &[("errors", &errors.join("; "))]));
+            crate::log::error(format!("удаление: {}", errors.join("; ")));
+            let text = localize_error(self.lang(), &errors.join("; "), "toast_generic_error");
+            self.toast_error(self.tf("uninstall_failed", &[("errors", &text)]));
             self.feedback_error();
         }
     }
 
     pub(super) fn power_off(&mut self, ctx: &egui::Context) {
         self.save_settings_now();
-        let _ = self.lib.save(); // ошибка уже залогирована
+        // Выход — save_sync, debounce не должен потерять данные.
+        let _ = self.lib.save_sync();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -56,6 +65,7 @@ impl PlayDeck {
     pub(super) fn settings_rows_for(&self, section: SettingsSection) -> Vec<SettingsRow> {
         match section {
             SettingsSection::General => vec![
+                SettingsRow::Hub,
                 SettingsRow::Profile,
                 SettingsRow::Fullscreen,
                 SettingsRow::Monitor,
@@ -87,6 +97,9 @@ impl PlayDeck {
                 SettingsRow::Accent,
                 SettingsRow::UiScale,
                 SettingsRow::ReduceMotion,
+                SettingsRow::Screensaver,
+                SettingsRow::HighContrast,
+                SettingsRow::HoldMode,
                 SettingsRow::Language,
                 SettingsRow::Sound,
                 SettingsRow::Volume,
@@ -149,10 +162,14 @@ impl PlayDeck {
             SettingsRow::BootAnimation => "desc_boot",
             SettingsRow::Shortcuts => "desc_shortcuts",
             SettingsRow::Onboarding => "desc_onboarding",
+            SettingsRow::Hub => "desc_hub",
+            SettingsRow::Screensaver => "desc_screensaver",
             SettingsRow::Theme => "desc_theme",
             SettingsRow::Accent => "desc_accent",
             SettingsRow::UiScale => "desc_ui_scale",
             SettingsRow::ReduceMotion => "desc_reduce_motion",
+            SettingsRow::HighContrast => "desc_high_contrast",
+            SettingsRow::HoldMode => "desc_hold_mode",
             SettingsRow::Language => "desc_language",
             SettingsRow::Sound => "desc_sound",
             SettingsRow::Volume => "desc_volume",
@@ -196,6 +213,8 @@ impl PlayDeck {
                 | SettingsRow::Accent
                 | SettingsRow::UiScale
                 | SettingsRow::ReduceMotion
+                | SettingsRow::HighContrast
+                | SettingsRow::HoldMode
                 | SettingsRow::Language
                 | SettingsRow::Sound
                 | SettingsRow::Volume
@@ -205,7 +224,47 @@ impl PlayDeck {
                 | SettingsRow::InvertStickX
                 | SettingsRow::InvertStickY
                 | SettingsRow::CacheLimit
+                | SettingsRow::Screensaver
         )
+    }
+
+    /// Значение пункта уже на левом крае: ← отсюда ведёт в
+    /// разделы, а не меняет значение впустую. Циклические
+    /// пункты (тема/акцент/язык/монитор) левого края не имеют —
+    /// ← всегда меняет значение, в разделы — по B.
+    pub(super) fn settings_row_at_left_edge(&self, row: SettingsRow) -> bool {
+        let settings = self.lib.settings();
+        match row {
+            SettingsRow::Fullscreen => !settings.fullscreen,
+            SettingsRow::Autostart => !settings.autostart,
+            SettingsRow::Kiosk => !settings.kiosk,
+            SettingsRow::BootAnimation => !settings.boot_animation,
+            SettingsRow::ReduceMotion => !settings.reduce_motion,
+            SettingsRow::HighContrast => !settings.high_contrast,
+            SettingsRow::Sound => !settings.sound,
+            SettingsRow::Vibration => !settings.vibration,
+            SettingsRow::Ambient => !settings.ambient,
+            SettingsRow::InvertStickX => !settings.invert_stick_x,
+            SettingsRow::InvertStickY => !settings.invert_stick_y,
+            SettingsRow::UiScale => settings.ui_scale <= 0.801,
+            SettingsRow::Volume => settings.sound_volume <= 0.001,
+            SettingsRow::HoldMode => settings.hold_mode == "hold",
+            SettingsRow::RepeatSpeed => self.repeat_preset_index() == 0,
+            SettingsRow::CacheLimit => settings.art_cache_limit_mb == 256,
+            SettingsRow::Screensaver => settings.screensaver_minutes == 0,
+            _ => false,
+        }
+    }
+
+    fn cycle_hold_mode(&mut self, delta: isize) {
+        const MODES: [&str; 3] = ["hold", "double", "confirm"];
+        let current = MODES
+            .iter()
+            .position(|mode| *mode == self.lib.settings().hold_mode)
+            .unwrap_or(0);
+        let next = (current as isize + delta).clamp(0, MODES.len() as isize - 1) as usize;
+        self.lib.settings_mut().hold_mode = MODES[next].to_string();
+        self.save_settings_now();
     }
 
     pub(super) fn switch_settings_section(&mut self, delta: isize) {
@@ -233,6 +292,10 @@ impl PlayDeck {
     }
 
     pub(super) fn open_settings(&mut self) {
+        // Родительский контроль: настройки — только после PIN.
+        if !self.parental_gate() {
+            return;
+        }
         self.monitors = install::list_monitors();
         self.cache_size_bytes = crate::cache::art_cache_size();
         self.show_settings = true;
@@ -264,7 +327,8 @@ impl PlayDeck {
             }
             Err(e) => {
                 crate::log::error(format!("автозапуск: {e}"));
-                self.toast_error(self.tf("autostart_error", &[("error", &e)]));
+                let text = localize_error(self.lang(), &e, "toast_generic_error");
+                self.toast_error(self.tf("autostart_error", &[("error", &text)]));
             }
         }
     }
@@ -340,7 +404,7 @@ impl PlayDeck {
                 self.save_settings_now();
             }
             SettingsRow::UiScale => {
-                const STEPS: [f32; 6] = [0.85, 0.92, 1.0, 1.08, 1.16, 1.25];
+                const STEPS: [f32; 8] = [0.85, 0.92, 1.0, 1.08, 1.16, 1.25, 1.35, 1.5];
                 let next = STEPS
                     .iter()
                     .find(|&&step| step > self.lib.settings().ui_scale + 0.001)
@@ -353,6 +417,12 @@ impl PlayDeck {
                 self.lib.settings_mut().reduce_motion = !self.lib.settings().reduce_motion;
                 self.save_settings_now();
             }
+            SettingsRow::HighContrast => {
+                self.lib.settings_mut().high_contrast = !self.lib.settings().high_contrast;
+                self.save_settings_now();
+                self.refresh_theme();
+            }
+            SettingsRow::HoldMode => self.cycle_hold_mode(1),
             SettingsRow::Language => {
                 let lang = self.lang().toggled();
                 self.lib.settings_mut().language = lang.code().to_string();
@@ -375,8 +445,14 @@ impl PlayDeck {
                 }
             }
             SettingsRow::Shortcuts => match install::install_now() {
-                Ok(msg) => self.toast(self.t(&msg).to_string()),
-                Err(e) => self.toast_error(self.t(&e).to_string()),
+                Ok(msg) => {
+                    let text = localize_error(self.lang(), &msg, "toast_self_install_done");
+                    self.toast(text);
+                }
+                Err(e) => {
+                    crate::log::error(format!("ярлыки: {e}"));
+                    self.toast_backend_error(&e);
+                }
             },
             SettingsRow::Unhide => {
                 let n = self.lib.unhide_all();
@@ -407,8 +483,11 @@ impl PlayDeck {
                 self.pads.last_pressed = None;
             }
             SettingsRow::Vibrate => match self.pads.vibrate() {
-                Ok(msg) => self.toast(self.t(&msg).to_string()),
-                Err(e) => self.toast_error(self.t(&e).to_string()),
+                Ok(msg) => {
+                    let text = localize_error(self.lang(), &msg, "toast_generic_error");
+                    self.toast(text);
+                }
+                Err(e) => self.toast_backend_error(&e),
             },
             SettingsRow::RepeatSpeed => self.cycle_repeat_speed(1),
             SettingsRow::InvertStickX => {
@@ -421,23 +500,18 @@ impl PlayDeck {
             }
             SettingsRow::CacheLimit => self.cycle_cache_limit(1),
             SettingsRow::ClearCache => {
-                let report = crate::cache::clear_art_cache(
-                    self.lib.library(),
-                    self.selected_id().as_deref(),
-                );
-                self.cache_size_bytes = crate::cache::art_cache_size();
-                self.toast(self.tf(
-                    "toast_cache_cleared",
-                    &[(
-                        "size",
-                        &format_size_or_empty(self.lang(), report.freed_bytes),
-                    )],
-                ));
-                crate::log::info(format!(
-                    "кэш арта очищен вручную: единиц {}, освобождено {}",
-                    report.removed_units,
-                    format_size_or_empty(self.lang(), report.freed_bytes)
-                ));
+                if self.cache_clear_rx.is_some() {
+                    self.toast(self.t("toast_cache_clearing"));
+                } else {
+                    // Очистка в фоне: UI не замирает на удалении
+                    // тысяч файлов; результат применит update
+                    // (apply_cache_clear + сброс текстур/фонов).
+                    self.cache_clear_rx = Some(crate::cache::clear_art_cache_async(
+                        self.lib.library_clone(),
+                        self.selected_id(),
+                    ));
+                    self.toast(self.t("toast_cache_clearing"));
+                }
             }
             SettingsRow::UpdateCheck => self.queue_update_check(true),
             SettingsRow::SelfUpdate => match self.updates.self_update_state() {
@@ -490,7 +564,8 @@ impl PlayDeck {
                     crate::log::warn(format!("папка данных {}: {e}", dir.display()));
                 }
                 if let Err(e) = crate::launch::open_path(&dir) {
-                    self.toast_error(self.t(&e).to_string());
+                    crate::log::warn(format!("папка данных: {e}"));
+                    self.toast_backend_error(&e);
                     self.feedback_error();
                 }
             }
@@ -509,13 +584,27 @@ impl PlayDeck {
                     });
                 if let Err(e) = crate::launch::open_url(&url) {
                     crate::log::warn(format!("страница релизов {url}: {e}"));
-                    self.toast_error(self.tf("toast_open_failed", &[("error", self.t(&e))]));
+                    let text = localize_error(self.lang(), &e, "toast_generic_error");
+                    self.toast_error(self.tf("toast_open_failed", &[("error", &text)]));
                     self.feedback_error();
                 }
             }
             SettingsRow::Power => {
                 self.close_settings();
-                self.open_dialog(Dialog::Power);
+                self.open_power_menu();
+            }
+            SettingsRow::Hub => {
+                self.close_settings();
+                self.open_hub(HubSection::Collections);
+            }
+            SettingsRow::Screensaver => {
+                const STEPS: [u32; 8] = [0, 1, 3, 5, 10, 15, 30, 60];
+                let current = STEPS
+                    .iter()
+                    .position(|s| *s == self.lib.settings().screensaver_minutes)
+                    .unwrap_or(3);
+                self.lib.settings_mut().screensaver_minutes = STEPS[(current + 1) % STEPS.len()];
+                self.save_settings_now();
             }
             SettingsRow::Close => self.close_settings(),
         }
@@ -527,8 +616,42 @@ impl PlayDeck {
         }
     }
 
-    pub(super) fn adjust_settings_row(&mut self, row: SettingsRow, dir: Nav, ctx: &egui::Context) {
+    /// Изменить значение пункта ←/→. `false` — значение уже на
+    /// краю в эту сторону (UI покажет упор).
+    pub(super) fn adjust_settings_row(
+        &mut self,
+        row: SettingsRow,
+        dir: Nav,
+        ctx: &egui::Context,
+    ) -> bool {
         let on = dir == Nav::Right;
+        let before = format!(
+            "{:?}",
+            (
+                self.lib.settings().ui_scale,
+                self.lib.settings().sound_volume,
+                self.lib.settings().hold_mode.clone(),
+                self.lib.settings().fullscreen,
+                self.lib.settings().theme_mode.clone(),
+                self.lib.settings().accent.clone(),
+                self.lib.settings().language.clone(),
+                self.lib.settings().monitor_index,
+                self.lib.settings().art_cache_limit_mb,
+                self.lib.settings().repeat_delay_ms,
+            )
+        );
+        let bool_before = (
+            self.lib.settings().boot_animation,
+            self.lib.settings().autostart,
+            self.lib.settings().kiosk,
+            self.lib.settings().reduce_motion,
+            self.lib.settings().high_contrast,
+            self.lib.settings().sound,
+            self.lib.settings().vibration,
+            self.lib.settings().ambient,
+            self.lib.settings().invert_stick_x,
+            self.lib.settings().invert_stick_y,
+        );
         match row {
             SettingsRow::Fullscreen if self.lib.settings().fullscreen != on => {
                 self.toggle_fullscreen(ctx)
@@ -545,6 +668,12 @@ impl PlayDeck {
                 self.lib.settings_mut().reduce_motion = on;
                 self.save_settings_now();
             }
+            SettingsRow::HighContrast if self.lib.settings().high_contrast != on => {
+                self.lib.settings_mut().high_contrast = on;
+                self.save_settings_now();
+                self.refresh_theme();
+            }
+            SettingsRow::HoldMode => self.cycle_hold_mode(if on { 1 } else { -1 }),
             SettingsRow::Sound if self.lib.settings().sound != on => {
                 self.lib.settings_mut().sound = on;
                 self.save_settings_now();
@@ -556,7 +685,7 @@ impl PlayDeck {
             SettingsRow::UiScale => {
                 let delta = if on { 0.04 } else { -0.04 };
                 self.lib.settings_mut().ui_scale =
-                    (self.lib.settings().ui_scale + delta).clamp(0.8, 1.3);
+                    (self.lib.settings().ui_scale + delta).clamp(0.8, 1.5);
                 self.save_settings_now();
             }
             SettingsRow::Monitor => {
@@ -594,8 +723,47 @@ impl PlayDeck {
                 self.lib.settings_mut().invert_stick_y = on;
                 self.save_settings_now();
             }
+            SettingsRow::Screensaver => {
+                const STEPS: [u32; 8] = [0, 1, 3, 5, 10, 15, 30, 60];
+                let current = STEPS
+                    .iter()
+                    .position(|s| *s == self.lib.settings().screensaver_minutes)
+                    .unwrap_or(3);
+                let next =
+                    (current as isize + if on { 1 } else { -1 }).clamp(0, STEPS.len() as isize - 1);
+                self.lib.settings_mut().screensaver_minutes = STEPS[next as usize];
+                self.save_settings_now();
+            }
             _ => {}
         }
+        let after = format!(
+            "{:?}",
+            (
+                self.lib.settings().ui_scale,
+                self.lib.settings().sound_volume,
+                self.lib.settings().hold_mode.clone(),
+                self.lib.settings().fullscreen,
+                self.lib.settings().theme_mode.clone(),
+                self.lib.settings().accent.clone(),
+                self.lib.settings().language.clone(),
+                self.lib.settings().monitor_index,
+                self.lib.settings().art_cache_limit_mb,
+                self.lib.settings().repeat_delay_ms,
+            )
+        );
+        let bool_after = (
+            self.lib.settings().boot_animation,
+            self.lib.settings().autostart,
+            self.lib.settings().kiosk,
+            self.lib.settings().reduce_motion,
+            self.lib.settings().high_contrast,
+            self.lib.settings().sound,
+            self.lib.settings().vibration,
+            self.lib.settings().ambient,
+            self.lib.settings().invert_stick_x,
+            self.lib.settings().invert_stick_y,
+        );
+        before != after || bool_before != bool_after
     }
 
     /// Пресеты скорости повтора: (задержка мс, интервал мс, ключ подписи).
