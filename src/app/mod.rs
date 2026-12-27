@@ -11,7 +11,7 @@ use crate::launch::{
 };
 use crate::model::{now_unix, Game, Source};
 use crate::profiles::{avatar_color, initials};
-use crate::rows::{build_rows, moved_col, remembered_col, search_indices, Row, RowKind};
+use crate::rows::{moved_col, remembered_col, search_indices, AllSort, Row, RowKind};
 use crate::sound::{self, UiSound};
 use crate::tasks::TaskPool;
 use chrono::{Datelike, Timelike};
@@ -20,7 +20,7 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Vec2,
 };
 use gilrs::Button;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -186,8 +186,60 @@ struct HeroCache {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FocusZone {
     Library,
-    /// Верхняя панель: 0 — поиск, 1 — профиль, 2 — настройки, 3 — питание.
+    /// Верхняя панель: 0 — поиск, 1 — все игры, 2 — профиль,
+    /// 3 — настройки, 4 — питание.
     TopBar,
+    /// Баннер состояния с кнопкой «повторить» (ошибка скана/сеть).
+    Banner,
+    /// Нижняя панель действий: все игры / + игра / + браузерная.
+    Actions,
+}
+
+/// Экран «Все игры»: сетка с сортировкой и фильтром по источнику.
+/// Индексы кэшируются и пересчитываются при открытии, смене
+/// сортировки/фильтра и изменении библиотеки (library_revision).
+struct AllGames {
+    focus: usize,
+    sort: AllSort,
+    source: Option<Source>,
+    /// Фильтр коллекции (id) и тега поверх источника (v0.6).
+    collection: Option<String>,
+    tag: Option<String>,
+    cols: usize,
+    indices: Vec<usize>,
+    revision: u64,
+    scroll: f32,
+}
+
+/// Текстура в очереди загрузки в VRAM: бюджет загрузок на кадр
+/// не даёт пачке готовых обложек/фонов уронить кадр.
+enum PendingTexture {
+    Cover {
+        game_id: String,
+        image: egui::ColorImage,
+    },
+    Backdrop {
+        game_id: String,
+        frames: VecDeque<crate::images::ProcessedFrame>,
+        loaded_frames: Vec<TextureHandle>,
+        loaded_blurred: Vec<TextureHandle>,
+        brightness: Vec<f32>,
+        description: Option<String>,
+        genres: Vec<String>,
+    },
+}
+
+/// Пружина фокуса карточки: значение + скорость, overshoot при
+/// входе в фокус. Чистая функция — покрыта тестом.
+fn spring_step(value: f32, velocity: f32, target: f32, dt: f32) -> (f32, f32) {
+    // Жёсткость/демпфирование: лёгкий overshoot (~8%) и
+    // успокоение за ~0.35 с при 60 fps.
+    let stiffness = 220.0;
+    let damping = 18.0;
+    let dt = dt.clamp(0.0, 0.05);
+    let accel = (target - value) * stiffness - velocity * damping;
+    let velocity = velocity + accel * dt;
+    (value + velocity * dt, velocity)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -209,22 +261,93 @@ enum Dialog {
     /// Полное удаление PlayDeck и всех данных: план показан в
     /// диалоге, подтверждение — удержанием (защита от случайного).
     Uninstall,
+    /// Общее подтверждение продуктовых действий (удаление
+    /// коллекции, steam://uninstall, восстановление сейвов,
+    /// импорт профиля, питание ПК).
+    Confirm {
+        title: String,
+        subtitle: String,
+        action: ConfirmAction,
+    },
 }
 
-/// Наблюдение за игрой, запущенной через лаунчер источника
-/// (Epic/Steam/ярлык): ищем её процесс по exe и считаем время
-/// в игре так же, как для локальных игр (см. proc_watch).
-struct DetachedWatch {
+/// Действие после подтверждения в Dialog::Confirm.
+#[derive(Clone, PartialEq, Eq)]
+enum ConfirmAction {
+    DeleteCollection(String),
+    DeleteTag(String),
+    SteamUninstall(u32),
+    RestoreSave(String),
+    ImportProfile(std::path::PathBuf),
+    Power(crate::system_ctl::PowerAction),
+    DeleteApp(String),
+}
+
+/// Разделы хаба «Ещё» (v0.6 продукт).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HubSection {
+    Collections,
+    Apps,
+    Stats,
+    Gallery,
+    Wishlist,
+    Notifications,
+    Storage,
+    System,
+}
+
+impl HubSection {
+    const ALL: [HubSection; 8] = [
+        HubSection::Collections,
+        HubSection::Apps,
+        HubSection::Stats,
+        HubSection::Gallery,
+        HubSection::Wishlist,
+        HubSection::Notifications,
+        HubSection::Storage,
+        HubSection::System,
+    ];
+
+    fn title_key(self) -> &'static str {
+        match self {
+            HubSection::Collections => "hub_collections",
+            HubSection::Apps => "hub_apps",
+            HubSection::Stats => "hub_stats",
+            HubSection::Gallery => "hub_gallery",
+            HubSection::Wishlist => "hub_wishlist",
+            HubSection::Notifications => "hub_notifications",
+            HubSection::Storage => "hub_storage",
+            HubSection::System => "hub_system",
+        }
+    }
+}
+
+/// Экран хаба: раздел слева, список справа, галерея — сетка.
+struct Hub {
+    section: HubSection,
+    focus_sections: bool,
+    focus: usize,
+    scroll: f32,
+    /// Галерея: кэш списка скриншотов при открытии раздела.
+    gallery: Vec<crate::gallery::Screenshot>,
+    gallery_loaded: bool,
+    /// Просмотр скриншота целиком (индекс в gallery).
+    gallery_view: Option<usize>,
+    gallery_tex: Option<(String, TextureHandle)>,
+    gallery_thumbs: HashMap<String, TextureHandle>,
+}
+
+/// Меню питания ПК: список действий + таймер выключения.
+struct PowerMenu {
+    focus: usize,
+    /// Выбранный таймер в минутах (0 — нет) до подтверждения.
+    timer_minutes: u32,
+}
+
+/// Выбор коллекции для игры из контекстного меню.
+struct CollectionPicker {
     game_id: String,
-    title: String,
-    target: String,
-    launched_at: Instant,
-    /// Pid найденного процесса игры и момент его обнаружения.
-    pid: Option<u32>,
-    found_at: Option<Instant>,
-    /// Pid, уже существовавшие до запуска (чужая копия игры).
-    preexisting_pids: Vec<u32>,
-    last_poll: Instant,
+    focus: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -288,6 +411,8 @@ enum SettingsRow {
     Unhide,
     UiScale,
     ReduceMotion,
+    HighContrast,
+    HoldMode,
     Language,
     Sound,
     Vibration,
@@ -312,6 +437,8 @@ enum SettingsRow {
     Volume,
     Ambient,
     Onboarding,
+    Hub,
+    Screensaver,
     Rescan,
     AddGame,
     AddBrowser,
@@ -325,6 +452,11 @@ enum SettingsRow {
 enum ContextItem {
     Play,
     Favorite,
+    Collection,
+    Tag,
+    Wishlist,
+    PinApp,
+    SaveBackup,
     Rename,
     Cover,
     Folder,
@@ -346,6 +478,14 @@ enum KbMode {
     ProfileRename(String),
     /// Поиск по настройкам.
     SettingsSearch,
+    NewCollection,
+    RenameCollection(String),
+    AddTag(String),
+    WishlistAppId,
+    AppUrl,
+    ParentalPin,
+    ParentalUnlock,
+    DiscordAppId,
 }
 
 /// Экранная клавиатура: поиск и переименование с геймпада.
@@ -395,6 +535,7 @@ enum InputKind {
 /// Экраны с переходами открытия (слайд/фейд/масштаб от точки вызова).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScreenKind {
+    AllGames,
     Settings,
     Search,
     Menu,
@@ -402,6 +543,8 @@ enum ScreenKind {
     Profiles,
     Onboarding,
     Dialog,
+    Hub,
+    Power,
 }
 
 /// Переход открытия экрана: прогресс 0..1 за ~260 мс, панель
@@ -423,6 +566,8 @@ struct Onboarding {
 struct GameScreen {
     game_id: String,
     focus: usize,
+    /// Детали достижений из локальных файлов Steam при открытии.
+    achievements: Vec<crate::steam::AchievementDetail>,
 }
 
 /// Приложение: UI-состояние и оркестрация сервисов.
@@ -451,7 +596,9 @@ pub struct PlayDeck {
     row_cols: HashMap<String, usize>,
     row_scrolls: HashMap<String, f32>,
     rows_scroll: f32,
-    card_anim: HashMap<String, f32>,
+    /// Пружины фокуса карточек: ключ "row_id:game_id" ->
+    /// (значение, скорость). Чистится по видимым рядам.
+    card_anim: HashMap<String, (f32, f32)>,
     context_menu: Option<ContextMenu>,
     keyboard: Option<KeyboardState>,
     /// Открыт экран выбора профиля «кто играет?».
@@ -480,7 +627,10 @@ pub struct PlayDeck {
     form_title: String,
     form_url: String,
     last_click: Option<(usize, Instant)>,
-    running: Option<(String, std::process::Child, Instant)>,
+    /// Наблюдатели запущенных игр: несколько одновременно,
+    /// время засчитывается профилю запустившего.
+    child_watcher: crate::proc_watch::ChildWatcher,
+    detached_watcher: crate::proc_watch::DetachedWatcher,
     launch_guard: LaunchGuard,
     started: Instant,
     last_input: Instant,
@@ -518,8 +668,6 @@ pub struct PlayDeck {
     last_frame_at: Instant,
     /// Последняя проверка запроса фокуса/геометрии.
     last_window_check: Instant,
-    /// Игра, запущенная через лаунчер, за процессом которой следим.
-    detached_watch: Option<DetachedWatch>,
     /// Размер кэша арта для настроек (считается при открытии).
     cache_size_bytes: u64,
     /// Тема текущего кадра (обновляется в update).
@@ -555,13 +703,80 @@ pub struct PlayDeck {
     uninstalling: bool,
     /// Последний размер экрана (точки вызова переходов).
     screen_rect: Rect,
+    /// Экран «Все игры» поверх библиотеки.
+    all_games: Option<AllGames>,
+    /// Фокус нижней панели действий (FocusZone::Actions).
+    actions_focus: usize,
+    /// Визуальный упор в край навигации: (dx, dy, когда).
+    edge_bump: Option<(f32, f32, Instant)>,
+    /// Кнопки геймпада прошлого кадра (edge-детект Confirm/Y/RB).
+    prev_pad_pressed: HashSet<Button>,
+    /// Последнее нажатие Confirm (двойное нажатие вместо удержания).
+    last_confirm_press: Option<Instant>,
+    /// Первое нажатие подтверждения удаления в режиме "double".
+    uninstall_confirm_armed: Option<Instant>,
+    /// Ревизия библиотеки для кэшей поиска/«Всех игр».
+    library_revision: u64,
+    /// Кэш результатов поиска: (запрос, ревизия, индексы).
+    search_cache: Option<(String, u64, Vec<usize>)>,
+    /// Последняя раскладка поиска (по вводу пользователя).
+    last_search_layout_ru: Option<bool>,
+    /// Кэш темы: (режим, акцент, час, высокий контраст, системная).
+    theme_cache_key: Option<(String, String, u32, bool, Option<bool>)>,
+    /// Кэш системной темы Windows (реестр не читаем каждый кадр).
+    system_light_cache: Option<(Instant, Option<bool>)>,
+    /// Идущая фоновая очистка кэша арта.
+    cache_clear_rx: Option<std::sync::mpsc::Receiver<crate::cache::PruneReport>>,
+    /// Поколение кэша арта, уже учтённое UI (cache::cache_epoch).
+    cache_epoch_seen: u64,
+    /// Очередь загрузки текстур в VRAM (бюджет на кадр).
+    texture_queue: VecDeque<PendingTexture>,
+    /// Частичный скан: тихий статус в баннере (не ошибка).
+    partial_scan: bool,
+    /// Хаб «Ещё» поверх библиотеки (v0.6 продукт).
+    hub: Option<Hub>,
+    /// Меню питания ПК.
+    power_menu: Option<PowerMenu>,
+    /// Выбор коллекции из контекстного меню игры.
+    collection_picker: Option<CollectionPicker>,
+    /// Режим покоя активен (часы + слайдшоу арта).
+    screensaver_active: bool,
+    screensaver_since: Option<Instant>,
+    /// Родительский PIN уже введён в этой сессии.
+    parental_unlocked: bool,
+    /// Начало сессии для лимита времени (сброс после PIN).
+    session_started: Instant,
+    session_warned: bool,
+    session_blocked_notified: bool,
+    /// Телефон-пульт LAN, если включён.
+    remote_server: Option<crate::remote::RemoteServer>,
+    /// Результаты фонового обновления вишлиста/Epic.
+    store_rx: Option<std::sync::mpsc::Receiver<StoreUpdate>>,
+    /// Стартовое обновление магазина тихое: без тостов.
+    store_quiet: bool,
+    /// Снимки достижений до запуска игры: game_id -> детали.
+    achievement_snapshots: HashMap<String, Vec<crate::steam::AchievementDetail>>,
+    /// Текстура своего фона библиотеки из галереи.
+    custom_backdrop_tex: Option<(String, TextureHandle)>,
 }
 
+/// Итог фонового обновления магазина (вишлист + Epic).
+struct StoreUpdate {
+    wishlist: Vec<crate::model::WishlistItem>,
+    epic: Option<Vec<crate::model::EpicFreeGame>>,
+    errors: usize,
+}
+
+mod all_games;
 mod boot;
 mod core;
 mod dialogs;
 mod draw;
 mod game_screen;
+mod hub;
+mod hub_actions;
+mod hub_draw;
+mod hub_items;
 mod library;
 mod nav;
 mod onboarding;
@@ -571,6 +786,8 @@ mod scenario_tests;
 mod search;
 mod services;
 mod settings;
+mod settings_labels;
+mod settings_modes;
 mod settings_ui;
 mod transitions;
 mod update;
@@ -602,6 +819,25 @@ mod scale_tests {
         // Экстремальные значения не ломают раскладку.
         assert!(auto_ui_scale(200.0, 1.0) >= 0.5);
         assert!(auto_ui_scale(8000.0, 1.3) <= 2.6);
+        // Доступность: пользовательский масштаб до 150%.
+        assert!((auto_ui_scale(1080.0, 1.5) - 1.5).abs() < 0.001);
+    }
+}
+
+#[cfg(test)]
+mod spring_tests {
+    use super::spring_step;
+
+    #[test]
+    fn focus_spring_overshoots_and_settles() {
+        let (mut value, mut velocity) = (0.0, 0.0);
+        let mut peak = 0.0f32;
+        for _ in 0..120 {
+            (value, velocity) = spring_step(value, velocity, 1.0, 1.0 / 60.0);
+            peak = peak.max(value);
+        }
+        assert!(peak > 1.02, "overshoot ожидается, пик {peak}");
+        assert!((value - 1.0).abs() < 0.01, "успокоилась на {value}");
     }
 }
 
