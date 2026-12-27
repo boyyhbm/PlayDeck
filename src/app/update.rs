@@ -260,12 +260,9 @@ impl eframe::App for PlayDeck {
                 self.pending_monitor_frames = Some(frames - 1);
             }
         }
-        // Курсор исчезает после бездействия всегда (не только в
-        // киоске): приставке курсор на экране не нужен. Движение
-        // мыши возвращает его мгновенно.
-        if self.last_mouse_move.elapsed() > Duration::from_millis(3500) {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
-        }
+        // Курсор прячется в конце кадра (после всей отрисовки):
+        // set_cursor_icon в начале перекрывался виджетами под
+        // курсором, и при старте он был виден по центру экрана.
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let focused = ctx.input(|i| i.focused);
         ctx.request_repaint_after(self.repaint_interval(focused));
@@ -282,10 +279,12 @@ impl eframe::App for PlayDeck {
             self.last_mouse_pos = pointer_pos;
         }
         if self.mouse_moved {
+            self.mouse_seen = true;
             self.last_mouse_move = Instant::now();
             self.last_input_kind = InputKind::Mouse;
         }
         if ctx.input(|i| i.pointer.any_click()) {
+            self.mouse_seen = true;
             self.last_input_kind = InputKind::Mouse;
             self.last_mouse_move = Instant::now();
         }
@@ -416,7 +415,8 @@ impl eframe::App for PlayDeck {
                 None => {
                     self.offline = true;
                     if manual {
-                        self.toast(self.t("toast_update_failed"));
+                        crate::log::warn("проверка обновлений не удалась (сеть/GitHub)");
+                        self.toast_error(self.t("toast_update_failed"));
                         self.feedback_error();
                     }
                 }
@@ -441,7 +441,8 @@ impl eframe::App for PlayDeck {
                 }
                 Err(e) => {
                     crate::log::error(format!("самообновление: {e}"));
-                    self.toast(e);
+                    self.toast_error(e);
+                    self.feedback_error();
                 }
             }
         }
@@ -469,9 +470,8 @@ impl eframe::App for PlayDeck {
                     .collect()
             })
             .unwrap_or_else(|| vec![self.selected]);
-        for (pos, game_idx) in neighbor_indices.iter().enumerate() {
+        for game_idx in neighbor_indices.iter() {
             let priority = *game_idx == self.selected;
-            let _ = pos;
             {
                 if let Some(game) = self.lib.library().games.get(*game_idx) {
                     if game.source == Source::Steam {
@@ -740,12 +740,28 @@ impl eframe::App for PlayDeck {
         if self.onboarding.is_some() {
             self.draw_onboarding(ctx);
         }
+        // Тост-статус: после настроек/поиска/онбординга (ошибки
+        // там видны), но до диалогов и boot — поверх них не висит.
+        if self.dialog.is_none() && !self.boot_active() {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("playdeck_toast"),
+            ));
+            self.draw_toast(&painter, ctx.screen_rect());
+        }
         if let Some(dialog) = self.dialog.clone() {
             self.draw_dialog(ctx, dialog);
         }
         self.draw_close_veil(ctx);
         if self.boot_active() {
             self.draw_boot(ctx);
+        }
+        // Курсор: скрыт при старте до первого реального движения
+        // мыши (mouse_seen), дальше — обычное скрытие после 3.5 с
+        // бездействия; движение возвращает его в том же кадре.
+        // Ставится последним, чтобы виджеты не перекрыли иконку.
+        if !self.mouse_seen || self.last_mouse_move.elapsed() > Duration::from_millis(3500) {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
         }
     }
 }

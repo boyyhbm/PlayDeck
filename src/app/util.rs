@@ -21,17 +21,61 @@ pub(super) fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+// --- Человеческие числа -----------------------------------------------------
+//
+// Склонения живут здесь, а не в i18n-таблице: у русского три формы,
+// одной строкой-шаблоном их не выразить. Английские формы рядом.
+
+/// Русская форма слова при числе: 1 час, 3 часа, 5 часов, 21 час.
+pub(super) fn plural_ru(n: u64, one: &str, few: &str, many: &str) -> String {
+    let word = match (n % 10, n % 100) {
+        (1, 11) => many,
+        (1, _) => one,
+        (2..=4, 12..=14) => many,
+        (2..=4, _) => few,
+        _ => many,
+    };
+    format!("{n} {word}")
+}
+
+fn plural_en(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("{n} {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// «722 часа», «1 час», EN "722 hours" / "1 hour" — без десятичных.
+pub(super) fn format_hours_count(lang: Lang, hours: u64) -> String {
+    match lang {
+        Lang::Ru => plural_ru(hours, "час", "часа", "часов"),
+        Lang::En => plural_en(hours, "hour", "hours"),
+    }
+}
+
+/// Часы из f64 (статистика профиля): округляем до целых, без «722.2».
+pub(super) fn format_hours_value(lang: Lang, hours: f64) -> String {
+    format_hours_count(lang, hours.max(0.0).round() as u64)
+}
+
+/// Время в игре: «100 часов», «2 часа 15 мин», «45 мин».
+/// Минуты при сотнях часов не показываем — это шум.
 pub(super) fn format_playtime(lang: Lang, secs: u64) -> String {
     let hours = secs / 3600;
     let minutes = (secs % 3600) / 60;
-    if hours > 0 {
-        format!(
-            "{hours} {} {minutes} {}",
-            tr(lang, "hours_short"),
-            tr(lang, "minutes_short")
-        )
-    } else {
-        format!("{minutes} {}", tr(lang, "minutes_short"))
+    if hours == 0 {
+        return match lang {
+            Lang::Ru => format!("{minutes} мин"),
+            Lang::En => format!("{minutes} min"),
+        };
+    }
+    if minutes == 0 || hours >= 100 {
+        return format_hours_count(lang, hours);
+    }
+    match lang {
+        Lang::Ru => format!("{} {minutes} мин", format_hours_count(lang, hours)),
+        Lang::En => format!("{} {minutes} min", format_hours_count(lang, hours)),
     }
 }
 
@@ -39,34 +83,131 @@ pub(super) fn format_last_played(lang: Lang, last: i64) -> String {
     format_last_played_at(lang, last, now_unix())
 }
 
-/// «Последний раз играли» по-человечески: только что, минуты,
-/// часы, сегодня/вчера, дни с правильным склонением, недели, месяцы.
+/// «Последний раз играли» по-человечески: только что, минуты и
+/// часы со склонением, сегодня/вчера, дни, недели, месяцы и годы
+/// («3 года назад», а не «37 мес. назад»).
 pub(super) fn format_last_played_at(lang: Lang, last: i64, now: i64) -> String {
-    let secs = (now - last).max(0);
+    let secs = (now - last).max(0) as u64;
     let minutes = secs / 60;
     let hours = secs / 3600;
     let days = secs / 86_400;
+    // «{n} <форма> назад» / "{n} <form> ago"; для 1 — «год назад» /
+    // "a year ago" без цифры, так говорят по-человечески.
+    let ago = |n: u64, ru: (&str, &str, &str), en: &str, ru_one: &str, en_one: &str| -> String {
+        match (lang, n) {
+            (Lang::Ru, 1) => format!("{ru_one} назад"),
+            (Lang::Ru, _) => format!("{} назад", plural_ru(n, ru.0, ru.1, ru.2)),
+            (Lang::En, 1) => format!("a {en_one} ago"),
+            (Lang::En, _) => format!("{n} {en} ago"),
+        }
+    };
     match (minutes, hours, days) {
         (0, _, _) => tr(lang, "just_now").into(),
-        (m, 0, _) => trf(lang, "minutes_ago", &[("n", &m.to_string())]),
-        (_, h, 0) if h < 12 => trf(lang, "hours_ago", &[("n", &h.to_string())]),
+        (m, 0, _) => ago(
+            m,
+            ("минуту", "минуты", "минут"),
+            "minutes",
+            "минуту",
+            "minute",
+        ),
+        (_, h, 0) if h < 12 => ago(h, ("час", "часа", "часов"), "hours", "час", "hour"),
         (_, _, 0) => tr(lang, "today").into(),
         (_, _, 1) => tr(lang, "yesterday").into(),
-        (_, _, d) if d < 7 => {
-            // Склонение: 2 дня, 5 дней (RU), days (EN).
-            if lang == Lang::Ru {
-                let word = match d {
-                    2..=4 => "дня назад",
-                    _ => "дней назад",
-                };
-                format!("{d} {word}")
+        (_, _, d) if d < 7 => ago(d, ("день", "дня", "дней"), "days", "день", "day"),
+        (_, _, d) if d < 30 => ago(
+            d / 7,
+            ("неделю", "недели", "недель"),
+            "weeks",
+            "неделю",
+            "week",
+        ),
+        (_, _, d) => {
+            let months = (d / 30).max(1);
+            if months >= 12 {
+                ago(months / 12, ("год", "года", "лет"), "years", "год", "year")
             } else {
-                format!("{d} {}", tr(lang, "days_ago"))
+                ago(
+                    months,
+                    ("месяц", "месяца", "месяцев"),
+                    "months",
+                    "месяц",
+                    "month",
+                )
             }
         }
-        (_, _, d) if d < 30 => trf(lang, "weeks_ago", &[("n", &(d / 7).to_string())]),
-        (_, _, d) => format!("{} {}", d / 30, tr(lang, "months_ago")),
     }
+}
+
+/// Доля 0..=1 процентами: «18%» вместо «0.18».
+pub(super) fn format_percent(value: f32) -> String {
+    format!("{}%", (value.clamp(0.0, 1.0) * 100.0).round() as i32)
+}
+
+/// Положение стика по-человечески: в покое (внутри мёртвой зоны)
+/// «в центре», иначе стрелки с процентами вместо «X +0.00 · Y +0.00».
+pub(super) fn format_stick(lang: Lang, value: (f32, f32), deadzone: f32) -> String {
+    let magnitude = (value.0 * value.0 + value.1 * value.1).sqrt();
+    if magnitude <= deadzone.max(0.02) {
+        return tr(lang, "stick_center").to_string();
+    }
+    let x = format!(
+        "{} {}",
+        if value.0 >= 0.0 { "→" } else { "←" },
+        format_percent(value.0.abs())
+    );
+    let y = format!(
+        "{} {}",
+        if value.1 >= 0.0 { "↑" } else { "↓" },
+        format_percent(value.1.abs())
+    );
+    format!("{x} · {y}")
+}
+
+/// Размер по-человечески на языке интерфейса: «1 ГБ», «512 МБ»,
+/// «37,3 ГБ» (EN "37.3 GB"). Ноль — «0 КБ», не «0 Б»: пустой кэш
+/// честнее назвать пустым, для этого format_size_or_empty.
+pub(super) fn format_size(lang: Lang, bytes: u64) -> String {
+    let units: [&str; 5] = match lang {
+        Lang::Ru => ["Б", "КБ", "МБ", "ГБ", "ТБ"],
+        Lang::En => ["B", "KB", "MB", "GB", "TB"],
+    };
+    if bytes == 0 {
+        return format!("0 {}", units[1]);
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < units.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        return format!("{bytes} {}", units[0]);
+    }
+    // Целые без десятичных (1 ГБ, 512 МБ), дробные — один знак.
+    let text = if (value - value.round()).abs() < 0.05 || value >= 100.0 {
+        format!("{}", value.round() as u64)
+    } else {
+        let one = format!("{value:.1}");
+        match lang {
+            Lang::Ru => one.replace('.', ","),
+            Lang::En => one,
+        }
+    };
+    format!("{text} {}", units[unit])
+}
+
+/// Размер, где ноль значит «пусто» (кэш арта, освобождено).
+pub(super) fn format_size_or_empty(lang: Lang, bytes: u64) -> String {
+    if bytes == 0 {
+        tr(lang, "size_empty").to_string()
+    } else {
+        format_size(lang, bytes)
+    }
+}
+
+/// Лимит в мегабайтах по-человечески: 1024 → «1 ГБ», 512 → «512 МБ».
+pub(super) fn format_size_mb(lang: Lang, mb: u64) -> String {
+    format_size(lang, mb.saturating_mul(1024 * 1024))
 }
 
 /// Подпись источника на языке интерфейса.
@@ -79,28 +220,45 @@ pub(super) fn source_label(lang: Lang, source: &Source) -> &'static str {
     }
 }
 
-/// Круг-визуализатор стика: кольцо мёртвой зоны и точка положения.
+/// Круг-визуализатор стика: кольцо мёртвой зоны хорошо видно
+/// (заливка + толстый акцентный контур + подпись процента внутри),
+/// точка положения, человеческая подпись под кругом.
 pub(super) fn stick_visualizer(
     ui: &mut egui::Ui,
+    lang: Lang,
     title: &str,
     value: (f32, f32),
     deadzone: f32,
     theme: Theme,
+    size: f32,
 ) {
     ui.vertical(|ui| {
+        ui.set_width(size);
         ui.label(egui::RichText::new(title).size(15.5).color(theme.muted));
-        let size = 190.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
         let painter = ui.painter();
         let center = rect.center();
         let radius = size / 2.0 - 6.0;
         painter.circle_filled(center, radius, alpha(theme.ink, 16));
         painter.circle_stroke(center, radius, Stroke::new(1.2_f32, alpha(theme.ink, 70)));
+        // Мёртвая зона: залитый диск + толстое кольцо, чтобы границу
+        // было видно с дивана, а не только вблизи.
+        let dz_radius = radius * deadzone.clamp(0.0, 1.0);
+        painter.circle_filled(center, dz_radius, alpha(theme.accent, 34));
         painter.circle_stroke(
             center,
-            radius * deadzone.clamp(0.0, 1.0),
-            Stroke::new(1.5_f32, alpha(theme.accent, 210)),
+            dz_radius,
+            Stroke::new(3.0_f32, alpha(theme.accent, 235)),
         );
+        if dz_radius > 26.0 {
+            painter.text(
+                center + Vec2::new(0.0, dz_radius * 0.55),
+                Align2::CENTER_CENTER,
+                format_percent(deadzone),
+                semibold(13.0),
+                theme.accent,
+            );
+        }
         painter.line_segment(
             [
                 Pos2::new(center.x - 7.0, center.y),
@@ -120,6 +278,9 @@ pub(super) fn stick_visualizer(
             center.y - value.1.clamp(-1.0, 1.0) * radius,
         );
         let outside = (value.0 * value.0 + value.1 * value.1).sqrt() > deadzone;
+        if outside {
+            painter.circle_stroke(dot, 15.0, Stroke::new(2.0_f32, alpha(theme.accent, 160)));
+        }
         painter.circle_filled(
             dot,
             11.0,
@@ -130,7 +291,7 @@ pub(super) fn stick_visualizer(
             },
         );
         ui.label(
-            egui::RichText::new(format!("X {:+.2} · Y {:+.2}", value.0, value.1))
+            egui::RichText::new(format_stick(lang, value, deadzone))
                 .color(theme.muted)
                 .size(14.5),
         );
@@ -148,4 +309,105 @@ pub(super) fn auto_ui_scale(logical_height: f32, user_scale: f32) -> f32 {
         return user_scale.clamp(0.8, 1.3);
     }
     ((logical_height / 1080.0).clamp(0.62, 2.0) * user_scale.clamp(0.8, 1.3)).clamp(0.5, 2.6)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hours_are_whole_and_declined() {
+        assert_eq!(format_hours_count(Lang::Ru, 1), "1 час");
+        assert_eq!(format_hours_count(Lang::Ru, 3), "3 часа");
+        assert_eq!(format_hours_count(Lang::Ru, 5), "5 часов");
+        assert_eq!(format_hours_count(Lang::Ru, 11), "11 часов");
+        assert_eq!(format_hours_count(Lang::Ru, 21), "21 час");
+        assert_eq!(format_hours_count(Lang::Ru, 722), "722 часа");
+        assert_eq!(format_hours_value(Lang::Ru, 722.2), "722 часа");
+        assert_eq!(format_hours_count(Lang::En, 1), "1 hour");
+        assert_eq!(format_hours_count(Lang::En, 722), "722 hours");
+    }
+
+    #[test]
+    fn playtime_is_human() {
+        assert_eq!(format_playtime(Lang::Ru, 100 * 3600), "100 часов");
+        assert_eq!(
+            format_playtime(Lang::Ru, 2 * 3600 + 15 * 60),
+            "2 часа 15 мин"
+        );
+        assert_eq!(format_playtime(Lang::Ru, 45 * 60), "45 мин");
+        assert_eq!(format_playtime(Lang::Ru, 722 * 3600 + 30 * 60), "722 часа");
+        assert_eq!(format_playtime(Lang::En, 3600), "1 hour");
+        assert_eq!(format_playtime(Lang::En, 90 * 60), "1 hour 30 min");
+    }
+
+    #[test]
+    fn last_played_months_become_years() {
+        let now = 1_800_000_000;
+        let ago_days = |d: i64| format_last_played_at(Lang::Ru, now - d * 86_400, now);
+        assert_eq!(ago_days(0), "только что");
+        assert_eq!(
+            format_last_played_at(Lang::Ru, now - 12 * 3600, now),
+            "сегодня"
+        );
+        assert_eq!(ago_days(1), "вчера");
+        assert_eq!(ago_days(3), "3 дня назад");
+        assert_eq!(ago_days(5), "5 дней назад");
+        assert_eq!(ago_days(7), "неделю назад");
+        assert_eq!(ago_days(21), "3 недели назад");
+        assert_eq!(ago_days(30), "месяц назад");
+        assert_eq!(ago_days(150), "5 месяцев назад");
+        assert_eq!(ago_days(365), "год назад");
+        assert_eq!(ago_days(37 * 30), "3 года назад");
+        assert_eq!(ago_days(5 * 365), "5 лет назад");
+        assert_eq!(
+            format_last_played_at(Lang::En, now - 37 * 30 * 86_400, now),
+            "3 years ago"
+        );
+        assert_eq!(
+            format_last_played_at(Lang::En, now - 150 * 86_400, now),
+            "5 months ago"
+        );
+        assert_eq!(
+            format_last_played_at(Lang::Ru, now - 60, now),
+            "минуту назад"
+        );
+        assert_eq!(
+            format_last_played_at(Lang::Ru, now - 5 * 60, now),
+            "5 минут назад"
+        );
+        assert_eq!(
+            format_last_played_at(Lang::Ru, now - 3600, now),
+            "час назад"
+        );
+        assert_eq!(
+            format_last_played_at(Lang::Ru, now - 3 * 3600, now),
+            "3 часа назад"
+        );
+    }
+
+    #[test]
+    fn percent_stick_and_sizes_are_human() {
+        assert_eq!(format_percent(0.18), "18%");
+        assert_eq!(format_percent(0.0), "0%");
+        assert_eq!(format_percent(1.0), "100%");
+        assert_eq!(format_stick(Lang::Ru, (0.0, 0.0), 0.18), "в центре");
+        assert_eq!(format_stick(Lang::En, (0.05, -0.05), 0.18), "centered");
+        assert_eq!(format_stick(Lang::Ru, (0.42, 0.1), 0.18), "→ 42% · ↑ 10%");
+        assert_eq!(format_size_mb(Lang::Ru, 1024), "1 ГБ");
+        assert_eq!(format_size_mb(Lang::Ru, 512), "512 МБ");
+        assert_eq!(format_size_mb(Lang::Ru, 2048), "2 ГБ");
+        assert_eq!(format_size_mb(Lang::En, 1024), "1 GB");
+        assert_eq!(format_size(Lang::Ru, 0), "0 КБ");
+        assert_eq!(format_size_or_empty(Lang::Ru, 0), "пусто");
+        assert_eq!(format_size_or_empty(Lang::En, 0), "empty");
+        assert_eq!(
+            format_size(Lang::Ru, (37.3 * 1_073_741_824.0) as u64),
+            "37,3 ГБ"
+        );
+        assert_eq!(
+            format_size(Lang::En, (37.3 * 1_073_741_824.0) as u64),
+            "37.3 GB"
+        );
+    }
 }
