@@ -238,27 +238,6 @@ pub fn button_color(kind: PadKind, button: Button) -> (u8, u8, u8) {
     }
 }
 
-/// Все кнопки для тестера, в порядке раскладки геймпада.
-pub const TEST_BUTTONS: [Button; 17] = [
-    Button::LeftTrigger2,
-    Button::LeftTrigger,
-    Button::RightTrigger,
-    Button::RightTrigger2,
-    Button::DPadUp,
-    Button::DPadLeft,
-    Button::DPadRight,
-    Button::DPadDown,
-    Button::Select,
-    Button::Mode,
-    Button::Start,
-    Button::North,
-    Button::West,
-    Button::East,
-    Button::South,
-    Button::LeftThumb,
-    Button::RightThumb,
-];
-
 // ---------------------------------------------------------------------------
 // Предохранители переназначения: запереть себя вне настроек нельзя.
 // - B/○ (East) ВСЕГДА «назад», Menu/Options (Start) ВСЕГДА «настройки»,
@@ -326,8 +305,14 @@ pub fn sanitize_bindings(settings: &mut Settings) {
 // далее с умеренным интервалом. Смена направления — снова сразу.
 // ---------------------------------------------------------------------------
 
-pub const REPEAT_DELAY: f32 = 0.45;
-pub const REPEAT_INTERVAL: f32 = 0.16;
+/// Дефолт повтора как на PS5: задержка 0.35 с, дальше шаг
+/// каждые 0.12 с — быстрее прежних 0.45/0.16, но контролируемо.
+/// Пользовательский дефолт живёт в model.rs
+/// (default_repeat_delay_ms/default_repeat_interval_ms) и должен
+/// совпадать с этими значениями; здесь — фолбэк повторителя
+/// (мёртвая зона) и эталон для тестов.
+pub const REPEAT_DELAY: f32 = 0.35;
+pub const REPEAT_INTERVAL: f32 = 0.12;
 
 #[derive(Clone, Debug, Default)]
 pub struct DirectionRepeater {
@@ -370,9 +355,17 @@ impl DirectionRepeater {
             Some(dir) => {
                 self.countdown -= dt;
                 if self.countdown <= 0.0 {
-                    // Не накапливаем «долг»: максимум одно срабатывание
-                    // за кадр, даже после долгой паузы рендера.
-                    self.countdown = interval_secs.max(0.01);
+                    // Переносим перерасход кадра в следующий
+                    // интервал: средний темп равен заданному на
+                    // любой частоте кадров (без переноса интервал
+                    // округлялся вверх до целого числа кадров и
+                    // повтор «плавал»). Долг после долгой паузы
+                    // не накапливаем: максимум одно срабатывание
+                    // за кадр.
+                    self.countdown += interval_secs.max(0.01);
+                    if self.countdown <= 0.0 {
+                        self.countdown = interval_secs.max(0.01);
+                    }
                     Some(dir)
                 } else {
                     None
@@ -461,6 +454,8 @@ pub struct Gamepads {
     /// подключённый до запуска, виден в статус-баре, а не тостом.
     baseline_done: bool,
     last_power_poll: Option<Instant>,
+    /// Ошибка вибрации уже записана в лог (не спамить каждый тик).
+    ff_error_logged: bool,
 }
 
 impl Gamepads {
@@ -485,6 +480,7 @@ impl Gamepads {
             known: HashMap::new(),
             baseline_done: false,
             last_power_poll: None,
+            ff_error_logged: false,
         }
     }
 
@@ -869,15 +865,25 @@ impl Gamepads {
         self.vibrate_magnitude(60_000, 450)
     }
 
-    /// Лёгкий импульс при смене фокуса. Ошибки молча игнорируются:
-    /// нет устройства или ff — просто нет вибрации.
+    /// Лёгкий импульс при смене фокуса.
     pub fn vibrate_light(&mut self) {
-        let _ = self.vibrate_magnitude(11_000, 55);
+        self.vibrate_step(11_000, 40);
     }
 
     /// Один шаг паттерна вибрации (сила, длительность мс).
+    /// Ошибка (нет устройства/ff) не глотается молча, но и не
+    /// спамит лог на каждый тик фокуса: пишем один раз до
+    /// следующего успешного импульса.
     pub fn vibrate_step(&mut self, magnitude: u16, ms: u32) {
-        let _ = self.vibrate_magnitude(magnitude, ms);
+        match self.vibrate_magnitude(magnitude, ms) {
+            Ok(_) => self.ff_error_logged = false,
+            Err(e) => {
+                if !self.ff_error_logged {
+                    self.ff_error_logged = true;
+                    crate::log::warn(format!("вибрация недоступна: {e}"));
+                }
+            }
+        }
     }
 }
 
@@ -902,7 +908,7 @@ pub enum VibratePattern {
 
 pub fn pattern_steps(pattern: VibratePattern) -> &'static [(u16, u32, u32)] {
     match pattern {
-        VibratePattern::Focus => &[(11_000, 55, 0)],
+        VibratePattern::Focus => &[(11_000, 40, 0)],
         VibratePattern::Confirm => &[(26_000, 90, 0)],
         VibratePattern::Error => &[(34_000, 110, 0), (34_000, 140, 170)],
         VibratePattern::RowEdge => &[(20_000, 130, 0)],
@@ -928,18 +934,35 @@ mod tests {
             }
         }
         assert_eq!(repeats, 0);
-        // Дальше — умеренный темп: за секунду удержания не больше ~7 шагов.
+        // Дальше — темп PS5: интервал 0.12 с, за секунду удержания
+        // около 8 шагов, но не больше 10.
         let mut steps = 0;
         for _ in 0..60 {
             if r.update(Some(Nav::Right), dt).is_some() {
                 steps += 1;
             }
         }
-        assert!((3..=8).contains(&steps), "шагов за секунду: {steps}");
+        assert!((6..=10).contains(&steps), "шагов за секунду: {steps}");
         // Смена направления — сразу, отпускание сбрасывает.
         assert_eq!(r.update(Some(Nav::Left), dt), Some(Nav::Left));
         assert_eq!(r.update(None, dt), None);
         assert_eq!(r.update(Some(Nav::Left), dt), Some(Nav::Left));
+    }
+
+    #[test]
+    fn repeater_rate_is_exact_even_at_30fps() {
+        // Перерасход кадра переносится: на 30 fps интервал 0.12 с
+        // не округляется вверх до 4 кадров (0.133 с). За 3 с
+        // удержания: первый шаг + повторы с 0.35 с каждые 0.12 с.
+        let mut r = DirectionRepeater::new();
+        let dt = 1.0 / 30.0;
+        let mut fires = 0;
+        for _ in 0..90 {
+            if r.update(Some(Nav::Right), dt).is_some() {
+                fires += 1;
+            }
+        }
+        assert!((22..=24).contains(&fires), "срабатываний за 3 с: {fires}");
     }
 
     #[test]
