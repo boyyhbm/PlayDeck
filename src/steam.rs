@@ -158,6 +158,8 @@ pub fn game_from_acf(text: &str) -> Option<Game> {
         .get_str("LastPlayed")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|&t| t > 0);
+    // Относительная папка установки; скан сделает её абсолютной.
+    game.install_dir = state.get_str("installdir").map(PathBuf::from);
     Some(game)
 }
 
@@ -218,10 +220,11 @@ pub fn library_folders(steam_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Scan every library folder for installed games.
-pub fn scan_installed_games() -> Vec<Game> {
-    let Some(steam_dir) = find_steam_dir() else {
-        return Vec::new();
-    };
+/// `None` — Steam не найден (библиотеку трогать нельзя);
+/// `Some(vec![])` — Steam есть, но игр не установлено.
+/// Блокирующая файловая операция: вызывать из фонового потока.
+pub fn scan_installed_games() -> Option<Vec<Game>> {
+    let steam_dir = find_steam_dir()?;
     let mut games = Vec::new();
     for folder in library_folders(&steam_dir) {
         let steamapps = folder.join("steamapps");
@@ -233,6 +236,9 @@ pub fn scan_installed_games() -> Vec<Game> {
             if name.starts_with("appmanifest_") && name.ends_with(".acf") {
                 if let Ok(text) = std::fs::read_to_string(entry.path()) {
                     if let Some(mut game) = game_from_acf(&text) {
+                        if let Some(rel) = game.install_dir.take() {
+                            game.install_dir = Some(steamapps.join("common").join(rel));
+                        }
                         // Prefer the local cover cache when Steam already has it.
                         if let Some(appid) = game.appid {
                             let local = steam_dir
@@ -250,9 +256,20 @@ pub fn scan_installed_games() -> Vec<Game> {
             }
         }
     }
-    games.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    // Время в игре и последний запуск — из localconfig всех аккаунтов:
+    // Steam знает суммарное время, PlayDeck — только свои запуски.
+    let playtime = scan_localconfig_playtime(&steam_dir);
+    for game in &mut games {
+        if let Some(appid) = game.appid {
+            if let Some(stats) = playtime.get(&appid) {
+                game.playtime_secs = stats.minutes.saturating_mul(60);
+                game.last_played = game.last_played.max(stats.last_played);
+            }
+        }
+    }
+    games.sort_by_key(|a| a.title.to_lowercase());
     games.dedup_by(|a, b| a.id == b.id);
-    games
+    Some(games)
 }
 
 #[cfg(test)]
@@ -296,10 +313,7 @@ mod tests {
     fn parses_library_folders() {
         let paths = library_paths_from_vdf(LIBRARYFOLDERS);
         assert_eq!(paths.len(), 2);
-        assert_eq!(
-            paths[0],
-            PathBuf::from(r"C:\Program Files (x86)\Steam")
-        );
+        assert_eq!(paths[0], PathBuf::from(r"C:\Program Files (x86)\Steam"));
         assert_eq!(paths[1], PathBuf::from(r"D:\SteamLibrary"));
     }
 
@@ -360,11 +374,7 @@ pub fn asset_urls(appid: u32) -> Option<(String, String)> {
         "context": {"language": "russian", "country_code": "DE"},
         "data_request": {"include_assets": true}
     });
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(ureq::Proxy::try_from_env())
-        .user_agent("PlayDeck/0.2")
-        .build()
-        .into();
+    let agent = crate::net::agent();
     let url = format!(
         "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json={}",
         url_encode(&input.to_string())
@@ -397,7 +407,6 @@ fn url_encode(s: &str) -> String {
     }
     out
 }
-
 
 /// Системная гарантия соответствия арта игре: URL арта обязан
 /// содержать сегмент `/steam/apps/<appid>/` именно этой игры.
@@ -434,7 +443,6 @@ pub fn validate_own_cache_path(path: &Path, appid: u32) -> bool {
 pub fn validate_cover_path(path: &Path, appid: u32) -> bool {
     validate_local_cache_path(path, appid) || validate_own_cache_path(path, appid)
 }
-
 
 #[cfg(test)]
 mod art_tests {
@@ -501,5 +509,367 @@ mod art_tests {
             Path::new("/cfg/covers/steam_2300320_v2.jpg"),
             299970
         ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Время в игре из localconfig.vdf и не-Steam ярлыки из shortcuts.vdf.
+// ---------------------------------------------------------------------------
+
+/// Статистика Steam по одной игре из localconfig.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SteamPlaytime {
+    pub minutes: u64,
+    pub last_played: Option<i64>,
+}
+
+/// Разобрать `userdata/<id>/config/localconfig.vdf`:
+/// UserLocalConfigStore → Software → Valve → Steam → apps → <appid> →
+/// Playtime (минуты) / LastPlayed (unix). Регистр ключей в файле
+/// гуляет между версиями Steam, поэтому поиск нечувствителен к нему,
+/// а если точный путь не нашёлся — ищем узел apps рекурсивно.
+pub fn parse_localconfig(text: &str) -> std::collections::HashMap<u32, SteamPlaytime> {
+    let root = parse_keyvalues(text);
+    let apps = root
+        .get("UserLocalConfigStore")
+        .and_then(|n| n.get("Software"))
+        .and_then(|n| n.get("Valve"))
+        .and_then(|n| n.get("Steam"))
+        .and_then(|n| n.get("apps"))
+        .or_else(|| find_apps_node(&root));
+    let mut out = std::collections::HashMap::new();
+    if let Some(Kv::Obj(map)) = apps {
+        for (key, entry) in map {
+            let Ok(appid) = key.parse::<u32>() else {
+                continue;
+            };
+            let minutes = entry
+                .get_str("Playtime")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let last_played = entry
+                .get_str("LastPlayed")
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&t| t > 0);
+            if minutes > 0 || last_played.is_some() {
+                out.insert(
+                    appid,
+                    SteamPlaytime {
+                        minutes,
+                        last_played,
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+fn find_apps_node(node: &Kv) -> Option<&Kv> {
+    if let Kv::Obj(map) = node {
+        for (key, value) in map {
+            if key.eq_ignore_ascii_case("apps") {
+                if let Kv::Obj(children) = value {
+                    // Узел apps: дети — числовые appid.
+                    if children.keys().any(|k| k.parse::<u32>().is_ok()) {
+                        return Some(value);
+                    }
+                }
+            }
+            if let Some(found) = find_apps_node(value) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Суммарная статистика по всем аккаунтам Steam на машине.
+fn scan_localconfig_playtime(steam_dir: &Path) -> std::collections::HashMap<u32, SteamPlaytime> {
+    let mut merged: std::collections::HashMap<u32, SteamPlaytime> = Default::default();
+    let userdata = steam_dir.join("userdata");
+    let Ok(entries) = std::fs::read_dir(&userdata) else {
+        return merged;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path().join("config").join("localconfig.vdf");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for (appid, stats) in parse_localconfig(&text) {
+                let slot = merged.entry(appid).or_default();
+                slot.minutes = slot.minutes.max(stats.minutes);
+                slot.last_played = slot.last_played.max(stats.last_played);
+            }
+        }
+    }
+    merged
+}
+
+// --- shortcuts.vdf: бинарный KeyValues -----------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum BinKv {
+    Str(String),
+    Int(i64),
+    Obj(Vec<(String, BinKv)>),
+}
+
+impl BinKv {
+    fn get(&self, key: &str) -> Option<&BinKv> {
+        match self {
+            BinKv::Obj(entries) => entries
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            BinKv::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            BinKv::Int(i) => Some(*i),
+            BinKv::Str(s) => s.parse().ok(),
+            _ => None,
+        }
+    }
+}
+
+fn read_cstring(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    let start = *pos;
+    while *pos < bytes.len() && bytes[*pos] != 0 {
+        *pos += 1;
+    }
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes[start..*pos]).into_owned();
+    *pos += 1; // нуль-терминатор
+    Some(text)
+}
+
+/// Бинарный KeyValues: тип-байт + имя + значение; 0x08 — конец объекта.
+/// Поддерживаются типы, которые реально пишет Steam в shortcuts.vdf
+/// (объект, строка, int32, float32, uint64, int64).
+fn parse_binary_kv(bytes: &[u8], pos: &mut usize) -> Option<Vec<(String, BinKv)>> {
+    let mut entries = Vec::new();
+    loop {
+        let kind = *bytes.get(*pos)?;
+        *pos += 1;
+        if kind == 0x08 {
+            return Some(entries);
+        }
+        let name = read_cstring(bytes, pos)?;
+        let value = match kind {
+            0x00 => BinKv::Obj(parse_binary_kv(bytes, pos)?),
+            0x01 => BinKv::Str(read_cstring(bytes, pos)?),
+            0x02 => {
+                let raw: [u8; 4] = bytes.get(*pos..*pos + 4)?.try_into().ok()?;
+                *pos += 4;
+                BinKv::Int(i32::from_le_bytes(raw) as i64)
+            }
+            0x03 => {
+                // float32 — для ярлыков не нужен, пропускаем.
+                *pos += 4;
+                BinKv::Int(0)
+            }
+            0x07 | 0x0A => {
+                let raw: [u8; 8] = bytes.get(*pos..*pos + 8)?.try_into().ok()?;
+                *pos += 8;
+                BinKv::Int(i64::from_le_bytes(raw))
+            }
+            _ => return None,
+        };
+        entries.push((name, value));
+    }
+}
+
+fn strip_quotes(s: &str) -> String {
+    s.trim().trim_matches('"').to_string()
+}
+
+/// Не-Steam игры из shortcuts.vdf одного аккаунта.
+pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<Game> {
+    let mut pos = 0;
+    let Some(root) = parse_binary_kv(bytes, &mut pos) else {
+        return Vec::new();
+    };
+    let root = BinKv::Obj(root);
+    let Some(shortcuts) = root.get("shortcuts") else {
+        return Vec::new();
+    };
+    let BinKv::Obj(entries) = shortcuts else {
+        return Vec::new();
+    };
+    let mut games = Vec::new();
+    for (_, entry) in entries {
+        let Some(name) = entry.get("AppName").and_then(BinKv::as_str) else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        // appid ярлыка хранится как знаковый int32, а в steam:// URI
+        // нужен беззнаковый вид того же числа.
+        let appid = entry
+            .get("appid")
+            .and_then(BinKv::as_int)
+            .map(|i| i as i32 as u32)
+            .filter(|&a| a != 0);
+        let exe = entry
+            .get("Exe")
+            .and_then(BinKv::as_str)
+            .map(strip_quotes)
+            .filter(|s| !s.is_empty());
+        let start_dir = entry
+            .get("StartDir")
+            .and_then(BinKv::as_str)
+            .map(strip_quotes)
+            .filter(|s| !s.is_empty());
+        let key = appid
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| name.to_lowercase());
+        let mut game = Game::imported(crate::model::Source::SteamShortcut, &key, name.to_string());
+        game.target = exe.clone();
+        game.install_dir = start_dir.map(PathBuf::from).or_else(|| {
+            exe.as_deref()
+                .and_then(|e| Path::new(e).parent().map(Path::to_path_buf))
+        });
+        if let Some(appid) = appid {
+            game.launch_uri = Some(format!("steam://rungameid/{appid}"));
+        }
+        // Иконка ярлыка из Steam, если файл на месте.
+        if let Some(icon) = entry
+            .get("icon")
+            .and_then(BinKv::as_str)
+            .map(strip_quotes)
+            .filter(|s| !s.is_empty())
+        {
+            let icon_path = PathBuf::from(icon);
+            if icon_path.exists() {
+                game.cover = Some(icon_path);
+            }
+        }
+        games.push(game);
+    }
+    games
+}
+
+/// Все не-Steam ярлыки по аккаунтам. `None` — Steam/userdata нет,
+/// библиотеку трогать нельзя; `Some(vec![])` — ярлыков нет.
+pub fn scan_shortcuts() -> Option<Vec<Game>> {
+    let steam_dir = find_steam_dir()?;
+    let userdata = steam_dir.join("userdata");
+    let entries = std::fs::read_dir(&userdata).ok()?;
+    let mut games = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path().join("config").join("shortcuts.vdf");
+        if let Ok(bytes) = std::fs::read(&path) {
+            games.extend(parse_shortcuts_vdf(&bytes));
+        }
+    }
+    games.sort_by_key(|a| a.title.to_lowercase());
+    games.dedup_by(|a, b| a.id == b.id);
+    Some(games)
+}
+
+#[cfg(test)]
+mod playtime_tests {
+    use super::*;
+
+    const LOCALCONFIG: &str = r#"
+"UserLocalConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"apps"
+				{
+					"570"
+					{
+						"LastPlayed"		"1735689600"
+						"Playtime"		"12345"
+						"playtime2wks"		"120"
+					}
+					"730"
+					{
+						"playtime"		"60"
+					}
+					"440"
+					{
+						"CloudLastSyncTime"		"1735689600"
+					}
+				}
+			}
+		}
+	}
+}
+"#;
+
+    #[test]
+    fn parses_localconfig_playtime() {
+        let stats = parse_localconfig(LOCALCONFIG);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[&570].minutes, 12345);
+        assert_eq!(stats[&570].last_played, Some(1735689600));
+        // Регистр ключа Playtime не важен.
+        assert_eq!(stats[&730].minutes, 60);
+        assert!(parse_localconfig("мусор").is_empty());
+    }
+
+    fn bin_obj(name: &str, body: &[u8], out: &mut Vec<u8>) {
+        out.push(0x00);
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(body);
+        out.push(0x08);
+    }
+    fn bin_str(name: &str, value: &str, out: &mut Vec<u8>) {
+        out.push(0x01);
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(value.as_bytes());
+        out.push(0);
+    }
+    fn bin_int(name: &str, value: i32, out: &mut Vec<u8>) {
+        out.push(0x02);
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn parses_binary_shortcuts() {
+        let mut entry = Vec::new();
+        bin_int("appid", -123456789, &mut entry);
+        bin_str("AppName", "My Emulator Game", &mut entry);
+        bin_str("Exe", "\"C:\\Games\\emu.exe\"", &mut entry);
+        bin_str("StartDir", "\"C:\\Games\"", &mut entry);
+        let mut numbered = Vec::new();
+        bin_obj("0", &entry, &mut numbered);
+        let mut shortcuts = Vec::new();
+        bin_obj("shortcuts", &numbered, &mut shortcuts);
+        shortcuts.push(0x08);
+
+        let games = parse_shortcuts_vdf(&shortcuts);
+        assert_eq!(games.len(), 1);
+        let game = &games[0];
+        assert_eq!(game.title, "My Emulator Game");
+        assert_eq!(game.source, crate::model::Source::SteamShortcut);
+        // Знаковый appid превращается в беззнаковый для URI.
+        let unsigned = (-123456789i32) as u32;
+        assert_eq!(game.id, format!("shortcut:{unsigned}"));
+        assert_eq!(
+            game.launch_uri.as_deref(),
+            Some(format!("steam://rungameid/{unsigned}").as_str())
+        );
+        assert_eq!(game.target.as_deref(), Some(r"C:\Games\emu.exe"));
+        assert!(parse_shortcuts_vdf(b"garbage").is_empty());
     }
 }
