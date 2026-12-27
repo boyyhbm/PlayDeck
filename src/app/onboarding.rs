@@ -154,28 +154,30 @@ impl PlayDeck {
             egui::Order::Foreground,
             egui::Id::new("onboarding"),
         ));
-        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Onboarding, 205);
-        let card_w = 980.0_f32.min(screen.width() - 64.0);
-        let card_h = 680.0_f32.min(screen.height() - 64.0);
-        let card = self.transition_rect(
-            ScreenKind::Onboarding,
-            Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h)),
+        // Полноэкранная сцена приставки: непрозрачный фон, живой
+        // кадр под вуалью, контент колонкой по центру с воздухом.
+        painter.rect_filled(screen, CornerRadius::ZERO, self.theme.bg);
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Onboarding, 212);
+        radial_glow(
+            &painter,
+            Pos2::new(screen.center().x, screen.height() * 0.38),
+            620.0,
+            self.theme.accent,
+            48,
         );
-        painter.rect_filled(
-            card.translate(Vec2::new(0.0, 14.0)),
-            CornerRadius::same(30),
-            alpha(Color32::BLACK, 140),
-        );
-        painter.rect_filled(card, CornerRadius::same(30), self.theme.surface);
-        painter.rect_stroke(
-            card,
-            CornerRadius::same(30),
-            Stroke::new(1.0_f32, alpha(self.theme.ink, 44)),
-            egui::StrokeKind::Inside,
+        let progress = self.transition_progress(ScreenKind::Onboarding);
+        let slide = (1.0 - progress) * 36.0;
+        let card_w = 1120.0_f32.min(screen.width() - 96.0).max(560.0);
+        let card = Rect::from_min_size(
+            Pos2::new(
+                screen.center().x - card_w / 2.0,
+                screen.top() + 56.0 + slide,
+            ),
+            Vec2::new(card_w, (screen.height() - 112.0).max(480.0)),
         );
 
         // Точки шагов и подпись шага.
-        let dots_y = card.top() + 44.0;
+        let dots_y = card.top() + 24.0;
         for i in 0..ONBOARDING_STEPS {
             let x = card.center().x + (i as f32 - (ONBOARDING_STEPS - 1) as f32 / 2.0) * 26.0;
             painter.circle_filled(
@@ -209,12 +211,12 @@ impl PlayDeck {
             3 => ("ob_appearance_title", "ob_appearance_sub"),
             _ => ("ob_done_title", "ob_done_sub"),
         };
-        let mut y = card.top() + 150.0;
+        let mut y = card.top() + 128.0;
         if step == 0 || step == 4 {
             if let Some(tex) = self.ensure_logo(ctx) {
                 let logo = Rect::from_center_size(
-                    Pos2::new(card.center().x, y + 10.0),
-                    Vec2::splat(120.0),
+                    Pos2::new(card.center().x, y + 16.0),
+                    Vec2::splat(144.0),
                 );
                 painter.image(
                     tex.id(),
@@ -222,29 +224,27 @@ impl PlayDeck {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
-                y += 92.0;
+                y += 112.0;
             }
         }
         painter.text(
             Pos2::new(card.center().x, y),
             Align2::CENTER_CENTER,
             self.t(title_key),
-            extrabold(type_scale::TITLE),
+            extrabold(type_scale::TITLE + 16.0),
             self.theme.ink,
         );
-        let sub = painter.layout(
+        let mut sub_job = egui::text::LayoutJob::simple(
             self.t(sub_key).to_string(),
-            font(type_scale::BODY),
+            font(type_scale::SUBHEADING),
             self.theme.muted,
-            card_w - 180.0,
+            (card_w - 180.0).min(840.0),
         );
+        sub_job.halign = egui::Align::Center;
+        let sub = painter.fonts(|fonts| fonts.layout_job(sub_job));
         let sub_h = sub.size().y;
-        painter.galley(
-            Pos2::new(card.center().x - sub.size().x / 2.0, y + 34.0),
-            sub,
-            self.theme.muted,
-        );
-        let content_y = y + 34.0 + sub_h + 30.0;
+        painter.galley(Pos2::new(card.center().x, y + 42.0), sub, self.theme.muted);
+        let content_y = y + 42.0 + sub_h + 36.0;
 
         match step {
             1 => self.onboarding_libraries(&painter, card, content_y),
@@ -256,14 +256,14 @@ impl PlayDeck {
         // Кнопки шага внизу карточки.
         let buttons = self.onboarding_buttons(step);
         let offset = if step == 3 { 2 } else { 0 };
-        let btn_w = 220.0;
+        let btn_w = 240.0;
         let total_w = buttons.len() as f32 * btn_w + (buttons.len() - 1) as f32 * 16.0;
         let mut x = card.center().x - total_w / 2.0;
-        let btn_y = card.bottom() - 64.0;
+        let btn_y = card.bottom() - 76.0;
         let mut clicked: Option<usize> = None;
         for (i, (label_key, _)) in buttons.iter().enumerate() {
             let btn =
-                Rect::from_center_size(Pos2::new(x + btn_w / 2.0, btn_y), Vec2::new(btn_w, 58.0));
+                Rect::from_center_size(Pos2::new(x + btn_w / 2.0, btn_y), Vec2::new(btn_w, 62.0));
             let focused = focus == i + offset;
             let (hovered, click) = ctx.input(|input| {
                 let hovered = input
@@ -282,16 +282,16 @@ impl PlayDeck {
                 clicked = Some(i + offset);
             }
             if focused {
-                painter.rect_stroke(
-                    btn.expand(3.5),
-                    CornerRadius::same(32),
-                    Stroke::new(2.5_f32, self.theme.accent),
-                    egui::StrokeKind::Outside,
+                painter.rect_filled(
+                    btn.translate(Vec2::new(0.0, 6.0)),
+                    CornerRadius::same(31),
+                    alpha(Color32::BLACK, 110),
                 );
+                focus_ring(&painter, btn, 31, self.theme);
             }
             painter.rect_filled(
                 btn,
-                CornerRadius::same(29),
+                CornerRadius::same(31),
                 if focused {
                     self.theme.focus_fill
                 } else {
@@ -311,6 +311,13 @@ impl PlayDeck {
             );
             x += btn_w + 16.0;
         }
+        painter.text(
+            Pos2::new(card.center().x, card.bottom() - 22.0),
+            Align2::CENTER_CENTER,
+            self.t("ob_hint"),
+            font(type_scale::CAPTION),
+            self.theme.muted,
+        );
         if let Some(index) = clicked {
             if let Some(ob) = &mut self.onboarding {
                 ob.focus = index;
@@ -469,12 +476,7 @@ impl PlayDeck {
                 Rect::from_center_size(Pos2::new(x + 105.0, y + 30.0), Vec2::new(210.0, 56.0));
             let selected = m == mode;
             if focus == 0 && selected {
-                painter.rect_stroke(
-                    btn.expand(3.5),
-                    CornerRadius::same(31),
-                    Stroke::new(2.5_f32, self.theme.accent),
-                    egui::StrokeKind::Outside,
-                );
+                focus_ring(painter, btn, 28, self.theme);
             }
             painter.rect_filled(
                 btn,

@@ -249,8 +249,21 @@ impl PlayDeck {
                                 moved = true;
                             }
                             Nav::Up => {
-                                kb.in_results = false;
+                                // Сетка: вверх — на ряд выше, с
+                                // первого ряда — обратно на клавиатуру.
+                                if kb.result_focus >= kb.result_cols.max(1) {
+                                    kb.result_focus -= kb.result_cols.max(1);
+                                } else {
+                                    kb.in_results = false;
+                                }
                                 moved = true;
+                            }
+                            Nav::Down => {
+                                let next = kb.result_focus + kb.result_cols.max(1);
+                                if next < results.len() {
+                                    kb.result_focus = next;
+                                    moved = true;
+                                }
                             }
                             _ => {}
                         }
@@ -558,9 +571,11 @@ impl PlayDeck {
         Some(loaded.frames[self.frame_idx % loaded.frames.len()].clone())
     }
 
-    /// Период перерисовки: не 60 fps всегда. Активный интерфейс — 30 fps
-    /// (геймпад опрашивается с той же частотой), простой — реже,
-    /// запущенная игра / потеря фокуса — почти пауза.
+    /// Период перерисовки. Активный интерфейс — 60 fps (16 мс):
+    /// анимации, переходы и опрос геймпада (pads.poll каждый кадр
+    /// в update) идут в такт дисплею, как на PS5. Троттлинг —
+    /// только простой дольше 25 с (80 мс: фон/часы не требуют
+    /// 60 fps), запущенная игра и потеря фокуса — почти пауза.
     pub(super) fn repaint_interval(&self, focused: bool) -> Duration {
         if self.boot_active() {
             return Duration::from_millis(16);
@@ -571,12 +586,14 @@ impl PlayDeck {
         if !focused {
             return Duration::from_millis(500);
         }
+        // Живой тестер/стики/мёртвая зона — тоже 60 fps: стик
+        // должен отзываться без ступенек, а не на 30 fps.
         if self.show_settings && self.settings_mode != SettingsMode::List {
-            return Duration::from_millis(33); // живой тестер/стики
+            return Duration::from_millis(16);
         }
         if self.last_input.elapsed() > Duration::from_secs(25) {
-            return Duration::from_millis(66);
+            return Duration::from_millis(80);
         }
-        Duration::from_millis(33)
+        Duration::from_millis(16)
     }
 }

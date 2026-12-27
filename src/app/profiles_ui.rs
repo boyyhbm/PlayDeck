@@ -79,6 +79,8 @@ impl PlayDeck {
             self.toast(self.tf("profile_deleted", &[("name", &name)]));
             self.feedback(UiSound::Confirm);
         } else {
+            crate::log::warn(format!("не удалось удалить профиль {id}"));
+            self.toast(self.t("profile_delete_failed"));
             self.feedback_error();
         }
         self.refresh_profile_picker();
@@ -120,6 +122,9 @@ impl PlayDeck {
         }
         self.save_settings_now();
         if !self.lib.switch_profile(id) {
+            crate::log::warn(format!("не удалось переключиться на профиль {id}"));
+            self.toast(self.t("profile_switch_failed"));
+            self.feedback_error();
             return;
         }
         sanitize_bindings(self.lib.settings_mut());
@@ -203,10 +208,12 @@ impl PlayDeck {
             mode,
             buffer,
             layout_ru: self.lang() == Lang::Ru,
-            focus_row: 0,
+            // Стартовый фокус — первая буква, цифры рядом выше.
+            focus_row: 1,
             focus_col: 0,
             in_results: false,
             result_focus: 0,
+            result_cols: 7,
         });
         self.feedback(UiSound::Confirm);
     }
@@ -296,8 +303,10 @@ impl PlayDeck {
             egui::Order::Middle,
             egui::Id::new("profile_picker"),
         ));
-        // Фон: размытый кадр + свечение цвета сфокусированного профиля.
-        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Profiles, 205);
+        // Полноэкранная сцена: непрозрачный фон, размытый кадр под
+        // вуалью + свечение цвета сфокусированного профиля.
+        painter.rect_filled(screen, CornerRadius::ZERO, self.theme.bg);
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Profiles, 212);
         let profiles: Vec<(String, String, u8, bool, Option<i64>)> = self
             .lib
             .profiles()
@@ -315,14 +324,13 @@ impl PlayDeck {
         if let Some((_, _, color_index, _, _)) = profiles.get(focus) {
             let (r, g, b) = avatar_color(*color_index);
             let glow = Color32::from_rgb(r, g, b);
-            for step in 0..16 {
-                let f = step as f32 / 16.0;
-                painter.circle_filled(
-                    Pos2::new(screen.center().x, screen.height() * 0.42),
-                    560.0 * (1.0 - f * 0.55),
-                    alpha(glow, (13.0 * (1.0 - f)) as u8),
-                );
-            }
+            radial_glow(
+                &painter,
+                Pos2::new(screen.center().x, screen.height() * 0.42),
+                560.0,
+                glow,
+                52,
+            );
         }
         let progress = self.transition_progress(ScreenKind::Profiles);
         let slide = (1.0 - progress) * 40.0;
@@ -349,8 +357,8 @@ impl PlayDeck {
 
         let total = profiles.len() + usize::from(profiles.len() < crate::profiles::MAX_PROFILES);
         let gap = 26.0;
-        let card_w = ((screen.width() - 180.0) / total as f32 - gap).clamp(170.0, 248.0);
-        let card_h = card_w * 1.45;
+        let card_w = ((screen.width() - 180.0) / total as f32 - gap).clamp(200.0, 300.0);
+        let card_h = (card_w * 1.5).clamp(380.0, (screen.height() * 0.56).max(380.0));
         let row_w = total as f32 * card_w + (total as f32 - 1.0) * gap;
         let start_x = screen.center().x - row_w / 2.0;
         let top = screen.center().y - card_h / 2.0 + 56.0 + slide;
@@ -383,6 +391,9 @@ impl PlayDeck {
                 CornerRadius::same(26),
                 alpha(Color32::BLACK, 150),
             );
+            if is_focused {
+                focus_ring(&painter, rect, 26, self.theme);
+            }
             painter.rect_filled(
                 rect,
                 CornerRadius::same(26),
@@ -401,19 +412,14 @@ impl PlayDeck {
                     Color32::from_rgb(r, g, b),
                 );
             }
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(26),
-                Stroke::new(
-                    if is_focused { 3.0_f32 } else { 1.2_f32 },
-                    if is_focused {
-                        self.theme.accent
-                    } else {
-                        alpha(self.theme.ink, 44)
-                    },
-                ),
-                egui::StrokeKind::Inside,
-            );
+            if !is_focused {
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(26),
+                    Stroke::new(1.2_f32, alpha(self.theme.ink, 44)),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let center_x = rect.center().x;
             if index < profiles.len() {
                 let (_, name, color_index, is_active, last_active) = &profiles[index];
@@ -438,17 +444,19 @@ impl PlayDeck {
                     self.theme.ink,
                 );
                 if let Some(stats) = stats.get(index) {
-                    let genre = stats
-                        .favorite_genre
-                        .clone()
-                        .unwrap_or_else(|| self.t("profile_genre_unknown").to_string());
+                    let lang = self.lang();
+                    let genre = match &stats.favorite_genre {
+                        Some(genre) => self.tf("profile_genre", &[("genre", genre)]),
+                        None => self.t("profile_genre_unknown").to_string(),
+                    };
+                    // Строки статистики не обрезаются многоточием:
+                    // карточка шире, жанр переносится на вторую строку.
                     let lines = [
                         format!(
-                            "{} {} · {:.1} {}",
+                            "{} {} · {}",
                             stats.games,
                             self.t("profile_games"),
-                            stats.hours(),
-                            self.t("profile_hours")
+                            format_hours_value(lang, stats.hours())
                         ),
                         format!(
                             "{} {} · {} {}",
@@ -457,34 +465,37 @@ impl PlayDeck {
                             stats.favorites,
                             self.t("profile_favorites")
                         ),
-                        genre,
                         match last_active.or(stats.last_played) {
                             Some(at) => format!(
                                 "{}: {}",
                                 self.t("profile_last_active"),
-                                format_last_played(self.lang(), at)
+                                format_last_played(lang, at)
                             ),
                             None => self.t("profile_never_active").to_string(),
                         },
                     ];
-                    for (line_idx, line) in lines.iter().enumerate() {
+                    let mut line_y = rect.top() + card_h * 0.60;
+                    for line in &lines {
                         painter.text(
-                            Pos2::new(
-                                center_x,
-                                rect.top() + card_h * (0.605 + line_idx as f32 * 0.075),
-                            ),
+                            Pos2::new(center_x, line_y),
                             Align2::CENTER_CENTER,
-                            ellipsize(
-                                &painter,
-                                line,
-                                tabular(type_scale::CAPTION + 1.0),
-                                self.theme.muted,
-                                card_w - 24.0,
-                            ),
-                            tabular(type_scale::CAPTION + 1.0),
+                            line,
+                            tabular(type_scale::BODY_SMALL),
                             self.theme.muted,
                         );
+                        line_y += 30.0;
                     }
+                    let genre_galley = painter.layout(
+                        genre,
+                        font(type_scale::BODY_SMALL),
+                        self.theme.muted,
+                        card_w - 36.0,
+                    );
+                    painter.galley(
+                        Pos2::new(center_x - genre_galley.size().x / 2.0, line_y - 12.0),
+                        genre_galley,
+                        self.theme.muted,
+                    );
                 }
                 if *is_active {
                     let pill = Rect::from_center_size(
