@@ -48,6 +48,99 @@ impl Source {
     }
 }
 
+/// Дополнительные данные игры из локальных файлов источника
+/// (Steam localconfig/appmanifest, манифесты Epic и т.д.).
+/// Все поля необязательные: `None` честно означает «источник не
+/// отдаёт это локально», а не ноль. Экран игры (этап 3) будет
+/// показывать их полностью; сейчас часть видна в чипах и меню игры.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GameExtra {
+    /// Открыто достижений (если источник отдаёт локально).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achievements_unlocked: Option<u32>,
+    /// Всего достижений.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achievements_total: Option<u32>,
+    /// Сколько байт осталось скачать для обновления игры.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_bytes: Option<u64>,
+    /// Установка не завершена / требуется обновление (без размера).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub install_incomplete: bool,
+    /// Последняя синхронизация облачных сохранений (unix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_last_sync: Option<i64>,
+    /// Человеческий статус облака, если источник его отдаёт.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_status: Option<String>,
+    /// Параметры запуска строкой (для показа; Steam/Epic применяют
+    /// свои сами, PlayDeck их не дублирует).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_options: Option<String>,
+    /// Аргументы прямого запуска exe (локальные/GOG/Xbox).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_args: Vec<String>,
+    /// Друзей онлайн в этой игре (только если локальный файл
+    /// источника реально содержит такие данные).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friends_online: Option<u32>,
+    /// Заголовок последней новости игры. Локально Steam новости не
+    /// хранит в читаемом виде, поэтому поле пока всегда `None`;
+    /// заполнится на этапе 3, если появится честный источник.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news_title: Option<String>,
+}
+
+impl GameExtra {
+    pub fn is_empty(&self) -> bool {
+        *self == GameExtra::default()
+    }
+
+    /// Процент достижений 0..=100, если известны оба числа.
+    pub fn achievements_percent(&self) -> Option<u32> {
+        match (self.achievements_unlocked, self.achievements_total) {
+            (Some(done), Some(total)) if total > 0 => {
+                Some((done.min(total) * 100 / total).min(100))
+            }
+            _ => None,
+        }
+    }
+
+    /// Слияние при перескане: свежее значение побеждает, но
+    /// отсутствие данных в новом скане не стирает уже известное
+    /// (источник мог временно не отдать файл).
+    pub fn merge_from(&mut self, fresh: GameExtra) {
+        if fresh.achievements_unlocked.is_some() {
+            self.achievements_unlocked = fresh.achievements_unlocked;
+        }
+        if fresh.achievements_total.is_some() {
+            self.achievements_total = fresh.achievements_total;
+        }
+        // Размер обновления: свежий скан авторитетен, включая
+        // «обновления больше нет» (None при завершённой установке).
+        self.update_bytes = fresh.update_bytes;
+        self.install_incomplete = fresh.install_incomplete;
+        if fresh.cloud_last_sync.is_some() {
+            self.cloud_last_sync = fresh.cloud_last_sync;
+        }
+        if fresh.cloud_status.is_some() {
+            self.cloud_status = fresh.cloud_status;
+        }
+        if fresh.launch_options.is_some() {
+            self.launch_options = fresh.launch_options;
+        }
+        if !fresh.launch_args.is_empty() {
+            self.launch_args = fresh.launch_args;
+        }
+        if fresh.friends_online.is_some() {
+            self.friends_online = fresh.friends_online;
+        }
+        if fresh.news_title.is_some() {
+            self.news_title = fresh.news_title;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Game {
     /// Stable id: "steam:<appid>", "local:<path>", "browser:<url>".
@@ -72,6 +165,9 @@ pub struct Game {
     /// Accumulated seconds played through PlayDeck (local games only for now).
     #[serde(default)]
     pub playtime_secs: u64,
+    /// Сколько раз игру запускали через PlayDeck (статистика профиля).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub launch_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_on_disk: Option<u64>,
     /// В избранном (ряд «Избранное»).
@@ -90,6 +186,19 @@ pub struct Game {
     /// Папка установки (для «Открыть папку»).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_dir: Option<PathBuf>,
+    /// Дополнительные данные источника (достижения, облако и т.д.).
+    #[serde(default, skip_serializing_if = "GameExtra::is_empty")]
+    pub extra: GameExtra,
+    /// История сессий по дням (unix дня, секунды) — для честных
+    /// «часов за неделю» на экране игры. Ведётся с v0.4; у игр без
+    /// истории экран честно говорит, что данных за неделю нет.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub play_history: Vec<(i64, u64)>,
+    /// Первый запуск вручную добавленной игры подтверждён
+    /// пользователем (безопасность запуска). Импортированным играм
+    /// подтверждение не требуется: их принёс сам лаунчер источника.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trusted: bool,
 }
 
 impl Game {
@@ -106,12 +215,16 @@ impl Game {
             )),
             last_played: None,
             playtime_secs: 0,
+            launch_count: 0,
             size_on_disk: None,
             favorite: false,
             renamed: false,
             custom_cover: false,
             launch_uri: None,
             install_dir: None,
+            extra: GameExtra::default(),
+            play_history: Vec::new(),
+            trusted: false,
         }
     }
 
@@ -130,12 +243,16 @@ impl Game {
             cover_url: None,
             last_played: None,
             playtime_secs: 0,
+            launch_count: 0,
             size_on_disk: None,
             favorite: false,
             renamed: false,
             custom_cover: false,
             launch_uri: None,
             install_dir: None,
+            extra: GameExtra::default(),
+            play_history: Vec::new(),
+            trusted: false,
         }
     }
 
@@ -158,13 +275,53 @@ impl Game {
             cover_url: None,
             last_played: None,
             playtime_secs: 0,
+            launch_count: 0,
             size_on_disk: None,
             favorite: false,
             renamed: false,
             custom_cover: false,
             launch_uri: None,
             install_dir: None,
+            extra: GameExtra::default(),
+            play_history: Vec::new(),
+            trusted: false,
         }
+    }
+}
+
+impl Game {
+    /// Записать завершённую сессию в историю по дням (для экрана
+    /// игры). Хранятся последние 90 дней, записи одного дня суммируются.
+    pub fn record_session(&mut self, now: i64, secs: u64) {
+        if secs == 0 {
+            return;
+        }
+        let day = now.div_euclid(86_400) * 86_400;
+        match self.play_history.iter_mut().find(|(d, _)| *d == day) {
+            Some(slot) => slot.1 += secs,
+            None => self.play_history.push((day, secs)),
+        }
+        self.play_history.sort_unstable();
+        let cutoff = day - 90 * 86_400;
+        self.play_history.retain(|(d, _)| *d >= cutoff);
+    }
+
+    /// Секунды за последние 7 дней по истории сессий. `None` —
+    /// истории нет вообще (учёт начался в v0.4): экран игры честно
+    /// показывает отсутствие данных, а не выдуманный ноль из
+    /// суммарного времени источника.
+    pub fn playtime_last_week(&self, now: i64) -> Option<u64> {
+        if self.play_history.is_empty() {
+            return None;
+        }
+        let cutoff = now - 7 * 86_400;
+        Some(
+            self.play_history
+                .iter()
+                .filter(|(day, _)| *day >= cutoff - 86_400)
+                .map(|(_, secs)| *secs)
+                .sum(),
+        )
     }
 }
 
@@ -181,12 +338,16 @@ impl Game {
             cover_url: None,
             last_played: None,
             playtime_secs: 0,
+            launch_count: 0,
             size_on_disk: None,
             favorite: false,
             renamed: false,
             custom_cover: false,
             launch_uri: None,
             install_dir: None,
+            extra: GameExtra::default(),
+            play_history: Vec::new(),
+            trusted: false,
         }
     }
 }
@@ -202,6 +363,10 @@ impl Game {
 // из .bak и возвращаем предупреждение для тоста; если и бэкап битый,
 // битый файл сохраняется рядом как .corrupt-<время> для ручного разбора.
 // ---------------------------------------------------------------------------
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
 
 fn backup_path(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
@@ -319,27 +484,12 @@ impl Library {
             .join("PlayDeck")
     }
 
-    pub fn file_path() -> PathBuf {
-        Self::config_dir().join("library.json")
-    }
-
     pub fn covers_dir() -> PathBuf {
         Self::config_dir().join("covers")
     }
 
     pub fn backdrops_dir() -> PathBuf {
         Self::config_dir().join("backdrops")
-    }
-
-    pub fn load_with_warning() -> (Self, Option<String>) {
-        let (lib, warning) = load_json(&Self::file_path());
-        (lib.unwrap_or_default(), warning)
-    }
-
-    pub fn save(&self) {
-        if let Err(e) = save_json_atomic(&Self::file_path(), self) {
-            eprintln!("[playdeck] не удалось сохранить библиотеку: {e}");
-        }
     }
 
     /// Insert or refresh a game, preserving PlayDeck-side stats.
@@ -350,7 +500,20 @@ impl Library {
             // Время в игре: максимум из нашего учёта и внешнего
             // (Steam localconfig знает суммарное время).
             game.playtime_secs = existing.playtime_secs.max(game.playtime_secs);
+            game.launch_count = existing.launch_count.max(game.launch_count);
+            // История сессий: объединение по дням, максимум на день.
+            for (day, secs) in &existing.play_history {
+                match game.play_history.iter_mut().find(|(d, _)| d == day) {
+                    Some(slot) => slot.1 = slot.1.max(*secs),
+                    None => game.play_history.push((*day, *secs)),
+                }
+            }
+            game.play_history.sort_unstable();
             game.favorite = existing.favorite;
+            game.trusted = existing.trusted;
+            let mut extra = existing.extra.clone();
+            extra.merge_from(game.extra.clone());
+            game.extra = extra;
             if existing.renamed {
                 game.title = existing.title.clone();
                 game.renamed = true;
@@ -534,6 +697,60 @@ pub struct Settings {
     /// Последний выбранный ряд библиотеки (id ряда).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_row: Option<String>,
+    /// Задержка перед повтором направления при удержании, мс.
+    #[serde(default = "default_repeat_delay_ms")]
+    pub repeat_delay_ms: u32,
+    /// Интервал повтора направления при удержании, мс.
+    #[serde(default = "default_repeat_interval_ms")]
+    pub repeat_interval_ms: u32,
+    /// Инверсия горизонтальной оси стиков навигации.
+    #[serde(default)]
+    pub invert_stick_x: bool,
+    /// Инверсия вертикальной оси стиков навигации.
+    #[serde(default)]
+    pub invert_stick_y: bool,
+    /// Лимит кэша арта (обложки + фоны), МБ. 0 — без лимита.
+    #[serde(default = "default_art_cache_limit_mb")]
+    pub art_cache_limit_mb: u64,
+    /// Тема: "dark" | "light" | "auto" (по времени суток).
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    /// Акцентный цвет (код из theme::ACCENTS).
+    #[serde(default = "default_accent")]
+    pub accent: String,
+    /// Громкость звуков интерфейса и амбиента, 0..=1.
+    #[serde(default = "default_volume")]
+    pub sound_volume: f32,
+    /// Тихий синтезированный амбиент меню.
+    #[serde(default)]
+    pub ambient: bool,
+    /// Онбординг первого запуска пройден или пропущен.
+    #[serde(default)]
+    pub onboarded: bool,
+}
+
+fn default_repeat_delay_ms() -> u32 {
+    450
+}
+
+fn default_repeat_interval_ms() -> u32 {
+    160
+}
+
+fn default_art_cache_limit_mb() -> u64 {
+    1024
+}
+
+fn default_theme_mode() -> String {
+    "dark".into()
+}
+
+fn default_accent() -> String {
+    "blue".into()
+}
+
+fn default_volume() -> f32 {
+    0.8
 }
 
 pub const SETTINGS_VERSION: u32 = 2;
@@ -572,6 +789,16 @@ impl Default for Settings {
             kiosk: false,
             monitor_index: 0,
             selected_row: None,
+            repeat_delay_ms: default_repeat_delay_ms(),
+            repeat_interval_ms: default_repeat_interval_ms(),
+            invert_stick_x: false,
+            invert_stick_y: false,
+            art_cache_limit_mb: default_art_cache_limit_mb(),
+            theme_mode: default_theme_mode(),
+            accent: default_accent(),
+            sound_volume: default_volume(),
+            ambient: false,
+            onboarded: false,
         }
     }
 }
@@ -579,7 +806,7 @@ impl Default for Settings {
 impl Settings {
     /// Миграции старых схем и приведение значений к разумным
     /// диапазонам. Чистая функция без файлового ввода — покрыта
-    /// тестами; load_with_warning только читает файл и зовёт её.
+    /// тестами; загрузка профилей только читает файл и зовёт её.
     pub fn migrate_and_sanitize(&mut self) {
         // Миграция v0 -> v1: старый дефолт мёртвой зоны 0.35 был
         // слишком большим (стик «тупил»); если пользователь его не
@@ -591,25 +818,22 @@ impl Settings {
             self.version = SETTINGS_VERSION;
         }
         self.deadzone = self.deadzone.clamp(0.02, 0.90);
+        self.repeat_delay_ms = self.repeat_delay_ms.clamp(120, 1200);
+        self.repeat_interval_ms = self.repeat_interval_ms.clamp(50, 600);
+        if self.art_cache_limit_mb > 65_536 {
+            self.art_cache_limit_mb = 65_536;
+        }
         self.ui_scale = self.ui_scale.clamp(0.8, 1.3);
         if self.language != "en" {
             self.language = "ru".into();
         }
-    }
-
-    pub fn load_with_warning() -> (Self, Option<String>) {
-        let path = Library::config_dir().join("settings.json");
-        let (loaded, warning) = load_json::<Settings>(&path);
-        let mut settings = loaded.unwrap_or_default();
-        settings.migrate_and_sanitize();
-        (settings, warning)
-    }
-
-    pub fn save(&self) {
-        let path = Library::config_dir().join("settings.json");
-        if let Err(e) = save_json_atomic(&path, self) {
-            eprintln!("[playdeck] не удалось сохранить настройки: {e}");
+        if !matches!(self.theme_mode.as_str(), "dark" | "light" | "auto") {
+            self.theme_mode = default_theme_mode();
         }
+        if crate::theme::accent_index(&self.accent) == 0 && self.accent != "blue" {
+            self.accent = default_accent();
+        }
+        self.sound_volume = self.sound_volume.clamp(0.0, 1.0);
     }
 }
 
@@ -852,5 +1076,77 @@ mod tests {
         assert_eq!(back.language, "en");
         assert_eq!(back.monitor_index, 2);
         assert_eq!(back.selected_row.as_deref(), Some("steam"));
+    }
+
+    #[test]
+    fn game_extra_merge_keeps_known_and_clears_update() {
+        let mut extra = GameExtra {
+            achievements_unlocked: Some(12),
+            achievements_total: Some(40),
+            update_bytes: Some(1_000),
+            cloud_last_sync: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(extra.achievements_percent(), Some(30));
+        // Новый скан без достижений/облака, но обновление завершено.
+        extra.merge_from(GameExtra::default());
+        assert_eq!(extra.achievements_unlocked, Some(12));
+        assert_eq!(extra.cloud_last_sync, Some(100));
+        assert_eq!(extra.update_bytes, None);
+        // Свежие значения побеждают.
+        extra.merge_from(GameExtra {
+            achievements_unlocked: Some(13),
+            ..Default::default()
+        });
+        assert_eq!(extra.achievements_unlocked, Some(13));
+        assert_eq!(GameExtra::default().achievements_percent(), None);
+    }
+
+    #[test]
+    fn settings_accessibility_defaults_and_clamps() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        settings.migrate_and_sanitize();
+        assert_eq!(settings.repeat_delay_ms, 450);
+        assert_eq!(settings.repeat_interval_ms, 160);
+        assert!(!settings.invert_stick_x && !settings.invert_stick_y);
+        assert_eq!(settings.art_cache_limit_mb, 1024);
+        settings.repeat_delay_ms = 5;
+        settings.repeat_interval_ms = 99_999;
+        settings.migrate_and_sanitize();
+        assert_eq!(settings.repeat_delay_ms, 120);
+        assert_eq!(settings.repeat_interval_ms, 600);
+    }
+    #[test]
+    fn play_history_weekly_is_honest_without_data() {
+        let mut game = Game::steam(570, "Dota 2".into());
+        // Истории нет — честное None, а не 0.
+        assert_eq!(game.playtime_last_week(1_700_000_000), None);
+        let now = 1_700_000_000;
+        game.record_session(now, 3600);
+        game.record_session(now + 60, 1800); // тот же день суммируется
+        game.record_session(now - 3 * 86_400, 7200);
+        game.record_session(now - 30 * 86_400, 99_999); // вне недели
+        assert_eq!(game.playtime_last_week(now), Some(3600 + 1800 + 7200));
+        // Нулевая сессия не создаёт историю.
+        let mut fresh = Game::steam(1, "X".into());
+        fresh.record_session(now, 0);
+        assert_eq!(fresh.playtime_last_week(now), None);
+    }
+
+    #[test]
+    fn settings_theme_volume_sanitize() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"theme_mode":"neon","accent":"plaid","sound_volume":7}"#)
+                .unwrap();
+        settings.migrate_and_sanitize();
+        assert_eq!(settings.theme_mode, "dark");
+        assert_eq!(settings.accent, "blue");
+        assert_eq!(settings.sound_volume, 1.0);
+        assert!(!settings.onboarded && !settings.ambient);
+        let mut light: Settings =
+            serde_json::from_str(r#"{"theme_mode":"light","accent":"pink"}"#).unwrap();
+        light.migrate_and_sanitize();
+        assert_eq!(light.theme_mode, "light");
+        assert_eq!(light.accent, "pink");
     }
 }
