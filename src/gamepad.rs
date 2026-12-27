@@ -11,7 +11,7 @@
 //! Мёртвая зона из настроек применяется честно, без скрытого клампа.
 
 use crate::model::Settings;
-use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
+use gilrs::{Axis, Button, EventType, GamepadId, Gilrs, PowerInfo};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -42,6 +42,57 @@ pub enum Nav {
     /// Быстрая прокрутка триггерами LT/RT (прыжок на несколько карточек).
     PageLeft,
     PageRight,
+    /// Первая карточка ряда / первый пункт списка (клавиша Home).
+    First,
+    /// Последняя карточка ряда / последний пункт списка (End).
+    Last,
+    /// Удалить (клавиша Delete; на геймпаде — Select/View в профилях).
+    Delete,
+}
+
+/// Событие подключения/отключения геймпада на ходу: приложение
+/// показывает тост, подсказки следуют за последним активным.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PadEvent {
+    Connected { name: String, kind: PadKind },
+    Disconnected { name: String, kind: PadKind },
+}
+
+/// Заряд и тип подключения активного геймпада — только то, что
+/// реально отдаёт gilrs (`PowerInfo`). `Unknown` превращается в
+/// `None`: выдуманный процент не показываем.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadPower {
+    /// Проводное подключение (батареи нет или питание по кабелю).
+    Wired,
+    Discharging(u8),
+    Charging(u8),
+    Charged,
+}
+
+impl PadPower {
+    pub fn from_gilrs(info: PowerInfo) -> Option<Self> {
+        match info {
+            PowerInfo::Unknown => None,
+            PowerInfo::Wired => Some(PadPower::Wired),
+            PowerInfo::Discharging(pct) => Some(PadPower::Discharging(pct.min(100))),
+            PowerInfo::Charging(pct) => Some(PadPower::Charging(pct.min(100))),
+            PowerInfo::Charged => Some(PadPower::Charged),
+        }
+    }
+
+    /// Короткая подпись для статус-бара; `None` — показывать нечего.
+    pub fn label(self, ru: bool) -> String {
+        match (self, ru) {
+            (PadPower::Wired, true) => "провод".into(),
+            (PadPower::Wired, false) => "wired".into(),
+            (PadPower::Discharging(pct), _) => format!("{pct}%"),
+            (PadPower::Charging(pct), true) => format!("заряжается · {pct}%"),
+            (PadPower::Charging(pct), false) => format!("charging · {pct}%"),
+            (PadPower::Charged, true) => "заряжен".into(),
+            (PadPower::Charged, false) => "charged".into(),
+        }
+    }
 }
 
 /// Режим опроса геймпада. В специальных режимах настроек навигация
@@ -221,17 +272,15 @@ pub const TEST_BUTTONS: [Button; 17] = [
 pub fn validate_remap(action: &str, button: Button) -> Result<(), String> {
     match button {
         Button::DPadUp | Button::DPadDown | Button::DPadLeft | Button::DPadRight => {
-            Err("Крестовина всегда листает — её нельзя назначить на действие".into())
+            Err("err_remap_dpad".into())
         }
-        Button::Mode => Err("Кнопку Guide перехватывает система, её назначить нельзя".into()),
-        Button::East if action != "back" => {
-            Err("B / ○ всегда означает «назад» — её нельзя назначить на другое действие".into())
-        }
+        Button::Mode => Err("err_remap_guide".into()),
+        Button::East if action != "back" => Err("err_remap_back".into()),
         Button::Start if action != "menu" => Err(
             "Menu / Options всегда открывает настройки — её нельзя назначить на другое действие"
                 .into(),
         ),
-        _ if button_name(button) == "Unknown" => Err("Эту кнопку назначить нельзя".into()),
+        _ if button_name(button) == "Unknown" => Err("err_remap_button".into()),
         _ => Ok(()),
     }
 }
@@ -295,6 +344,18 @@ impl DirectionRepeater {
     /// Подать текущее удерживаемое направление (None — отпущено) и
     /// прошедшее время. Возвращает направление, если пора сработать.
     pub fn update(&mut self, held: Option<Nav>, dt: f32) -> Option<Nav> {
+        self.update_with(held, dt, REPEAT_DELAY, REPEAT_INTERVAL)
+    }
+
+    /// То же с настройками доступности: задержка и интервал повтора
+    /// из настроек пользователя (секунды).
+    pub fn update_with(
+        &mut self,
+        held: Option<Nav>,
+        dt: f32,
+        delay_secs: f32,
+        interval_secs: f32,
+    ) -> Option<Nav> {
         match held {
             None => {
                 self.current = None;
@@ -303,7 +364,7 @@ impl DirectionRepeater {
             }
             Some(dir) if self.current != Some(dir) => {
                 self.current = Some(dir);
-                self.countdown = REPEAT_DELAY;
+                self.countdown = delay_secs.max(0.0);
                 Some(dir)
             }
             Some(dir) => {
@@ -311,7 +372,7 @@ impl DirectionRepeater {
                 if self.countdown <= 0.0 {
                     // Не накапливаем «долг»: максимум одно срабатывание
                     // за кадр, даже после долгой паузы рендера.
-                    self.countdown = REPEAT_INTERVAL;
+                    self.countdown = interval_secs.max(0.01);
                     Some(dir)
                 } else {
                     None
@@ -359,6 +420,7 @@ struct PadState {
     right_stick: (f32, f32),
     triggers: (f32, f32),
     ff_supported: bool,
+    power: Option<PadPower>,
     /// Когда нажата кнопка Confirm (для удержания = меню игры).
     confirm_since: Option<Instant>,
     confirm_fired_context: bool,
@@ -389,6 +451,16 @@ pub struct Gamepads {
     last_active: Option<GamepadId>,
     /// Сколько геймпадов подключено сейчас.
     pub connected_count: usize,
+    /// Заряд/подключение последнего активного (`None` — gilrs не знает).
+    pub power: Option<PadPower>,
+    /// События подключения/отключения с прошлого опроса.
+    events: Vec<PadEvent>,
+    /// Известные геймпады прошлого опроса: id -> (имя, вид).
+    known: HashMap<GamepadId, (String, PadKind)>,
+    /// Первый опрос задаёт базовый набор без тостов: геймпад,
+    /// подключённый до запуска, виден в статус-баре, а не тостом.
+    baseline_done: bool,
+    last_power_poll: Option<Instant>,
 }
 
 impl Gamepads {
@@ -408,6 +480,11 @@ impl Gamepads {
             pads: HashMap::new(),
             last_active: None,
             connected_count: 0,
+            power: None,
+            events: Vec::new(),
+            known: HashMap::new(),
+            baseline_done: false,
+            last_power_poll: None,
         }
     }
 
@@ -453,7 +530,8 @@ impl Gamepads {
 
     /// Удерживаемое направление любого геймпада: крестовина в
     /// приоритете, затем левый и правый стики.
-    fn held_direction(&self, deadzone: f32) -> Option<Nav> {
+    fn held_direction(&self, settings: &Settings) -> Option<Nav> {
+        let deadzone = settings.deadzone;
         // Сначала последний активный, затем остальные.
         let mut states: Vec<&PadState> = Vec::new();
         if let Some(id) = self.last_active {
@@ -478,9 +556,27 @@ impl Gamepads {
                 }
             }
         }
+        // Инверсия стиков из настроек доступности применяется к
+        // обоим стикам; крестовина не инвертируется (она дискретная).
+        let inv = |stick: (f32, f32)| {
+            (
+                if settings.invert_stick_x {
+                    -stick.0
+                } else {
+                    stick.0
+                },
+                if settings.invert_stick_y {
+                    -stick.1
+                } else {
+                    stick.1
+                },
+            )
+        };
         for state in &states {
-            if let Some(dir) = stick_direction(state.left_stick.0, state.left_stick.1, deadzone)
-                .or_else(|| stick_direction(state.right_stick.0, state.right_stick.1, deadzone))
+            let left = inv(state.left_stick);
+            let right = inv(state.right_stick);
+            if let Some(dir) = stick_direction(left.0, left.1, deadzone)
+                .or_else(|| stick_direction(right.0, right.1, deadzone))
             {
                 return Some(dir);
             }
@@ -515,12 +611,59 @@ impl Gamepads {
             }
         }
         self.connected_count = connected.len();
+        // Подключение/отключение на ходу: сравниваем с прошлым
+        // опросом. Первый опрос — базовый набор без событий.
+        let now_known: HashMap<GamepadId, (String, PadKind)> = connected
+            .iter()
+            .map(|(id, (name, _))| (*id, (name.clone(), Self::kind_of(name))))
+            .collect();
+        if self.baseline_done {
+            for (id, (name, kind)) in &now_known {
+                if !self.known.contains_key(id) {
+                    self.events.push(PadEvent::Connected {
+                        name: name.clone(),
+                        kind: *kind,
+                    });
+                    crate::log::info(format!("геймпад подключён: {name}"));
+                }
+            }
+            for (id, (name, kind)) in &self.known {
+                if !now_known.contains_key(id) {
+                    self.events.push(PadEvent::Disconnected {
+                        name: name.clone(),
+                        kind: *kind,
+                    });
+                    crate::log::info(format!("геймпад отключён: {name}"));
+                }
+            }
+        }
+        self.baseline_done = true;
+        self.known = now_known;
         self.pads.retain(|id, _| connected.contains_key(id));
         for (id, (name, ff)) in &connected {
             let state = self.pads.entry(*id).or_default();
             state.kind = Self::kind_of(name);
             state.name = name.clone();
             state.ff_supported = *ff;
+        }
+        // Заряд опрашиваем не каждый кадр (на Windows это COM-вызов
+        // WGI / XInput), а раз в две секунды и при смене активного.
+        let power_due = self
+            .last_power_poll
+            .map(|at| at.elapsed() > std::time::Duration::from_secs(2))
+            .unwrap_or(true);
+        if power_due {
+            self.last_power_poll = Some(Instant::now());
+            let powers: Vec<(GamepadId, Option<PadPower>)> = gilrs
+                .gamepads()
+                .filter(|(_, pad)| pad.is_connected())
+                .map(|(id, pad)| (id, PadPower::from_gilrs(pad.power_info())))
+                .collect();
+            for (id, power) in powers {
+                if let Some(state) = self.pads.get_mut(&id) {
+                    state.power = power;
+                }
+            }
         }
         if self
             .last_active
@@ -631,6 +774,7 @@ impl Gamepads {
                 self.right_stick = state.right_stick;
                 self.triggers = state.triggers;
                 self.ff_supported = state.ff_supported;
+                self.power = state.power;
             }
             None => {
                 self.kind = PadKind::None;
@@ -640,19 +784,22 @@ impl Gamepads {
                 self.right_stick = (0.0, 0.0);
                 self.triggers = (0.0, 0.0);
                 self.ff_supported = false;
+                self.power = None;
                 self.repeater.reset();
                 self.page_repeater.reset();
             }
         }
 
         if capture == Capture::Normal && self.kind != PadKind::None {
-            let held = self.held_direction(settings.deadzone);
-            if let Some(dir) = self.repeater.update(held, dt) {
+            let held = self.held_direction(settings);
+            let delay = settings.repeat_delay_ms as f32 / 1000.0;
+            let interval = settings.repeat_interval_ms as f32 / 1000.0;
+            if let Some(dir) = self.repeater.update_with(held, dt, delay, interval) {
                 actions.push(dir);
             }
             // Триггеры: тот же спокойный повторитель, шаг больше.
             let page = self.held_page();
-            if let Some(dir) = self.page_repeater.update(page, dt) {
+            if let Some(dir) = self.page_repeater.update_with(page, dt, delay, interval) {
                 actions.push(dir);
             }
         } else {
@@ -662,12 +809,17 @@ impl Gamepads {
         actions
     }
 
+    /// Забрать события подключения/отключения для тостов.
+    pub fn take_events(&mut self) -> Vec<PadEvent> {
+        std::mem::take(&mut self.events)
+    }
+
     /// Вибрация заданной силы на последнем активном геймпаде
     /// (или на любом с force feedback).
     fn vibrate_magnitude(&mut self, magnitude: u16, ms: u32) -> Result<String, String> {
         use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Replay, Ticks};
         let Some(gilrs) = &mut self.gilrs else {
-            return Err("Геймпад не найден".into());
+            return Err("err_no_gamepad".into());
         };
         let mut ids: Vec<_> = gilrs
             .gamepads()
@@ -721,6 +873,40 @@ impl Gamepads {
     /// нет устройства или ff — просто нет вибрации.
     pub fn vibrate_light(&mut self) {
         let _ = self.vibrate_magnitude(11_000, 55);
+    }
+
+    /// Один шаг паттерна вибрации (сила, длительность мс).
+    pub fn vibrate_step(&mut self, magnitude: u16, ms: u32) {
+        let _ = self.vibrate_magnitude(magnitude, ms);
+    }
+}
+
+/// Паттерны вибрации по событиям: подтверждение, ошибка, граница
+/// ряда и запуск игры различаются на ощупь, а не одним импульсом.
+/// Шаг: (сила 0..=65535, длительность мс, задержка перед шагом мс).
+/// Последовательность отыгрывает приложение (очередь в update),
+/// потому что gilrs-эффект — один импульс за раз.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VibratePattern {
+    /// Смена фокуса: едва заметный тик.
+    Focus,
+    /// Подтверждение: короткий уверенный импульс.
+    Confirm,
+    /// Ошибка/недоступно: два низких толчка.
+    Error,
+    /// Граница ряда/списка: глухой упор.
+    RowEdge,
+    /// Запуск игры: нарастающая пара импульсов.
+    Launch,
+}
+
+pub fn pattern_steps(pattern: VibratePattern) -> &'static [(u16, u32, u32)] {
+    match pattern {
+        VibratePattern::Focus => &[(11_000, 55, 0)],
+        VibratePattern::Confirm => &[(26_000, 90, 0)],
+        VibratePattern::Error => &[(34_000, 110, 0), (34_000, 140, 170)],
+        VibratePattern::RowEdge => &[(20_000, 130, 0)],
+        VibratePattern::Launch => &[(22_000, 90, 0), (44_000, 220, 140)],
     }
 }
 
@@ -838,5 +1024,64 @@ mod tests {
             Some(Nav::Search)
         );
         assert_eq!(PadKind::default(), PadKind::None);
+    }
+
+    #[test]
+    fn pad_power_unknown_is_honest_none() {
+        assert_eq!(PadPower::from_gilrs(PowerInfo::Unknown), None);
+        assert_eq!(
+            PadPower::from_gilrs(PowerInfo::Wired),
+            Some(PadPower::Wired)
+        );
+        assert_eq!(
+            PadPower::from_gilrs(PowerInfo::Discharging(140)),
+            Some(PadPower::Discharging(100))
+        );
+        assert_eq!(PadPower::Discharging(80).label(true), "80%");
+        assert_eq!(PadPower::Wired.label(true), "провод");
+        assert!(PadPower::Charging(50).label(false).contains("50%"));
+    }
+
+    #[test]
+    fn repeater_respects_custom_speed() {
+        // Быстрый пресет: задержка 0.2, интервал 0.08.
+        let mut r = DirectionRepeater::new();
+        let dt = 1.0 / 60.0;
+        assert_eq!(
+            r.update_with(Some(Nav::Down), dt, 0.2, 0.08),
+            Some(Nav::Down)
+        );
+        let mut steps = 0;
+        for _ in 0..60 {
+            if r.update_with(Some(Nav::Down), dt, 0.2, 0.08).is_some() {
+                steps += 1;
+            }
+        }
+        // За секунду удержания быстрый пресет даёт заметно больше
+        // шагов, чем стандартный (~7), но не лавину.
+        assert!((9..=14).contains(&steps), "шагов: {steps}");
+        // Медленный пресет: задержка 0.6, интервал 0.22.
+        let mut r = DirectionRepeater::new();
+        assert!(r.update_with(Some(Nav::Down), dt, 0.6, 0.22).is_some());
+        let mut steps = 0;
+        for _ in 0..60 {
+            if r.update_with(Some(Nav::Down), dt, 0.6, 0.22).is_some() {
+                steps += 1;
+            }
+        }
+        assert!(steps <= 3, "шагов: {steps}");
+    }
+    #[test]
+    fn vibration_patterns_differ_by_event() {
+        // Ошибка и запуск — двухшаговые, фокус — самый слабый и короткий.
+        assert_eq!(pattern_steps(VibratePattern::Error).len(), 2);
+        assert_eq!(pattern_steps(VibratePattern::Launch).len(), 2);
+        let focus = pattern_steps(VibratePattern::Focus)[0];
+        let confirm = pattern_steps(VibratePattern::Confirm)[0];
+        let edge = pattern_steps(VibratePattern::RowEdge)[0];
+        assert!(focus.0 < confirm.0 && focus.1 < edge.1);
+        // Запуск нарастает: второй импульс сильнее первого.
+        let launch = pattern_steps(VibratePattern::Launch);
+        assert!(launch[1].0 > launch[0].0 && launch[1].2 > 0);
     }
 }
