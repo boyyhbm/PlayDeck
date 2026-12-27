@@ -43,17 +43,46 @@ pub fn should_update(current: &str, installed: Option<&str>) -> bool {
 }
 
 /// При запуске: установиться впервые или обновить установленную копию,
-/// если запущен более новый exe. Возвращает текст тоста, если что-то
-/// реально изменилось.
+/// если запущен более новый exe. B11: работа идёт в фоновом потоке
+/// (копирование exe + PowerShell для ярлыков не блокирует второй
+/// кадр), функция возвращается сразу. Результат для тоста UI
+/// забирает через `take_self_install_message()`; до переезда UI
+/// результат хотя бы честно пишется в лог.
 pub fn maybe_self_install() -> Option<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return None;
+    }
     #[cfg(windows)]
     {
-        windows::maybe_self_install()
+        let _ = std::thread::Builder::new()
+            .name("playdeck-self-install".into())
+            .spawn(|| {
+                if let Some(message) = windows::maybe_self_install() {
+                    crate::log::info(format!("самоустановка: {message}"));
+                    if let Ok(mut slot) = self_install_message().lock() {
+                        *slot = Some(message);
+                    }
+                }
+            });
     }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    None
+}
+
+fn self_install_message() -> &'static std::sync::Mutex<Option<String>> {
+    static MESSAGE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    MESSAGE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Забрать результат фоновой самоустановки для тоста (один раз).
+#[allow(dead_code)] // потребитель — UX-этап (опрос в update)
+pub fn take_self_install_message() -> Option<String> {
+    self_install_message()
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
 }
 
 /// Принудительная установка/обновление ярлыков из настроек.
@@ -268,11 +297,28 @@ mod tests {
 
 // --- Автозапуск и мониторы ------------------------------------------------
 
-/// Включить/выключить автозапуск PlayDeck с системой.
+/// Автозапуск глобальный для пользователя ОС, а не per-profile:
+/// запись одна на машину (HKCU Run / autostart .desktop), профили
+/// PlayDeck только хранят флаг настройки. Включение в одном
+/// профиле включает автозапуск для всех — это честно отражено в
+/// описании настройки и в логе, а не маскируется под per-profile.
+#[allow(dead_code)] // факт для UI-этапа/диагностики
+pub const AUTOSTART_IS_GLOBAL: bool = true;
+
+/// Включить/выключить автозапуск PlayDeck с системой (глобально
+/// для пользователя ОС, см. AUTOSTART_IS_GLOBAL).
 /// Windows: значение PlayDeck в HKCU\...\CurrentVersion\Run —
 /// надёжный per-user способ без прав администратора.
 /// Linux: ~/.config/autostart/playdeck.desktop.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    crate::log::info(format!(
+        "автозапуск {} (глобально для пользователя ОС, не per-profile)",
+        if enabled {
+            "включён"
+        } else {
+            "выключен"
+        }
+    ));
     #[cfg(windows)]
     {
         use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
@@ -332,6 +378,27 @@ pub type MonitorRect = (i32, i32, u32, u32);
 /// монитор (OuterPosition) и включает borderless fullscreen уже там —
 /// winit разворачивает окно на мониторе, где оно находится.
 pub fn list_monitors() -> Vec<MonitorRect> {
+    // Кэш на 5 секунд: на Linux это спавн xrandr, из UI дёргать
+    // каждый кадр/открытие настроек синхронно нельзя.
+    use std::sync::Mutex;
+    type MonitorsCache = Mutex<Option<(std::time::Instant, Vec<MonitorRect>)>>;
+    static CACHE: std::sync::OnceLock<MonitorsCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, monitors)) = guard.as_ref() {
+            if at.elapsed() < std::time::Duration::from_secs(5) {
+                return monitors.clone();
+            }
+        }
+    }
+    let monitors = list_monitors_fresh();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), monitors.clone()));
+    }
+    monitors
+}
+
+fn list_monitors_fresh() -> Vec<MonitorRect> {
     #[cfg(windows)]
     {
         monitors_impl::list_monitors()

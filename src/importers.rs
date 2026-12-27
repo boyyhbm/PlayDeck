@@ -15,7 +15,7 @@
 //! - На Linux/macOS этих источников нет: скан возвращает `None`,
 //!   и библиотека не трогается.
 
-use crate::model::{Game, Source};
+use crate::model::{Game, ScanOutcome, Source};
 use std::path::{Path, PathBuf};
 
 // --- Epic Games -----------------------------------------------------------
@@ -71,12 +71,17 @@ pub fn game_from_epic_manifest(text: &str) -> Option<Game> {
     Some(game)
 }
 
-/// `None` — папки манифестов нет (Epic не установлен), библиотеку
-/// трогать нельзя. `Some(vec![])` — Epic есть, игр нет.
-pub fn scan_epic() -> Option<Vec<Game>> {
+/// Скан Epic с контрактом частичности (B1): нечитаемый или битый
+/// манифест — `Partial` (найденное добавляем, удаления не делаем),
+/// папки манифестов нет — `NotFound`. DLC без exe — не частичность,
+/// а нормальный пропуск. Игра на отключённом диске остаётся в
+/// манифестах, поэтому сама по себе частичности не создаёт.
+pub fn scan_epic_outcome() -> ScanOutcome {
     #[cfg(windows)]
     {
-        let program_data = std::env::var_os("ProgramData")?;
+        let Some(program_data) = std::env::var_os("ProgramData") else {
+            return ScanOutcome::NotFound;
+        };
         let manifests = PathBuf::from(program_data)
             .join("Epic")
             .join("EpicGamesLauncher")
@@ -86,27 +91,54 @@ pub fn scan_epic() -> Option<Vec<Game>> {
     }
     #[cfg(not(windows))]
     {
-        None
+        ScanOutcome::NotFound
     }
 }
 
+/// Совместимость со старым контрактом `Option<Vec<Game>>`.
+#[allow(dead_code)] // legacy-обёртка этапа 1, app ходит в *_outcome/fetch_cancellable
+pub fn scan_epic() -> Option<Vec<Game>> {
+    scan_epic_outcome().into_legacy_option()
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
-fn scan_epic_dir(manifests: &Path) -> Option<Vec<Game>> {
-    let entries = std::fs::read_dir(manifests).ok()?;
+fn scan_epic_dir(manifests: &Path) -> ScanOutcome {
+    let Ok(entries) = std::fs::read_dir(manifests) else {
+        return ScanOutcome::NotFound;
+    };
     let mut games = Vec::new();
-    for entry in entries.flatten() {
+    let mut missing = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                missing.push(format!("манифесты Epic не читаются полностью: {e}"));
+                continue;
+            }
+        };
         let path = entry.path();
-        if path.extension().map(|e| e == "item").unwrap_or(false) {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Some(game) = game_from_epic_manifest(&text) {
+        if !path.extension().map(|e| e == "item").unwrap_or(false) {
+            continue;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                    missing.push(format!("манифест {} повреждён", path.display()));
+                } else if let Some(game) = game_from_epic_manifest(&text) {
                     games.push(game);
                 }
+                // Валидный JSON без LaunchExecutable — DLC, пропуск.
             }
+            Err(e) => missing.push(format!("манифест {} не читается: {e}", path.display())),
         }
     }
     games.sort_by_key(|a| a.title.to_lowercase());
     games.dedup_by(|a, b| a.id == b.id);
-    Some(games)
+    if missing.is_empty() {
+        ScanOutcome::Complete(games)
+    } else {
+        ScanOutcome::Partial { games, missing }
+    }
 }
 
 /// Percent-encoding одного сегмента URI (AppName может содержать пробелы).
@@ -160,8 +192,10 @@ pub fn game_from_gog_values(
     Some(game)
 }
 
-/// `None` — ветки реестра GOG нет, библиотеку трогать нельзя.
-pub fn scan_gog() -> Option<Vec<Game>> {
+/// Скан GOG с контрактом частичности: ветки реестра нет —
+/// `NotFound`; подветка игры не открылась/не перечислилась —
+/// `Partial` (удаления по такому скану запрещены).
+pub fn scan_gog_outcome() -> ScanOutcome {
     #[cfg(windows)]
     {
         use winreg::enums::HKEY_LOCAL_MACHINE;
@@ -169,6 +203,7 @@ pub fn scan_gog() -> Option<Vec<Game>> {
         let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
         let mut found_any_key = false;
         let mut games = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
         for branch in [
             r"SOFTWARE\WOW6432Node\GOG.com\Games",
             r"SOFTWARE\GOG.com\Games",
@@ -177,9 +212,20 @@ pub fn scan_gog() -> Option<Vec<Game>> {
                 continue;
             };
             found_any_key = true;
-            for sub_name in key.enum_keys().flatten() {
-                let Ok(sub) = key.open_subkey(&sub_name) else {
-                    continue;
+            for sub_name in key.enum_keys() {
+                let sub_name = match sub_name {
+                    Ok(name) => name,
+                    Err(e) => {
+                        missing.push(format!("реестр GOG {branch} не перечислился: {e}"));
+                        continue;
+                    }
+                };
+                let sub = match key.open_subkey(&sub_name) {
+                    Ok(sub) => sub,
+                    Err(e) => {
+                        missing.push(format!("реестр GOG {branch}\\{sub_name}: {e}"));
+                        continue;
+                    }
                 };
                 let name: Option<String> = sub.get_value("gameName").ok();
                 let exe: Option<String> = sub.get_value("exe").ok();
@@ -196,16 +242,26 @@ pub fn scan_gog() -> Option<Vec<Game>> {
             }
         }
         if !found_any_key {
-            return None;
+            return ScanOutcome::NotFound;
         }
         games.sort_by_key(|a| a.title.to_lowercase());
         games.dedup_by(|a, b| a.id == b.id);
-        Some(games)
+        if missing.is_empty() {
+            ScanOutcome::Complete(games)
+        } else {
+            ScanOutcome::Partial { games, missing }
+        }
     }
     #[cfg(not(windows))]
     {
-        None
+        ScanOutcome::NotFound
     }
+}
+
+/// Совместимость со старым контрактом `Option<Vec<Game>>`.
+#[allow(dead_code)] // legacy-обёртка этапа 1, app ходит в *_outcome/fetch_cancellable
+pub fn scan_gog() -> Option<Vec<Game>> {
+    scan_gog_outcome().into_legacy_option()
 }
 
 // --- Xbox app -------------------------------------------------------------
@@ -274,41 +330,102 @@ fn collect_exes(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64)>) {
     }
 }
 
-/// `None` — ни одной папки XboxGames нет, библиотеку трогать нельзя.
-pub fn scan_xbox() -> Option<Vec<Game>> {
+/// Скан Xbox с контрактом частичности. Честное ограничение: по
+/// одному отсутствующему диску нельзя понять, отключили его или
+/// его никогда не было, поэтому вызывающий может передать папки
+/// уже известных Xbox-игр (`known_game_dirs`): если диск известной
+/// игры недоступен — скан частичный и удаления запрещены. Папка
+/// игры без exe (контент не докачан/диск сыплется) — тоже
+/// частичность, а не «игра удалена».
+#[allow(dead_code)] // legacy-обёртка этапа 1, app ходит в *_outcome/fetch_cancellable
+pub fn scan_xbox_outcome() -> ScanOutcome {
+    scan_xbox_outcome_known(&[])
+}
+
+#[allow(dead_code)] // потребитель — UX-этап (известные папки из библиотеки)
+pub fn scan_xbox_outcome_known(known_game_dirs: &[PathBuf]) -> ScanOutcome {
     #[cfg(windows)]
     {
-        let mut found_root = false;
-        let mut games = Vec::new();
-        for drive in ["C", "D", "E", "F"] {
-            let root = PathBuf::from(format!(r"{drive}:\XboxGames"));
-            let Ok(entries) = std::fs::read_dir(&root) else {
-                continue;
-            };
-            found_root = true;
-            for entry in entries.flatten() {
-                let dir = entry.path();
-                if !dir.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let content = dir.join("Content");
-                let scan_dir = if content.is_dir() { content } else { dir };
-                if let Some(game) = game_from_xbox_folder(&name, &scan_dir) {
-                    games.push(game);
-                }
-            }
-        }
-        if !found_root {
-            return None;
-        }
-        games.sort_by_key(|a| a.title.to_lowercase());
-        games.dedup_by(|a, b| a.id == b.id);
-        Some(games)
+        let roots: Vec<PathBuf> = ["C", "D", "E", "F"]
+            .iter()
+            .map(|drive| PathBuf::from(format!(r"{drive}:\XboxGames")))
+            .collect();
+        scan_xbox_roots(&roots, known_game_dirs)
     }
     #[cfg(not(windows))]
     {
-        None
+        let _ = known_game_dirs;
+        ScanOutcome::NotFound
+    }
+}
+
+/// Совместимость со старым контрактом `Option<Vec<Game>>`.
+#[allow(dead_code)] // legacy-обёртка этапа 1, app ходит в *_outcome/fetch_cancellable
+pub fn scan_xbox() -> Option<Vec<Game>> {
+    scan_xbox_outcome().into_legacy_option()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn scan_xbox_roots(roots: &[PathBuf], known_game_dirs: &[PathBuf]) -> ScanOutcome {
+    let mut found_root = false;
+    let mut games = Vec::new();
+    let mut missing = Vec::new();
+    // Диск известной игры недоступен — частичный скан.
+    for dir in known_game_dirs {
+        if !dir.exists() {
+            missing.push(format!(
+                "папка известной Xbox-игры {} недоступна",
+                dir.display()
+            ));
+        }
+    }
+    for root in roots {
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(_) => continue, // папки XboxGames на этом диске нет
+        };
+        found_root = true;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    missing.push(format!("{} не читается полностью: {e}", root.display()));
+                    continue;
+                }
+            };
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let content = dir.join("Content");
+            let scan_dir = if content.is_dir() {
+                content
+            } else {
+                dir.clone()
+            };
+            match game_from_xbox_folder(&name, &scan_dir) {
+                Some(game) => games.push(game),
+                None => missing.push(format!(
+                    "папка Xbox-игры {} без исполняемого файла",
+                    dir.display()
+                )),
+            }
+        }
+    }
+    if !found_root {
+        return if missing.is_empty() {
+            ScanOutcome::NotFound
+        } else {
+            ScanOutcome::Partial { games, missing }
+        };
+    }
+    games.sort_by_key(|a| a.title.to_lowercase());
+    games.dedup_by(|a, b| a.id == b.id);
+    if missing.is_empty() {
+        ScanOutcome::Complete(games)
+    } else {
+        ScanOutcome::Partial { games, missing }
     }
 }
 
@@ -386,6 +503,63 @@ mod tests {
         );
         assert!(game_from_gog_values("1", None, Some("x.exe"), None).is_none());
         assert!(game_from_gog_values("", Some("Game"), None, None).is_none());
+    }
+
+    #[test]
+    fn epic_broken_manifest_is_partial_not_empty() {
+        let dir = std::env::temp_dir().join(format!("playdeck-epic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("good.item"), EPIC_MANIFEST).unwrap();
+        std::fs::write(dir.join("broken.item"), "{не json").unwrap();
+        match scan_epic_dir(&dir) {
+            ScanOutcome::Partial { games, missing } => {
+                assert_eq!(games.len(), 1);
+                assert_eq!(missing.len(), 1);
+            }
+            other => panic!("ожидался Partial, получен {other:?}"),
+        }
+        // DLC (валидный JSON без exe) частичности не создаёт.
+        std::fs::remove_file(dir.join("broken.item")).unwrap();
+        let dlc = EPIC_MANIFEST.replace(
+            "FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe",
+            "",
+        );
+        std::fs::write(dir.join("dlc.item"), dlc).unwrap();
+        assert!(matches!(scan_epic_dir(&dir), ScanOutcome::Complete(g) if g.len() == 1));
+        assert!(matches!(
+            scan_epic_dir(&dir.join("нет-такой")),
+            ScanOutcome::NotFound
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xbox_missing_known_dir_and_exeless_folder_are_partial() {
+        let root = std::env::temp_dir().join(format!("playdeck-xbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let games_root = root.join("XboxGames");
+        let halo = games_root.join("Halo").join("Content");
+        std::fs::create_dir_all(&halo).unwrap();
+        std::fs::write(halo.join("HaloInfinite.exe"), vec![0u8; 1024]).unwrap();
+        // Полный скан.
+        assert!(matches!(
+            scan_xbox_roots(std::slice::from_ref(&games_root), &[]),
+            ScanOutcome::Complete(g) if g.len() == 1
+        ));
+        // Известная игра на отключённом диске — частичный.
+        let known = vec![root.join("gone-drive").join("XboxGames").join("Forza")];
+        assert!(matches!(
+            scan_xbox_roots(std::slice::from_ref(&games_root), &known),
+            ScanOutcome::Partial { .. }
+        ));
+        // Папка игры без exe — частичный, а не удаление.
+        std::fs::create_dir_all(games_root.join("EmptyGame").join("Content")).unwrap();
+        assert!(matches!(
+            scan_xbox_roots(std::slice::from_ref(&games_root), &[]),
+            ScanOutcome::Partial { games, .. } if games.len() == 1
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

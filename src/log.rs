@@ -42,6 +42,11 @@ pub struct Logger {
     max_bytes: u64,
     keep: usize,
     recent_errors: VecDeque<String>,
+    /// Постоянно открытый файл лога и его текущий размер: раньше
+    /// каждое сообщение открывало файл и делало metadata — лишние
+    /// syscall'ы на горячем пути ошибок арта/скана.
+    file: Option<std::fs::File>,
+    current_size: u64,
 }
 
 impl Logger {
@@ -55,6 +60,8 @@ impl Logger {
             max_bytes,
             keep,
             recent_errors: VecDeque::new(),
+            file: None,
+            current_size: 0,
         }
     }
 
@@ -94,18 +101,36 @@ impl Logger {
                 self.recent_errors.pop_front();
             }
         }
-        let _ = std::fs::create_dir_all(&self.dir);
-        let path = self.log_path();
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if size > 0 && size + entry.len() as u64 > self.max_bytes {
-            self.rotate();
+        if self.file.is_none() {
+            let _ = std::fs::create_dir_all(&self.dir);
+            let path = self.log_path();
+            self.current_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            self.file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .ok();
         }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = file.write_all(entry.as_bytes());
+        if self.current_size > 0 && self.current_size + entry.len() as u64 > self.max_bytes {
+            // Ротация: закрыть дескриптор, сдвинуть архивы, открыть заново.
+            self.file = None;
+            self.rotate();
+            self.current_size = 0;
+            self.file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.log_path())
+                .ok();
+        }
+        if let Some(file) = self.file.as_mut() {
+            if file.write_all(entry.as_bytes()).is_ok() {
+                self.current_size += entry.len() as u64;
+            } else {
+                // Дескриптор протух (папку удалили при деинсталляции
+                // и т.п.): следующее сообщение переоткроет файл.
+                self.file = None;
+                self.current_size = 0;
+            }
         }
         // В dev-сборке дублируем в консоль — так ошибки видны при
         // разработке без открытия файла.
