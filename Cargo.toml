@@ -1,9 +1,16 @@
 [package]
 name = "playdeck"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "PlayDeck — a premium console-style shell for your PC game library"
 license = "MIT"
+
+[features]
+# Отладочные env-хуки PLAYDECK_* (окно, второй экземпляр, экраны
+# для снапшотов). В release без этой фичи хуки выключены; debug-
+# сборки включают их через debug_assertions. Снапшоты собираются
+# с --features dev-hooks (tools/snapshot.sh).
+dev-hooks = []
 
 [dependencies]
 egui = "0.32"
@@ -13,7 +20,10 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+# TLS: rustls на ring вместо aws-lc (aws-lc-sys требует cmake/nasm
+# и ломает кросс-сборку windows-gnu с Linux; ring собирается cc).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rfd = "0.15"
 
 # eframe по платформам: wayland/x11 нужны только не-Windows
@@ -34,5 +44,8 @@ strip = true
 [profile.dev]
 debug = 0
 
-[target.'cfg(windows)'.build-dependencies]
+# winres безусловная: build.rs решает по CARGO_CFG_TARGET_OS
+# (target, а не хост), поэтому крейт нужен и при кросс-сборке
+# с Linux на Windows. На не-Windows target он просто не вызывается.
+[build-dependencies]
 winres = "0.1"

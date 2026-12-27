@@ -194,8 +194,18 @@ fn main() {
         // font the binary embeds: a truncated or substituted file
         // must fail the build, not ship.
         let tmp = out_dir.join(format!("{name}.download"));
+        // Таймауты: сборка не должна висеть на сети бесконечно.
         let status = Command::new("curl")
-            .args(["-fsSL", "-o"])
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "60",
+                "--retry",
+                "2",
+                "-o",
+            ])
             .arg(&tmp)
             .arg(url)
             .status()
@@ -320,21 +330,24 @@ fn make_ico() -> Vec<u8> {
 }
 
 fn embed_windows_icon() {
+    // Решение — по TARGET, а не по хосту сборки: при кросс-сборке
+    // Linux -> Windows иконка тоже должна встроиться. Раньше
+    // #[cfg(windows)] в build.rs означал хост, и кросс-сборка
+    // молча теряла иконку. winres поэтому безусловная
+    // build-dependency (на не-Windows target просто не зовётся).
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let ico_path = out_dir.join("playdeck.ico");
     std::fs::write(&ico_path, make_ico()).expect("write playdeck.ico");
-    #[cfg(windows)]
-    {
-        let mut res = winres::WindowsResource::new();
-        res.set_icon(ico_path.to_str().unwrap());
-        res.set("ProductName", "PlayDeck");
-        res.set("FileDescription", "PlayDeck — твоя приставка");
-        res.set("CompanyName", "PlayDeck");
-        if let Err(e) = res.compile() {
-            println!("cargo:warning=winres: {e}");
-        }
+    let mut res = winres::WindowsResource::new();
+    res.set_icon(ico_path.to_str().unwrap());
+    res.set("ProductName", "PlayDeck");
+    res.set("FileDescription", "PlayDeck — твоя приставка");
+    res.set("CompanyName", "PlayDeck");
+    if let Err(e) = res.compile() {
+        println!("cargo:warning=winres: {e}");
     }
 }
