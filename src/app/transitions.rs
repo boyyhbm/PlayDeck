@@ -9,7 +9,19 @@
 
 use super::*;
 
-pub(super) const TRANSITION_SECS: f32 = 0.26;
+/// Открытие экрана: 0.24 с — при 60 fps это ~14 кадров плавного
+/// движения (не ступенчатого, как на прежних 30 fps).
+pub(super) const TRANSITION_SECS: f32 = 0.24;
+/// Вуаль закрытия: чуть короче открытия, 0.22 с (~13 кадров).
+pub(super) const CLOSE_VEIL_SECS: f32 = 0.22;
+
+/// Easing перехода: ease-out cubic — быстрый старт от точки
+/// вызова и мягкая посадка на место, как на PS5. Монотонна,
+/// концы ровно 0 и 1, шаг между кадрами 60 fps без рывков.
+pub(super) fn transition_ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
 
 impl PlayDeck {
     /// Начать переход открытия экрана от точки вызова.
@@ -36,7 +48,7 @@ impl PlayDeck {
     pub(super) fn transition_progress(&self, kind: ScreenKind) -> f32 {
         match &self.transition {
             Some(t) if t.kind == kind => {
-                smoothstep(t.started.elapsed().as_secs_f32() / TRANSITION_SECS)
+                transition_ease(t.started.elapsed().as_secs_f32() / TRANSITION_SECS)
             }
             _ => 1.0,
         }
@@ -92,11 +104,13 @@ impl PlayDeck {
         let Some(since) = self.close_veil else {
             return;
         };
-        let t = since.elapsed().as_secs_f32() / 0.18;
+        let t = since.elapsed().as_secs_f32() / CLOSE_VEIL_SECS;
         if t >= 1.0 {
             self.close_veil = None;
             return;
         }
+        // Затухание с easing, а не линейной ступенькой альфы.
+        let t = transition_ease(t);
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("close_veil"),
@@ -132,11 +146,32 @@ impl PlayDeck {
 
 #[cfg(test)]
 mod tests {
-    use super::TRANSITION_SECS;
+    use super::{transition_ease, CLOSE_VEIL_SECS, TRANSITION_SECS};
 
     #[test]
     fn transition_is_short() {
-        let secs = TRANSITION_SECS;
-        assert!(secs > 0.1 && secs < 0.5);
+        // Диапазон PS5-подобных переходов: 0.22–0.28 с.
+        assert!((0.22..=0.28).contains(&TRANSITION_SECS));
+        assert!((0.22..=0.28).contains(&CLOSE_VEIL_SECS));
+    }
+
+    #[test]
+    fn ease_is_smooth_at_60fps() {
+        assert_eq!(transition_ease(0.0), 0.0);
+        assert_eq!(transition_ease(1.0), 1.0);
+        assert_eq!(transition_ease(-1.0), 0.0);
+        assert_eq!(transition_ease(2.0), 1.0);
+        // Кадры 60 fps за время перехода: монотонно, без ступенек
+        // (ни один шаг не съедает больше трети пути) и без пауз
+        // (каждый кадр реально двигает панель).
+        let frames = (TRANSITION_SECS * 60.0).ceil() as usize;
+        let mut prev = 0.0;
+        for i in 1..=frames {
+            let p = transition_ease(i as f32 / frames as f32);
+            assert!(p > prev, "кадр {i}: {p} <= {prev}");
+            assert!(p - prev < 0.34, "кадр {i}: рывок {}", p - prev);
+            prev = p;
+        }
+        assert_eq!(prev, 1.0);
     }
 }

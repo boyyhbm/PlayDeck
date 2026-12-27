@@ -5,89 +5,170 @@ impl PlayDeck {
     // Back — закрыть. Проверка мёртвых зон, тестер и переназначение —
     // отдельные режимы с явным входом и выходом кнопкой «назад».
 
+    /// Настройки — полноэкранный экран приставки, а не модалка
+    /// поверх библиотеки: непрозрачный фон на весь экран, контент
+    /// колонкой по центру (на ultrawide не растягивается по краям),
+    /// разделы слева не сжимаются на маленьком экране.
     pub(super) fn draw_settings(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
+        // Фон — Background, контент-Area — Middle: иначе слой фона
+        // перекрывает контент (порядок внутри одного Order не задан).
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Background,
-            egui::Id::new("settings_dim"),
+            egui::Id::new("settings_screen_bg"),
         ));
-        // Размытый фон игры под настройками + вуаль темы.
-        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Settings, 190);
+        // Непрозрачная подложка: ряды библиотеки не просвечивают.
+        painter.rect_filled(screen, CornerRadius::ZERO, self.theme.bg);
+        // Живой фон игры под сильной вуалью — сцена, а не чёрный экран.
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Settings, 218);
+        // Мягкое акцентное свечение сверху, как на главном экране.
+        radial_glow(
+            &painter,
+            Pos2::new(screen.center().x, screen.top() - screen.height() * 0.35),
+            screen.width() * 0.55,
+            self.theme.accent,
+            40,
+        );
 
-        let window_w = 1240.0_f32.min(screen.width() - 32.0).max(680.0);
-        let window_h = if self.settings_mode == SettingsMode::List {
-            (screen.height() * 0.92).min(screen.height() - 24.0)
-        } else {
-            680.0_f32.min(screen.height() - 24.0)
-        };
         let progress = self.transition_progress(ScreenKind::Settings);
         let slide = (1.0 - progress) * 36.0;
-        egui::Window::new(self.t("settings"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, slide))
-            .fixed_size(Vec2::new(window_w, window_h))
-            .frame(
-                egui::Frame::NONE
-                    .fill(self.theme.surface)
-                    .corner_radius(CornerRadius::same(26))
-                    .inner_margin(egui::Margin::same(30))
-                    .stroke(Stroke::new(1.0_f32, alpha(self.theme.ink, 44))),
-            )
+        let content_w = 1280.0_f32.min(screen.width() - 96.0).max(620.0);
+        let content = Rect::from_min_size(
+            Pos2::new(
+                screen.center().x - content_w / 2.0,
+                screen.top() + 40.0 + slide,
+            ),
+            Vec2::new(content_w, (screen.height() - 80.0).max(420.0)),
+        );
+        egui::Area::new(egui::Id::new("settings_screen"))
+            .order(egui::Order::Middle)
+            .fixed_pos(content.min)
             .show(ctx, |ui| {
-                ui.set_width(window_w - 60.0);
-                self.settings_header(ui);
-                match self.settings_mode.clone() {
-                    SettingsMode::List => {
-                        ui.horizontal_top(|ui| {
-                            // Разделы слева.
-                            ui.vertical(|ui| {
-                                ui.set_width(248.0);
-                                self.settings_sections(ui);
-                            });
-                            ui.add_space(18.0);
-                            ui.vertical(|ui| {
-                                ui.set_width(window_w - 60.0 - 248.0 - 18.0);
-                                self.settings_search_bar(ui);
-                                egui::ScrollArea::vertical()
-                                    .max_height((window_h - 250.0).max(200.0))
-                                    .show(ui, |ui| {
-                                        ui.set_width(window_w - 60.0 - 248.0 - 46.0);
-                                        self.settings_list(ui, ctx);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+                    self.settings_header(ui);
+                    let body_h = (content.height() - 118.0 - 54.0).max(240.0);
+                    let body = Rect::from_min_size(ui.cursor().min, Vec2::new(content_w, body_h));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                        match self.settings_mode.clone() {
+                            SettingsMode::List => {
+                                // Разделы не сжимаем: на узком экране
+                                // колонка уже, но подпись влезает
+                                // («Внешний вид и доступность»).
+                                let sections_w = if content_w < 1060.0 { 244.0 } else { 296.0 };
+                                let list_w = content_w - sections_w - 28.0;
+                                ui.horizontal_top(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(sections_w);
+                                        self.settings_sections(ui, sections_w);
                                     });
-                            });
-                        });
-                    }
-                    SettingsMode::Deadzone => self.settings_deadzone(ui),
-                    SettingsMode::Tester => self.settings_tester(ui),
-                    SettingsMode::Remap(action) => self.settings_remap(ui, &action),
-                    SettingsMode::Diagnostics => self.settings_diagnostics(ui),
-                    SettingsMode::About => self.settings_about(ui, ctx),
-                }
-                self.settings_footer(ui);
+                                    ui.add_space(28.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(list_w);
+                                        self.settings_search_bar(ui);
+                                        let scroll_h = (body_h - 62.0).max(180.0);
+                                        self.settings_list_scrolled(ui, ctx, list_w, scroll_h);
+                                    });
+                                });
+                            }
+                            SettingsMode::Deadzone => self.settings_deadzone(ui),
+                            SettingsMode::Tester => self.settings_tester(ui),
+                            SettingsMode::Remap(action) => self.settings_remap(ui, &action),
+                            SettingsMode::Diagnostics => self.settings_diagnostics(ui),
+                            SettingsMode::About => self.settings_about(ui, ctx),
+                        }
+                    });
+                    self.settings_footer(ui);
+                });
             });
+    }
+
+    /// Список настроек с видимым индикатором прокрутки: полоса с
+    /// ползунком справа, затухание и стрелка «листай ниже», когда
+    /// внизу ещё есть пункты.
+    fn settings_list_scrolled(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        list_w: f32,
+        scroll_h: f32,
+    ) {
+        let view = Rect::from_min_size(ui.cursor().min, Vec2::new(list_w, scroll_h));
+        let out = egui::ScrollArea::vertical()
+            .max_height(scroll_h)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                // Справа оставляем желоб под индикатор.
+                ui.set_width(list_w - 20.0);
+                self.settings_list(ui, ctx);
+            });
+        let content_h = out.content_size.y;
+        if content_h <= scroll_h + 4.0 {
+            return;
+        }
+        let painter = ui.painter().clone();
+        let offset = out
+            .state
+            .offset
+            .y
+            .clamp(0.0, (content_h - scroll_h).max(0.0));
+        // Полоса и ползунок.
+        let track = Rect::from_min_size(
+            Pos2::new(view.right() - 7.0, view.top() + 4.0),
+            Vec2::new(5.0, scroll_h - 8.0),
+        );
+        painter.rect_filled(track, CornerRadius::same(3), alpha(self.theme.ink, 30));
+        let thumb_h = (scroll_h * scroll_h / content_h).max(44.0);
+        let thumb_y = track.top() + (track.height() - thumb_h) * offset / (content_h - scroll_h);
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(track.left(), thumb_y), Vec2::new(5.0, thumb_h)),
+            CornerRadius::same(3),
+            alpha(self.theme.accent, 220),
+        );
+        // Затухание краёв + подсказка, что список продолжается.
+        let fade = |painter: &egui::Painter, top: f32, down: bool| {
+            for i in 0..10 {
+                let f = i as f32 / 10.0;
+                let y = if down {
+                    top + f * 44.0
+                } else {
+                    top - f * 44.0 - 4.4
+                };
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(view.left(), y), Vec2::new(list_w - 16.0, 4.4)),
+                    CornerRadius::ZERO,
+                    alpha(self.theme.bg, ((1.0 - f) * 190.0) as u8),
+                );
+            }
+        };
+        if offset > 6.0 {
+            fade(&painter, view.top(), true);
+        }
+        if offset + scroll_h < content_h - 6.0 {
+            fade(&painter, view.bottom(), false);
+            painter.text(
+                Pos2::new(view.center().x, view.bottom() - 14.0),
+                Align2::CENTER_CENTER,
+                format!("{}  ↓", self.t("settings_scroll_more")),
+                semibold(type_scale::CAPTION),
+                self.theme.muted,
+            );
+        }
     }
 
     /// Колонка разделов слева: фокус геймпадом (влево из списка /
     /// LT-RT / Tab), мышью — клик.
-    fn settings_sections(&mut self, ui: &mut egui::Ui) {
+    fn settings_sections(&mut self, ui: &mut egui::Ui, width: f32) {
         let mut clicked: Option<SettingsSection> = None;
         for section in SettingsSection::ALL {
             let active = section == self.settings_section && self.settings_query.is_empty();
             let focused = self.settings_focus_sections && section == self.settings_section;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(248.0, 56.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click());
             let painter = ui.painter().clone();
             if active {
                 painter.rect_filled(rect, CornerRadius::same(16), alpha(self.theme.accent, 52));
             }
             if focused {
-                painter.rect_stroke(
-                    rect.expand(2.5),
-                    CornerRadius::same(18),
-                    Stroke::new(2.5_f32, self.theme.ink),
-                    egui::StrokeKind::Outside,
-                );
+                focus_ring(&painter, rect, 16, self.theme);
             }
             if active {
                 painter.rect_filled(
@@ -102,8 +183,14 @@ impl PlayDeck {
             painter.text(
                 Pos2::new(rect.left() + 22.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                self.t(section.title_key()),
-                semibold(type_scale::BODY),
+                ellipsize(
+                    &painter,
+                    self.t(section.title_key()),
+                    semibold(type_scale::BODY_SMALL),
+                    self.theme.ink,
+                    width - 32.0,
+                ),
+                semibold(type_scale::BODY_SMALL),
                 if active {
                     self.theme.ink
                 } else {
@@ -242,7 +329,7 @@ impl PlayDeck {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(title)
-                    .font(extrabold(32.0))
+                    .font(extrabold(40.0))
                     .color(self.theme.ink),
             );
             ui.label(
@@ -364,7 +451,7 @@ impl PlayDeck {
                         &[
                             ("name", &profile.name),
                             ("games", &stats.games.to_string()),
-                            ("hours", &format!("{:.1}", stats.hours())),
+                            ("hours", &format_hours_value(self.lang(), stats.hours())),
                         ],
                     ),
                 )
@@ -441,7 +528,7 @@ impl PlayDeck {
             SettingsRow::ResetBindings => (self.t("set_reset_bindings").into(), "›".into()),
             SettingsRow::Deadzone => (
                 self.t("set_deadzone").into(),
-                format!("{:.2}  ›", self.lib.settings().deadzone),
+                format!("{}  ›", format_percent(self.lib.settings().deadzone)),
             ),
             SettingsRow::Tester => (self.t("set_tester").into(), "›".into()),
             SettingsRow::Vibrate => (self.t("set_vibrate").into(), "›".into()),
@@ -468,13 +555,16 @@ impl PlayDeck {
                     if limit == 0 {
                         format!("{}  ›", self.t("cache_unlimited"))
                     } else {
-                        self.tf("cache_mb", &[("n", &limit.to_string())])
+                        format!("{}  ›", format_size_mb(self.lang(), limit))
                     },
                 )
             }
             SettingsRow::ClearCache => (
                 self.t("set_clear_cache").into(),
-                format!("{}  ›", crate::cache::format_bytes(self.cache_size_bytes)),
+                format!(
+                    "{}  ›",
+                    format_size_or_empty(self.lang(), self.cache_size_bytes)
+                ),
             ),
             SettingsRow::SelfUpdate => {
                 let value = match self.updates.self_update_state() {
@@ -482,7 +572,7 @@ impl PlayDeck {
                         Some(total) if total > 0 => {
                             format!("{}%  ›", done.saturating_mul(100) / total)
                         }
-                        _ => format!("{}  ›", crate::cache::format_bytes(done)),
+                        _ => format!("{}  ›", format_size(self.lang(), done)),
                     },
                     SelfUpdateState::Installed { version, .. } => {
                         self.tf("update_installed_restart", &[("v", &version)])
@@ -565,6 +655,59 @@ impl PlayDeck {
         }
     }
 
+    /// Значение булевой настройки, если строка — переключатель.
+    fn settings_row_bool(&self, row: SettingsRow) -> Option<bool> {
+        let settings = self.lib.settings();
+        Some(match row {
+            SettingsRow::Fullscreen => settings.fullscreen,
+            SettingsRow::Autostart => settings.autostart,
+            SettingsRow::Kiosk => settings.kiosk,
+            SettingsRow::BootAnimation => settings.boot_animation,
+            SettingsRow::ReduceMotion => settings.reduce_motion,
+            SettingsRow::Sound => settings.sound,
+            SettingsRow::Vibration => settings.vibration,
+            SettingsRow::Ambient => settings.ambient,
+            SettingsRow::InvertStickX => settings.invert_stick_x,
+            SettingsRow::InvertStickY => settings.invert_stick_y,
+            _ => return None,
+        })
+    }
+
+    /// Настоящий переключатель: пилюля с knob вместо текста
+    /// «Включено/Выключено». Включено — акцентная заливка, knob
+    /// справа; выключено — приглушённая, knob слева.
+    fn draw_toggle(&self, painter: &egui::Painter, right: f32, center_y: f32, on: bool) {
+        let pill = Rect::from_center_size(Pos2::new(right - 31.0, center_y), Vec2::new(62.0, 34.0));
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(17),
+            if on {
+                self.theme.accent
+            } else {
+                alpha(self.theme.ink, 44)
+            },
+        );
+        let knob_x = if on {
+            pill.right() - 18.0
+        } else {
+            pill.left() + 18.0
+        };
+        painter.circle_filled(
+            Pos2::new(knob_x, center_y + 1.5),
+            13.0,
+            alpha(Color32::BLACK, 70),
+        );
+        painter.circle_filled(
+            Pos2::new(knob_x, center_y),
+            13.0,
+            if on {
+                self.theme.on_accent
+            } else {
+                alpha(self.theme.ink, 190)
+            },
+        );
+    }
+
     pub(super) fn settings_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let rows = self.settings_rows();
         if rows.is_empty() {
@@ -594,6 +737,7 @@ impl PlayDeck {
                     CornerRadius::same(16),
                     alpha(Color32::BLACK, 110),
                 );
+                focus_ring(&painter, rect, 16, self.theme);
                 painter.rect_filled(
                     rect,
                     CornerRadius::same(16),
@@ -605,12 +749,6 @@ impl PlayDeck {
                         },
                         44,
                     ),
-                );
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(16),
-                    Stroke::new(2.0_f32, self.theme.ink),
-                    egui::StrokeKind::Inside,
                 );
                 if self.settings_scroll_pending {
                     resp.scroll_to_me(Some(egui::Align::Center));
@@ -682,6 +820,8 @@ impl PlayDeck {
                     semibold(20.0),
                     self.theme.muted,
                 );
+            } else if let Some(on) = self.settings_row_bool(*row) {
+                self.draw_toggle(&painter, rect.right() - 20.0, label_y, on);
             } else {
                 if *row == SettingsRow::Accent {
                     painter.circle_filled(
@@ -737,180 +877,327 @@ impl PlayDeck {
         ui.label(
             egui::RichText::new(self.t("deadzone_help"))
                 .color(self.theme.muted)
-                .size(15.0),
+                .size(type_scale::BODY),
         );
-        ui.add_space(16.0);
+        ui.add_space(28.0);
+        let lang = self.lang();
+        let dz = self.lib.settings().deadzone;
         ui.horizontal(|ui| {
-            ui.add_space(60.0);
+            ui.add_space(40.0);
             stick_visualizer(
                 ui,
+                lang,
                 self.t("stick_left"),
                 self.pads.left_stick,
-                self.lib.settings().deadzone,
+                dz,
                 self.theme,
+                250.0,
             );
-            ui.add_space(70.0);
+            ui.add_space(64.0);
             stick_visualizer(
                 ui,
+                lang,
                 self.t("stick_right"),
                 self.pads.right_stick,
-                self.lib.settings().deadzone,
+                dz,
                 self.theme,
+                250.0,
             );
-            ui.add_space(70.0);
+            ui.add_space(64.0);
             ui.vertical(|ui| {
+                ui.set_width(340.0);
                 ui.label(
                     egui::RichText::new(self.t("deadzone_label"))
-                        .size(17.0)
+                        .size(type_scale::SUBHEADING)
                         .color(self.theme.ink),
                 );
-                ui.add_space(6.0);
-                let mut dz = self.lib.settings().deadzone;
+                // Значение крупно процентами, а не «0.18».
+                ui.label(
+                    egui::RichText::new(format_percent(dz))
+                        .font(extrabold(52.0))
+                        .color(self.theme.accent),
+                );
+                ui.add_space(8.0);
+                // Слайдер процентами: широкий, шаг 1%, читаемый.
+                let mut dz_percent = (dz * 100.0).round();
+                ui.spacing_mut().slider_width = 320.0;
                 if ui
                     .add(
-                        egui::Slider::new(&mut dz, 0.02..=0.60)
-                            .text("")
-                            .fixed_decimals(2),
+                        egui::Slider::new(&mut dz_percent, 2.0..=60.0)
+                            .step_by(1.0)
+                            .show_value(false),
                     )
                     .changed()
                 {
-                    self.lib.settings_mut().deadzone = dz;
+                    self.lib.settings_mut().deadzone = dz_percent / 100.0;
                     self.mark_settings_dirty();
                 }
-                ui.label(
-                    egui::RichText::new(self.tf(
-                        "deadzone_value",
-                        &[("v", &format!("{:.2}", self.lib.settings().deadzone))],
-                    ))
-                    .color(self.theme.muted)
-                    .size(15.0),
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(self.tf(
-                        "triggers_label",
-                        &[
-                            ("lt", &format!("{:.2}", self.pads.triggers.0)),
-                            ("rt", &format!("{:.2}", self.pads.triggers.1)),
-                        ],
-                    ))
-                    .color(self.theme.muted)
-                    .size(15.0),
-                );
-                ui.add_space(10.0);
+                ui.add_space(18.0);
+                // Триггеры процентами с полосами.
+                for (label, value) in [("LT", self.pads.triggers.0), ("RT", self.pads.triggers.1)] {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(label)
+                                .font(semibold(type_scale::BODY))
+                                .color(self.theme.ink),
+                        );
+                        let (bar, _) =
+                            ui.allocate_exact_size(Vec2::new(200.0, 12.0), Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(bar, CornerRadius::same(6), alpha(self.theme.ink, 36));
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                bar.min,
+                                Vec2::new(bar.width() * value.clamp(0.0, 1.0), 12.0),
+                            ),
+                            CornerRadius::same(6),
+                            self.theme.accent,
+                        );
+                        ui.label(
+                            egui::RichText::new(format_percent(value))
+                                .font(tabular(type_scale::BODY))
+                                .color(self.theme.muted),
+                        );
+                    });
+                    ui.add_space(6.0);
+                }
+                ui.add_space(12.0);
                 ui.label(
                     egui::RichText::new(self.t("deadzone_keys"))
                         .color(self.theme.muted)
-                        .size(15.0),
+                        .size(type_scale::BODY_SMALL),
                 );
             });
         });
     }
 
+    /// Тестер кнопок раскладкой настоящего геймпада: LT/LB слева
+    /// сверху, RB/RT справа, крестовина слева, ABXY ромбом справа,
+    /// View/Menu/Guide по центру, стики внизу слева и справа.
     pub(super) fn settings_tester(&mut self, ui: &mut egui::Ui) {
         ui.label(
             egui::RichText::new(self.t("tester_help"))
                 .color(self.theme.muted)
-                .size(15.0),
+                .size(type_scale::BODY),
         );
-        ui.add_space(16.0);
-        ui.horizontal_wrapped(|ui| {
-            for button in TEST_BUTTONS {
-                let pressed = self.pads.pressed.contains(&button);
-                let label = button_label(self.pads.kind, button);
-                let card_w = ((ui.available_width() - 40.0) / 6.0).clamp(110.0, 150.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 64.0), Sense::hover());
-                let painter = ui.painter().clone();
+        ui.add_space(20.0);
+        let width = ui.available_width().min(1120.0);
+        let height = (ui.available_height() - 8.0).clamp(420.0, 620.0);
+        let (area, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let painter = ui.painter().clone();
+        // Корпус геймпада — мягкая подложка, чтобы раскладка читалась.
+        painter.rect_filled(area, CornerRadius::same(48), alpha(self.theme.ink, 12));
+        painter.rect_stroke(
+            area,
+            CornerRadius::same(48),
+            Stroke::new(1.0_f32, alpha(self.theme.ink, 36)),
+            egui::StrokeKind::Inside,
+        );
+        let kind = if self.pads.kind == PadKind::None {
+            PadKind::Xbox
+        } else {
+            self.pads.kind
+        };
+        let pressed = |button: Button| self.pads.pressed.contains(&button);
+        // Чип кнопки: нажатая — акцентная заливка.
+        let chip = |center: Pos2, size: Vec2, button: Button, label: &str| {
+            let rect = Rect::from_center_size(center, size);
+            let is_pressed = pressed(button);
+            if is_pressed {
                 painter.rect_filled(
-                    rect,
-                    CornerRadius::same(14),
-                    if pressed {
+                    rect.translate(Vec2::new(0.0, 5.0)),
+                    CornerRadius::same(16),
+                    alpha(self.theme.accent, 90),
+                );
+            }
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(16),
+                if is_pressed {
+                    self.theme.accent
+                } else {
+                    alpha(self.theme.ink, 22)
+                },
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(16),
+                Stroke::new(
+                    1.0_f32,
+                    alpha(self.theme.ink, if is_pressed { 0 } else { 52 }),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                semibold(17.0),
+                if is_pressed {
+                    self.theme.on_accent
+                } else {
+                    self.theme.ink
+                },
+            );
+        };
+        let left = area.left();
+        let right = area.right();
+        let top = area.top();
+        // Плечи: LT над LB слева, RT над RB справа.
+        chip(
+            Pos2::new(left + 150.0, top + 52.0),
+            Vec2::new(190.0, 54.0),
+            Button::LeftTrigger2,
+            button_label(kind, Button::LeftTrigger2),
+        );
+        chip(
+            Pos2::new(left + 150.0, top + 122.0),
+            Vec2::new(190.0, 54.0),
+            Button::LeftTrigger,
+            button_label(kind, Button::LeftTrigger),
+        );
+        chip(
+            Pos2::new(right - 150.0, top + 52.0),
+            Vec2::new(190.0, 54.0),
+            Button::RightTrigger2,
+            button_label(kind, Button::RightTrigger2),
+        );
+        chip(
+            Pos2::new(right - 150.0, top + 122.0),
+            Vec2::new(190.0, 54.0),
+            Button::RightTrigger,
+            button_label(kind, Button::RightTrigger),
+        );
+        // Триггеры процентами под плечами.
+        for (x, label, value) in [
+            (left + 150.0, "LT", self.pads.triggers.0),
+            (right - 150.0, "RT", self.pads.triggers.1),
+        ] {
+            painter.text(
+                Pos2::new(x, top + 168.0),
+                Align2::CENTER_CENTER,
+                format!("{label} {}", format_percent(value)),
+                tabular(type_scale::BODY_SMALL),
+                self.theme.muted,
+            );
+        }
+        // Крестовина слева крестом.
+        let dpad = Pos2::new(left + 210.0, top + height * 0.52);
+        for (dx, dy, button, arrow) in [
+            (0.0, -62.0, Button::DPadUp, "↑"),
+            (0.0, 62.0, Button::DPadDown, "↓"),
+            (-62.0, 0.0, Button::DPadLeft, "←"),
+            (62.0, 0.0, Button::DPadRight, "→"),
+        ] {
+            chip(dpad + Vec2::new(dx, dy), Vec2::splat(58.0), button, arrow);
+        }
+        painter.circle_filled(dpad, 26.0, alpha(self.theme.ink, 18));
+        // ABXY ромбом справа: Y сверху, X слева, B справа, A снизу.
+        let face = Pos2::new(right - 210.0, top + height * 0.52);
+        for (dx, dy, button) in [
+            (0.0, -66.0, Button::North),
+            (-66.0, 0.0, Button::West),
+            (66.0, 0.0, Button::East),
+            (0.0, 66.0, Button::South),
+        ] {
+            let center = face + Vec2::new(dx, dy);
+            if pressed(button) {
+                painter.circle_filled(center, 36.0, alpha(self.theme.accent, 110));
+            }
+            painter.circle_filled(
+                center,
+                31.0,
+                if pressed(button) {
+                    self.theme.accent
+                } else {
+                    alpha(self.theme.ink, 22)
+                },
+            );
+            draw_button_badge(
+                &painter,
+                center,
+                24.0,
+                kind,
+                Some(button),
+                button_label(kind, button),
+                self.theme,
+            );
+        }
+        // View / Guide / Menu по центру.
+        for (dx, button) in [
+            (-150.0, Button::Select),
+            (0.0, Button::Mode),
+            (150.0, Button::Start),
+        ] {
+            chip(
+                Pos2::new(area.center().x + dx, top + height * 0.40),
+                Vec2::new(128.0, 52.0),
+                button,
+                button_label(kind, button),
+            );
+        }
+        // Стики внизу слева и справа: круг, точка, L3/R3, подпись.
+        let lang = self.lang();
+        for (center, value, thumb, title) in [
+            (
+                Pos2::new(left + 230.0, area.bottom() - 118.0),
+                self.pads.left_stick,
+                Button::LeftThumb,
+                self.t("stick_left"),
+            ),
+            (
+                Pos2::new(right - 230.0, area.bottom() - 118.0),
+                self.pads.right_stick,
+                Button::RightThumb,
+                self.t("stick_right"),
+            ),
+        ] {
+            let radius = 74.0;
+            painter.circle_filled(center, radius, alpha(self.theme.ink, 16));
+            painter.circle_stroke(
+                center,
+                radius,
+                Stroke::new(
+                    if pressed(thumb) { 3.0_f32 } else { 1.2_f32 },
+                    if pressed(thumb) {
                         self.theme.accent
                     } else {
-                        alpha(self.theme.ink, 20)
+                        alpha(self.theme.ink, 70)
                     },
-                );
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(14),
-                    Stroke::new(1.0_f32, alpha(self.theme.ink, if pressed { 0 } else { 52 })),
-                    egui::StrokeKind::Inside,
-                );
-                if matches!(
-                    button,
-                    Button::South | Button::East | Button::North | Button::West
-                ) {
-                    draw_button_badge(
-                        &painter,
-                        Pos2::new(rect.left() + 34.0, rect.center().y),
-                        17.0,
-                        if self.pads.kind == PadKind::None {
-                            PadKind::Xbox
-                        } else {
-                            self.pads.kind
-                        },
-                        Some(button),
-                        label,
-                        self.theme,
-                    );
-                    painter.text(
-                        Pos2::new(rect.left() + 62.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        semibold(16.0),
-                        if pressed {
-                            self.theme.on_accent
-                        } else {
-                            self.theme.ink
-                        },
-                    );
-                } else {
-                    painter.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        semibold(15.5),
-                        if pressed {
-                            self.theme.on_accent
-                        } else {
-                            self.theme.ink
-                        },
-                    );
-                }
-            }
-        });
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            stick_visualizer(
-                ui,
-                self.t("stick_left"),
-                self.pads.left_stick,
-                self.lib.settings().deadzone,
-                self.theme,
+                ),
             );
-            ui.add_space(40.0);
-            stick_visualizer(
-                ui,
-                self.t("stick_right"),
-                self.pads.right_stick,
-                self.lib.settings().deadzone,
-                self.theme,
+            let dz = self.lib.settings().deadzone;
+            painter.circle_filled(
+                center,
+                radius * dz.clamp(0.0, 1.0),
+                alpha(self.theme.accent, 30),
             );
-            ui.add_space(40.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(self.tf(
-                        "triggers_label",
-                        &[
-                            ("lt", &format!("{:.2}", self.pads.triggers.0)),
-                            ("rt", &format!("{:.2}", self.pads.triggers.1)),
-                        ],
-                    ))
-                    .color(self.theme.muted)
-                    .size(15.5),
-                );
-            });
-        });
+            painter.circle_stroke(
+                center,
+                radius * dz.clamp(0.0, 1.0),
+                Stroke::new(2.5_f32, alpha(self.theme.accent, 220)),
+            );
+            let dot = Pos2::new(
+                center.x + value.0.clamp(-1.0, 1.0) * radius,
+                center.y - value.1.clamp(-1.0, 1.0) * radius,
+            );
+            painter.circle_filled(dot, 17.0, alpha(self.theme.ink, 60));
+            painter.circle_filled(dot, 13.0, self.theme.surface2);
+            painter.text(
+                dot,
+                Align2::CENTER_CENTER,
+                button_label(kind, thumb),
+                semibold(11.0),
+                self.theme.ink,
+            );
+            painter.text(
+                Pos2::new(center.x, center.y + radius + 20.0),
+                Align2::CENTER_CENTER,
+                format!("{title} · {}", format_stick(lang, value, dz)),
+                font(type_scale::BODY_SMALL),
+                self.theme.muted,
+            );
+        }
     }
 
     pub(super) fn settings_remap(&mut self, ui: &mut egui::Ui, action: &str) {
@@ -958,14 +1245,17 @@ impl PlayDeck {
             .clone()
             .unwrap_or_else(|| self.t("diag_genre_unknown").to_string());
         let mut lines: Vec<String> = vec![
-            format!("PlayDeck {}", diag.version),
+            format!("{}: {}", self.t("diag_version_label"), diag.version),
             self.tf(
                 "diag_profile",
                 &[
                     ("name", &profile.name),
                     ("id", &profile.id),
                     ("games", &profile_stats.games.to_string()),
-                    ("hours", &format!("{:.1}", profile_stats.hours())),
+                    (
+                        "hours",
+                        &format_hours_value(self.lang(), profile_stats.hours()),
+                    ),
                     ("launches", &profile_stats.total_launches.to_string()),
                     ("genre", &genre),
                 ],
@@ -975,9 +1265,17 @@ impl PlayDeck {
                 self.t("diag_data_folder"),
                 diag.config_dir.display()
             ),
-            format!("profiles.json: {}", diag.profiles_path.display()),
+            format!(
+                "{}: {}",
+                self.t("diag_profiles_file"),
+                diag.profiles_path.display()
+            ),
             format!("{}: {}", self.t("diag_log"), diag.log_path.display()),
-            format!("crash.log: {}", diag.crash_log_path.display()),
+            format!(
+                "{}: {}",
+                self.t("diag_crash_log"),
+                diag.crash_log_path.display()
+            ),
             self.tf(
                 "diag_tasks",
                 &[
@@ -992,17 +1290,14 @@ impl PlayDeck {
         let limit = if self.lib.settings().art_cache_limit_mb == 0 {
             self.t("diag_cache_unlimited").to_string()
         } else {
-            self.tf(
-                "diag_cache_mb",
-                &[("n", &self.lib.settings().art_cache_limit_mb.to_string())],
-            )
+            format_size_mb(self.lang(), self.lib.settings().art_cache_limit_mb)
         };
         lines.push(self.tf(
             "diag_cache",
             &[
                 (
                     "size",
-                    &crate::cache::format_bytes(crate::cache::art_cache_size()),
+                    &format_size_or_empty(self.lang(), crate::cache::art_cache_size()),
                 ),
                 ("limit", &limit),
             ],
@@ -1039,12 +1334,37 @@ impl PlayDeck {
         if diag.recent_errors.is_empty() {
             lines.push(self.t("diag_no_errors").to_string());
         } else {
-            lines.extend(diag.recent_errors.iter().map(|e| format!("  {e}")));
+            lines.extend(
+                diag.recent_errors
+                    .iter()
+                    .map(|e| format!("  {}", humanize_log_line(e))),
+            );
         }
         lines
     }
 
     pub(super) fn settings_diagnostics(&mut self, ui: &mut egui::Ui) {
+        // Сначала человеческое предупреждение: это экран для
+        // поддержки, сырые пути и логи — ниже, отдельной панелью.
+        egui::Frame::NONE
+            .fill(alpha(self.theme.warning, 26))
+            .corner_radius(CornerRadius::same(18))
+            .inner_margin(egui::Margin::same(20))
+            .stroke(Stroke::new(1.0_f32, alpha(self.theme.warning, 110)))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("⚠  {}", self.t("diag_warning_title")))
+                        .font(semibold(type_scale::SUBHEADING))
+                        .color(self.theme.ink),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(self.t("diag_warning_sub"))
+                        .size(type_scale::BODY)
+                        .color(self.theme.muted),
+                );
+            });
+        ui.add_space(18.0);
         let stale = self
             .diagnostics_cache
             .as_ref()
@@ -1059,22 +1379,35 @@ impl PlayDeck {
             .as_ref()
             .map(|(_, lines)| lines.clone())
             .unwrap_or_default();
-        egui::ScrollArea::vertical()
-            .max_height(440.0)
+        let height = (ui.available_height() - 8.0).max(200.0);
+        egui::Frame::NONE
+            .fill(alpha(self.theme.ink, 12))
+            .corner_radius(CornerRadius::same(18))
+            .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
-                for line in &lines {
-                    ui.label(egui::RichText::new(line).color(self.theme.muted).size(15.0));
-                }
+                egui::ScrollArea::vertical()
+                    .max_height(height - 40.0)
+                    .show(ui, |ui| {
+                        for line in &lines {
+                            ui.label(
+                                egui::RichText::new(line)
+                                    .font(tabular(type_scale::BODY_SMALL))
+                                    .color(self.theme.muted),
+                            );
+                        }
+                    });
             });
     }
 
     pub(super) fn draw_browser_form(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(
+        // Полноэкранная сцена, как остальные экраны пакета C.
+        let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Background,
             egui::Id::new("form_dim"),
-        ))
-        .rect_filled(screen, CornerRadius::ZERO, alpha(self.theme.scrim, 160));
+        ));
+        painter.rect_filled(screen, CornerRadius::ZERO, self.theme.bg);
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Dialog, 205);
 
         egui::Window::new(self.t("form_browser_title"))
             .title_bar(false)
@@ -1084,12 +1417,18 @@ impl PlayDeck {
             .frame(
                 egui::Frame::NONE
                     .fill(self.theme.surface)
-                    .corner_radius(CornerRadius::same(22))
-                    .inner_margin(egui::Margin::same(26))
+                    .corner_radius(CornerRadius::same(26))
+                    .inner_margin(egui::Margin::same(34))
                     .stroke(Stroke::new(1.0_f32, alpha(self.theme.ink, 44))),
             )
             .show(ctx, |ui| {
-                ui.set_width(460.0);
+                ui.set_width(620.0);
+                ui.label(
+                    egui::RichText::new(self.t("form_browser_title"))
+                        .font(extrabold(type_scale::HEADING + 6.0))
+                        .color(self.theme.ink),
+                );
+                ui.add_space(18.0);
                 ui.label(egui::RichText::new(self.t("form_game_title")).color(self.theme.muted));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.form_title)
@@ -1107,7 +1446,10 @@ impl PlayDeck {
                 ui.horizontal(|ui| {
                     if ui.button(format!("  {}  ", self.t("form_add"))).clicked() {
                         let url = self.form_url.trim().to_string();
-                        if !url.is_empty() {
+                        if url.is_empty() {
+                            self.toast_error(self.t("form_url_empty"));
+                            self.feedback_error();
+                        } else {
                             let url = if url.starts_with("http") {
                                 url
                             } else {
@@ -1129,7 +1471,7 @@ impl PlayDeck {
                                     self.show_browser_form = false;
                                     self.toast(self.t("toast_browser_added"));
                                 }
-                                Err(e) => self.toast(self.t(&e).to_string()),
+                                Err(e) => self.toast_error(self.t(&e).to_string()),
                             }
                         }
                     }
@@ -1141,5 +1483,24 @@ impl PlayDeck {
                     }
                 });
             });
+    }
+}
+
+/// Строка лога «[unix] LEVEL текст» -> «[27.12 20:41:03] LEVEL текст»
+/// только для показа в диагностике; формат файла лога не меняется.
+fn humanize_log_line(line: &str) -> String {
+    use chrono::TimeZone as _;
+    let Some(rest) = line.strip_prefix('[') else {
+        return line.to_string();
+    };
+    let Some((stamp, tail)) = rest.split_once(']') else {
+        return line.to_string();
+    };
+    let Ok(unix) = stamp.trim().parse::<i64>() else {
+        return line.to_string();
+    };
+    match chrono::Local.timestamp_opt(unix, 0).single() {
+        Some(at) => format!("[{}]{}", at.format("%d.%m %H:%M:%S"), tail),
+        None => line.to_string(),
     }
 }
