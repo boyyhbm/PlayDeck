@@ -177,13 +177,29 @@ pub(super) fn focus_ring_strength(
         ),
         egui::StrokeKind::Outside,
     );
-    // Кольцо акцентом снаружи элемента.
+    // Кольцо акцентом снаружи элемента; в высококонтрастном
+    // режиме толще и с дополнительной кромкой.
     painter.rect_stroke(
         rect.expand(2.5),
         radius::corner(radius + 2.5),
-        Stroke::new(2.5_f32, alpha(theme.accent, a(255.0))),
+        Stroke::new(
+            if theme.high_contrast {
+                4.0_f32
+            } else {
+                2.5_f32
+            },
+            alpha(theme.accent, a(255.0)),
+        ),
         egui::StrokeKind::Outside,
     );
+    if theme.high_contrast {
+        painter.rect_stroke(
+            rect.expand(6.0),
+            radius::corner(radius + 6.0),
+            Stroke::new(2.0_f32, alpha(theme.ink, a(255.0))),
+            egui::StrokeKind::Outside,
+        );
+    }
     // Тонкая светлая/тёмная кромка по краю элемента отделяет
     // кольцо от арта любого цвета.
     painter.rect_stroke(
@@ -489,7 +505,7 @@ pub(in crate::app) fn draw_button_badge_styled(
                 center,
                 Align2::CENTER_CENTER,
                 keyboard_label,
-                semibold(12.5),
+                semibold(type_scale::MICRO),
                 text,
             );
         }

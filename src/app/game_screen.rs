@@ -10,9 +10,14 @@ impl PlayDeck {
         let Some(game) = self.lib.library().games.get(self.selected) else {
             return;
         };
+        let achievements = match (game.source.clone(), game.appid) {
+            (Source::Steam, Some(appid)) => crate::steam::scan_achievement_details(appid),
+            _ => Vec::new(),
+        };
         self.game_screen = Some(GameScreen {
             game_id: game.id.clone(),
             focus: 0,
+            achievements,
         });
         // Точка вызова — выбранная карточка слева внизу.
         let origin = Pos2::new(
@@ -59,7 +64,7 @@ impl PlayDeck {
                     }
                     self.feedback(UiSound::Move);
                 } else {
-                    self.vibrate_pattern(VibratePattern::RowEdge);
+                    self.bump_edge(0.0, if focus == 0 { -1.0 } else { 1.0 });
                 }
             }
             Nav::Down | Nav::Right => {
@@ -69,7 +74,7 @@ impl PlayDeck {
                     }
                     self.feedback(UiSound::Move);
                 } else {
-                    self.vibrate_pattern(VibratePattern::RowEdge);
+                    self.bump_edge(0.0, if focus == 0 { -1.0 } else { 1.0 });
                 }
             }
             Nav::Confirm => match focus {
@@ -84,6 +89,7 @@ impl PlayDeck {
                 _ => self.close_game_screen(),
             },
             Nav::Context => self.open_context(),
+            Nav::Alt => self.toggle_favorite_selected(),
             Nav::Back => self.close_game_screen(),
             _ => {}
         }
@@ -155,8 +161,8 @@ impl PlayDeck {
                 Pos2::new(cover_rect.right() - 34.0, cover_rect.top() + 35.0),
                 Align2::CENTER_CENTER,
                 "★",
-                semibold(20.0),
-                self.theme.warning,
+                semibold(type_scale::SUBHEADING),
+                self.theme.favorite,
             );
         }
 
@@ -168,7 +174,7 @@ impl PlayDeck {
         let title = ellipsize(
             &painter,
             &game.title,
-            extrabold(type_scale::TITLE + 20.0),
+            extrabold(type_scale::HERO_SMALL),
             self.theme.ink,
             max_w,
         );
@@ -176,7 +182,7 @@ impl PlayDeck {
             Pos2::new(x, y + 34.0),
             Align2::LEFT_CENTER,
             title,
-            extrabold(type_scale::TITLE + 20.0),
+            extrabold(type_scale::HERO_SMALL),
             self.theme.ink,
         );
         y += 84.0;
@@ -184,13 +190,7 @@ impl PlayDeck {
         if let Some(genres) = self.art.backdrop(&game.id).map(|b| b.genres.clone()) {
             meta.extend(genres);
         }
-        if let Some(size) = game.size_on_disk {
-            meta.push(format!(
-                "{}: {}",
-                self.t("size"),
-                format_size(self.lang(), size)
-            ));
-        }
+        // Размер — один раз, в инфо-панели ниже.
         painter.text(
             Pos2::new(x, y),
             Align2::LEFT_CENTER,
@@ -323,25 +323,30 @@ impl PlayDeck {
                 );
             }
             _ => {
-                stat_card(
-                    &painter,
-                    0,
-                    y,
-                    self.t("game_achievements"),
-                    self.t("game_achievements_none"),
-                    type_scale::BODY_SMALL,
+                // Широкая карточка и без достижений: ряд не зияет.
+                let rect =
+                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(col_w * 2.0 + gap, card_h));
+                painter.rect_filled(rect, CornerRadius::same(18), alpha(self.theme.surface, 205));
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(18),
+                    Stroke::new(1.0_f32, alpha(self.theme.ink, 32)),
+                    egui::StrokeKind::Inside,
                 );
-                // Вторая колонка ряда — размер на диске, если есть.
-                if let Some(size) = game.size_on_disk {
-                    stat_card(
-                        &painter,
-                        1,
-                        y,
-                        self.t("size"),
-                        &format_size(lang, size),
-                        26.0,
-                    );
-                }
+                painter.text(
+                    Pos2::new(rect.left() + 20.0, rect.top() + 26.0),
+                    Align2::LEFT_CENTER,
+                    self.t("game_achievements"),
+                    font(type_scale::CAPTION),
+                    self.theme.muted,
+                );
+                painter.text(
+                    Pos2::new(rect.left() + 20.0, rect.top() + 64.0),
+                    Align2::LEFT_CENTER,
+                    self.t("game_achievements_none"),
+                    font(type_scale::BODY_SMALL),
+                    self.theme.muted,
+                );
             }
         }
         stat_card(
@@ -350,7 +355,7 @@ impl PlayDeck {
             y,
             self.t("playtime"),
             &format_playtime(lang, game.playtime_secs),
-            26.0,
+            type_scale::HEADING,
         );
         y += card_h + gap;
         // Ряд 2: последний запуск, запуски через PlayDeck, неделя.
@@ -363,7 +368,7 @@ impl PlayDeck {
                 Some(last) => format_last_played(lang, last),
                 None => self.t("never_played").to_string(),
             },
-            24.0,
+            type_scale::HEADING,
         );
         let launches_label = self.tf("game_launches", &[("n", "")]);
         stat_card(
@@ -372,7 +377,7 @@ impl PlayDeck {
             y,
             launches_label.trim_end().trim_end_matches(':'),
             &game.launch_count.to_string(),
-            26.0,
+            type_scale::HEADING,
         );
         match game.playtime_last_week(now_unix()) {
             Some(secs) => {
@@ -382,7 +387,7 @@ impl PlayDeck {
                     y,
                     self.t("game_week"),
                     &format_playtime(lang, secs),
-                    26.0,
+                    type_scale::HEADING,
                 );
             }
             None => {
@@ -397,35 +402,65 @@ impl PlayDeck {
             }
         }
         y += card_h + gap;
-        // Ряд 3: источник, размер, избранное — правая часть не пустует,
-        // даже когда у игры нет описания и новостей.
-        stat_card(
-            &painter,
-            0,
-            y,
-            self.t("source"),
-            source_label(lang, &game.source),
-            24.0,
-        );
-        stat_card(
-            &painter,
-            1,
-            y,
-            self.t("size"),
-            &match game.size_on_disk {
-                Some(size) => format_size(lang, size),
-                None => "—".to_string(),
-            },
-            26.0,
-        );
-        stat_card(
-            &painter,
-            2,
-            y,
-            self.t("row_favorites"),
-            if game.favorite { "★" } else { "—" },
-            26.0,
-        );
+        // Инфо-панель вместо дублей источника/размера: путь,
+        // размер (один раз) и избранное.
+        {
+            let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(max_w, card_h));
+            painter.rect_filled(rect, CornerRadius::same(18), alpha(self.theme.surface, 205));
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(18),
+                Stroke::new(1.0_f32, alpha(self.theme.ink, 32)),
+                egui::StrokeKind::Inside,
+            );
+            let path = game
+                .install_dir
+                .as_ref()
+                .map(|dir| dir.display().to_string())
+                .or_else(|| game.target.clone())
+                .or_else(|| game.launch_uri.clone())
+                .unwrap_or_else(|| "—".to_string());
+            painter.text(
+                Pos2::new(rect.left() + 20.0, rect.top() + 24.0),
+                Align2::LEFT_CENTER,
+                self.t("ctx_folder"),
+                font(type_scale::CAPTION),
+                self.theme.muted,
+            );
+            painter.text(
+                Pos2::new(rect.left() + 20.0, rect.top() + 52.0),
+                Align2::LEFT_CENTER,
+                ellipsize(
+                    &painter,
+                    &path,
+                    font(type_scale::BODY_SMALL),
+                    self.theme.ink,
+                    rect.width() - 40.0,
+                ),
+                font(type_scale::BODY_SMALL),
+                self.theme.ink,
+            );
+            let size_text = match game.size_on_disk {
+                Some(size) => format!("{}: {}", self.t("size"), format_size(lang, size)),
+                None => format!("{}: —", self.t("size")),
+            };
+            painter.text(
+                Pos2::new(rect.left() + 20.0, rect.top() + 82.0),
+                Align2::LEFT_CENTER,
+                size_text,
+                tabular(type_scale::BODY_SMALL),
+                self.theme.muted,
+            );
+            if game.favorite {
+                painter.text(
+                    Pos2::new(rect.right() - 20.0, rect.top() + 82.0),
+                    Align2::RIGHT_CENTER,
+                    format!("★ {}", self.t("row_favorites")),
+                    semibold(type_scale::BODY_SMALL),
+                    self.theme.favorite,
+                );
+            }
+        }
         y += card_h + 26.0;
         // Друзья / облако / обновление / новости — только реальные данные.
         let mut notes: Vec<String> = Vec::new();
@@ -463,6 +498,74 @@ impl PlayDeck {
                 self.theme.accent,
             );
             y += 34.0;
+        }
+
+        // Достижения с названиями и датами из локальных файлов
+        // Steam; нет данных — честная строка, а не пустота.
+        {
+            let achievements = self
+                .game_screen
+                .as_ref()
+                .map(|screen| screen.achievements.clone())
+                .unwrap_or_default();
+            if y < bottom - 60.0 {
+                painter.text(
+                    Pos2::new(x, y),
+                    Align2::LEFT_CENTER,
+                    self.t("achievements_title"),
+                    semibold(type_scale::BODY),
+                    self.theme.ink,
+                );
+                y += 32.0;
+                if achievements.is_empty() {
+                    painter.text(
+                        Pos2::new(x, y),
+                        Align2::LEFT_CENTER,
+                        ellipsize(
+                            &painter,
+                            self.t("achievements_none_local"),
+                            font(type_scale::BODY_SMALL),
+                            self.theme.muted,
+                            max_w,
+                        ),
+                        font(type_scale::BODY_SMALL),
+                        self.theme.muted,
+                    );
+                } else {
+                    for achievement in achievements.iter().take(6) {
+                        if y > bottom - 30.0 {
+                            break;
+                        }
+                        let mark = if achievement.unlocked { "★" } else { "☆" };
+                        let date = achievement
+                            .unlock_unix
+                            .map(|at| format!(" · {}", crate::app::hub::format_date(at)))
+                            .unwrap_or_default();
+                        painter.text(
+                            Pos2::new(x, y),
+                            Align2::LEFT_CENTER,
+                            ellipsize(
+                                &painter,
+                                &format!("{mark} {}{date}", achievement.title()),
+                                font(type_scale::BODY_SMALL),
+                                if achievement.unlocked {
+                                    self.theme.ink
+                                } else {
+                                    self.theme.muted
+                                },
+                                max_w,
+                            ),
+                            font(type_scale::BODY_SMALL),
+                            if achievement.unlocked {
+                                self.theme.ink
+                            } else {
+                                self.theme.muted
+                            },
+                        );
+                        y += 28.0;
+                    }
+                }
+            }
         }
 
         // Действия колонкой под обложкой: видимый фокус — подъём,
@@ -524,9 +627,9 @@ impl PlayDeck {
                 Pos2::new(btn.left() + 34.0, btn.center().y),
                 Align2::CENTER_CENTER,
                 glyph,
-                semibold(19.0),
+                semibold(type_scale::BODY),
                 if i == 1 && game.favorite && !focused {
-                    self.theme.warning
+                    self.theme.favorite
                 } else {
                     color
                 },
