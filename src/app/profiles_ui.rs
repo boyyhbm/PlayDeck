@@ -158,7 +158,7 @@ impl PlayDeck {
             if let Some(pos) = self
                 .rows
                 .iter()
-                .position(|r| Some(r.kind) == RowKind::from_id(&row_id))
+                .position(|r| r.id == row_id || Some(r.kind) == RowKind::from_id(&row_id))
             {
                 self.row_focus = pos;
                 self.rows_scroll = pos as f32;
@@ -235,7 +235,7 @@ impl PlayDeck {
                     }
                     self.feedback(UiSound::Move);
                 } else {
-                    self.vibrate_pattern(VibratePattern::RowEdge);
+                    self.bump_edge(if focus == 0 { -1.0 } else { 1.0 }, 0.0);
                 }
             }
             Nav::Right | Nav::Down => {
@@ -245,7 +245,7 @@ impl PlayDeck {
                     }
                     self.feedback(UiSound::Move);
                 } else {
-                    self.vibrate_pattern(VibratePattern::RowEdge);
+                    self.bump_edge(if focus == 0 { -1.0 } else { 1.0 }, 0.0);
                 }
             }
             Nav::PageLeft | Nav::PageRight => {
@@ -341,7 +341,7 @@ impl PlayDeck {
             ),
             Align2::CENTER_CENTER,
             self.t("who_plays"),
-            extrabold(56.0),
+            extrabold(type_scale::HERO_SMALL),
             self.theme.ink,
         );
         painter.text(
@@ -403,11 +403,15 @@ impl PlayDeck {
                     self.theme.surface
                 },
             );
-            // Цветная полоса профиля сверху карточки.
+            // Цветная полоса профиля: inset-пилюля внутри
+            // карточки, не спорит со скруглёнными углами.
             if let Some((_, _, color_index, _, _)) = profiles.get(index) {
                 let (r, g, b) = avatar_color(*color_index);
                 painter.rect_filled(
-                    Rect::from_min_size(rect.min, Vec2::new(rect.width(), 8.0)),
+                    Rect::from_min_size(
+                        Pos2::new(rect.left() + 28.0, rect.top() + 16.0),
+                        Vec2::new(rect.width() - 56.0, 7.0),
+                    ),
                     CornerRadius::same(4),
                     Color32::from_rgb(r, g, b),
                 );
@@ -436,19 +440,20 @@ impl PlayDeck {
                     ellipsize(
                         &painter,
                         name,
-                        extrabold(25.0),
+                        extrabold(type_scale::HEADING),
                         self.theme.ink,
                         card_w - 28.0,
                     ),
-                    extrabold(25.0),
+                    extrabold(type_scale::HEADING),
                     self.theme.ink,
                 );
                 if let Some(stats) = stats.get(index) {
                     let lang = self.lang();
-                    let genre = match &stats.favorite_genre {
-                        Some(genre) => self.tf("profile_genre", &[("genre", genre)]),
-                        None => self.t("profile_genre_unknown").to_string(),
-                    };
+                    // Без филлеров: жанр только если известен.
+                    let genre = stats
+                        .favorite_genre
+                        .as_ref()
+                        .map(|genre| self.tf("profile_genre", &[("genre", genre)]));
                     // Строки статистики не обрезаются многоточием:
                     // карточка шире, жанр переносится на вторую строку.
                     let lines = [
@@ -485,17 +490,19 @@ impl PlayDeck {
                         );
                         line_y += 30.0;
                     }
-                    let genre_galley = painter.layout(
-                        genre,
-                        font(type_scale::BODY_SMALL),
-                        self.theme.muted,
-                        card_w - 36.0,
-                    );
-                    painter.galley(
-                        Pos2::new(center_x - genre_galley.size().x / 2.0, line_y - 12.0),
-                        genre_galley,
-                        self.theme.muted,
-                    );
+                    if let Some(genre) = genre {
+                        let genre_galley = painter.layout(
+                            genre,
+                            font(type_scale::BODY_SMALL),
+                            self.theme.muted,
+                            card_w - 36.0,
+                        );
+                        painter.galley(
+                            Pos2::new(center_x - genre_galley.size().x / 2.0, line_y - 12.0),
+                            genre_galley,
+                            self.theme.muted,
+                        );
+                    }
                 }
                 if *is_active {
                     let pill = Rect::from_center_size(
@@ -529,55 +536,74 @@ impl PlayDeck {
                     Pos2::new(center_x, rect.top() + card_h * 0.52),
                     Align2::CENTER_CENTER,
                     self.t("new_profile"),
-                    extrabold(22.0),
+                    extrabold(type_scale::SUBHEADING),
                     self.theme.ink,
                 );
             }
         }
 
-        // Подсказки по последнему вводу: геймпад — бейджи, иначе текст.
+        // Подсказки с глифами кнопок всегда: геймпад — бейджи,
+        // клавиатура — пилюли клавиш.
         let hint_y = top + card_h + 58.0;
-        if self.last_input_kind == InputKind::Pad && self.pads.kind != PadKind::None {
-            let hints: [(&str, &str); 5] = [
-                ("confirm", "hint_choose"),
-                ("context", "ctx_rename"),
-                ("alt", "set_accent"),
-                ("select", "ctx_remove"),
-                ("back", "hint_back"),
+        {
+            let hints: [(&str, &str, &str); 5] = [
+                ("confirm", "hint_choose", "Enter"),
+                ("context", "ctx_rename", "Y"),
+                ("alt", "set_accent", "X"),
+                ("select", "hint_profile_delete", "Del"),
+                ("back", "hint_back", "Esc"),
             ];
-            let mut x = screen.center().x - 430.0;
-            for (action, label_key) in hints {
+            let kind = if self.last_input_kind == InputKind::Keyboard {
+                PadKind::None
+            } else {
+                self.pads.kind
+            };
+            let total_w: f32 = hints
+                .iter()
+                .map(|(_, label_key, key)| {
+                    badge_width(kind, key, 14.0)
+                        + 8.0
+                        + painter
+                            .layout_no_wrap(
+                                self.t(label_key).to_string(),
+                                font(type_scale::CAPTION),
+                                self.theme.muted,
+                            )
+                            .size()
+                            .x
+                        + 30.0
+                })
+                .sum();
+            let mut x = screen.center().x - total_w / 2.0;
+            for (action, label_key, key) in hints {
                 let label = self.t(label_key);
+                let bw = badge_width(kind, key, 14.0);
                 draw_button_badge(
                     &painter,
-                    Pos2::new(x + 14.0, hint_y),
+                    Pos2::new(x + bw / 2.0, hint_y),
                     14.0,
-                    self.pads.kind,
+                    kind,
                     bound_button(self.lib.settings(), action),
-                    "—",
+                    key,
                     self.theme,
                 );
                 let label_w = painter
-                    .layout_no_wrap(label.to_string(), font(15.0), self.theme.muted)
+                    .layout_no_wrap(
+                        label.to_string(),
+                        font(type_scale::CAPTION),
+                        self.theme.muted,
+                    )
                     .size()
                     .x;
                 painter.text(
-                    Pos2::new(x + 36.0, hint_y),
+                    Pos2::new(x + bw + 8.0, hint_y),
                     Align2::LEFT_CENTER,
                     label,
-                    font(15.0),
+                    font(type_scale::CAPTION),
                     self.theme.muted,
                 );
-                x += 36.0 + label_w + 30.0;
+                x += bw + 8.0 + label_w + 30.0;
             }
-        } else {
-            painter.text(
-                Pos2::new(screen.center().x, hint_y),
-                Align2::CENTER_CENTER,
-                self.t("profile_hint"),
-                font(16.0),
-                self.theme.muted,
-            );
         }
 
         if let Some(index) = hovered {

@@ -44,7 +44,11 @@ impl PlayDeck {
         // Заголовок: название (ужимается) и источник.
         let mut shown_title = game.title.clone();
         while painter
-            .layout_no_wrap(shown_title.clone(), extrabold(28.0), self.theme.ink)
+            .layout_no_wrap(
+                shown_title.clone(),
+                extrabold(type_scale::HEADING),
+                self.theme.ink,
+            )
             .size()
             .x
             > card_w - 72.0
@@ -56,14 +60,14 @@ impl PlayDeck {
             Pos2::new(card.left() + 36.0, card.top() + 46.0),
             Align2::LEFT_CENTER,
             shown_title,
-            extrabold(28.0),
+            extrabold(type_scale::HEADING),
             self.theme.ink,
         );
         painter.text(
             Pos2::new(card.left() + 36.0, card.top() + 82.0),
             Align2::LEFT_CENTER,
             source_label(self.lang(), &game.source),
-            font(15.0),
+            font(type_scale::CAPTION),
             self.theme.muted,
         );
         // Полный путь запуска — видно, что именно откроется
@@ -79,7 +83,7 @@ impl PlayDeck {
         if let Some(detail) = detail {
             let mut shown = detail;
             while painter
-                .layout_no_wrap(shown.clone(), font(13.5), self.theme.muted)
+                .layout_no_wrap(shown.clone(), font(type_scale::CAPTION), self.theme.muted)
                 .size()
                 .x
                 > card_w - 72.0
@@ -98,7 +102,7 @@ impl PlayDeck {
                 Pos2::new(card.left() + 36.0, card.top() + 104.0),
                 Align2::LEFT_CENTER,
                 shown,
-                font(13.5),
+                font(type_scale::CAPTION),
                 alpha(self.theme.muted, 200),
             );
         }
@@ -114,6 +118,17 @@ impl PlayDeck {
                         self.t("ctx_favorite_add")
                     }
                 }
+                ContextItem::Collection => self.t("ctx_collection"),
+                ContextItem::Tag => self.t("ctx_tag"),
+                ContextItem::Wishlist => self.t("ctx_wishlist"),
+                ContextItem::PinApp => {
+                    if game.is_app {
+                        self.t("ctx_unpin_app")
+                    } else {
+                        self.t("ctx_pin_app")
+                    }
+                }
+                ContextItem::SaveBackup => self.t("ctx_save_backup"),
                 ContextItem::Rename => self.t("ctx_rename"),
                 ContextItem::Cover => self.t("ctx_cover"),
                 ContextItem::Folder => self.t("ctx_folder"),
@@ -160,6 +175,11 @@ impl PlayDeck {
             let glyph = match item {
                 ContextItem::Play => "▶",
                 ContextItem::Favorite => "★",
+                ContextItem::Collection => "▦",
+                ContextItem::Tag => "#",
+                ContextItem::Wishlist => "♥",
+                ContextItem::PinApp => "⬢",
+                ContextItem::SaveBackup => "⛨",
                 ContextItem::Rename => "Aa",
                 ContextItem::Cover => "◐",
                 ContextItem::Folder => "≡",
@@ -176,9 +196,9 @@ impl PlayDeck {
                 Pos2::new(btn.left() + 30.0, btn.center().y),
                 Align2::CENTER_CENTER,
                 glyph,
-                semibold(19.0),
+                semibold(type_scale::BODY),
                 if *item == ContextItem::Favorite && game.favorite {
-                    self.theme.warning
+                    self.theme.favorite
                 } else {
                     text_color
                 },
@@ -187,7 +207,7 @@ impl PlayDeck {
                 Pos2::new(btn.left() + 62.0, btn.center().y),
                 Align2::LEFT_CENTER,
                 label,
-                semibold(18.0),
+                semibold(type_scale::BODY),
                 text_color,
             );
             if focused {
@@ -228,7 +248,7 @@ impl PlayDeck {
         let layout = self.kb_layout(layout_ru);
         let is_search = mode == KbMode::Search;
         let results = if is_search {
-            search_indices(&self.lib.library().games, &buffer)
+            self.search_results(&buffer)
         } else {
             Vec::new()
         };
@@ -261,8 +281,15 @@ impl PlayDeck {
                 KbMode::NewProfile => self.t("new_profile"),
                 KbMode::ProfileRename(_) => self.t("profile_name"),
                 KbMode::SettingsSearch => self.t("settings_search"),
+                KbMode::NewCollection => self.t("collection_name"),
+                KbMode::RenameCollection(_) => self.t("collection_name"),
+                KbMode::AddTag(_) => self.t("tag_new"),
+                KbMode::WishlistAppId => self.t("wishlist_appid_title"),
+                KbMode::AppUrl => self.t("apps_url_title"),
+                KbMode::ParentalPin | KbMode::ParentalUnlock => self.t("parental_pin_title"),
+                KbMode::DiscordAppId => self.t("discord_id_title"),
             },
-            extrabold(38.0),
+            extrabold(type_scale::TITLE),
             self.theme.ink,
         );
         // Поле ввода с курсором.
@@ -287,7 +314,7 @@ impl PlayDeck {
             Pos2::new(field.left() + 20.0, field.center().y),
             Align2::LEFT_CENTER,
             shown,
-            semibold(22.0),
+            semibold(type_scale::SUBHEADING),
             if buffer.is_empty() {
                 self.theme.muted
             } else {
@@ -295,13 +322,14 @@ impl PlayDeck {
             },
         );
 
-        // Клавиши.
-        let keys_top = card.top() + 150.0;
+        // Клавиши компактнее в поиске: первый ряд результатов
+        // виден целиком без «сгиба» и на 900p.
+        let keys_top = card.top() + 142.0;
+        let key_h = if is_search { 48.0 } else { 56.0 };
         let key_gap = 8.0;
         let mut clicked_key: Option<(usize, usize)> = None;
         for (row_idx, row) in layout.iter().enumerate() {
             let is_actions = row_idx + 1 == layout.len();
-            let key_h = 56.0;
             let available = card_w;
             let widest = layout.iter().map(|r| r.len()).max().unwrap_or(10) as f32;
             let key_w = if is_actions {
@@ -359,7 +387,11 @@ impl PlayDeck {
                     btn.center(),
                     Align2::CENTER_CENTER,
                     label,
-                    semibold(if is_actions { 16.5 } else { 21.0 }),
+                    semibold(if is_actions {
+                        type_scale::BODY
+                    } else {
+                        type_scale::SUBHEADING
+                    }),
                     if focused {
                         self.theme.on_focus
                     } else {
@@ -382,12 +414,12 @@ impl PlayDeck {
         // (как в библиотеке), а не одна огромная карточка или лента
         // миниатюр. Навигация линейная ←/→, сетка листается за фокусом.
         if is_search {
-            let results_y = keys_top + layout.len() as f32 * 64.0 + 30.0;
+            let results_y = keys_top + layout.len() as f32 * (key_h + key_gap) + 24.0;
             painter.text(
                 Pos2::new(card.left(), results_y),
                 Align2::LEFT_CENTER,
                 self.t("row_search"),
-                extrabold(22.0),
+                extrabold(type_scale::SUBHEADING),
                 self.theme.ink,
             );
             if !buffer.is_empty() {
@@ -414,9 +446,10 @@ impl PlayDeck {
                 let rows_visible = if grid_h >= 380.0 { 2 } else { 1 };
                 let card_h_r = ((grid_h - (rows_visible as f32 - 1.0) * gap_r)
                     / rows_visible as f32)
-                    .clamp(140.0, 205.0);
+                    .clamp(140.0, 195.0);
                 let card_w_r = card_h_r * 0.72;
-                let cols = (((card_w + gap_r) / (card_w_r + gap_r)) as usize).max(1);
+                // Справа резерв под индикатор прокрутки.
+                let cols = ((((card_w - 20.0) + gap_r) / (card_w_r + gap_r)) as usize).max(1);
                 if let Some(kb) = &mut self.keyboard {
                     kb.result_cols = cols;
                 }
@@ -457,8 +490,8 @@ impl PlayDeck {
                             draw_rounded_image(&painter, rect_r, 14.0, &tex, Color32::WHITE)
                         }
                         None => {
-                            let game = self.lib.library().games[game_idx].clone();
-                            self.draw_cover_placeholder(&painter, rect_r, &game, false);
+                            let game = &self.lib.library().games[game_idx];
+                            self.draw_cover_placeholder(&painter, rect_r, game, false);
                         }
                     }
                     let clipped = painter.with_clip_rect(rect_r);
@@ -469,11 +502,11 @@ impl PlayDeck {
                             ellipsize(
                                 &painter,
                                 &title,
-                                semibold(13.5),
+                                semibold(type_scale::MICRO),
                                 self.theme.ink,
                                 card_w_r - 20.0,
                             ),
-                            semibold(13.5),
+                            semibold(type_scale::MICRO),
                             self.theme.ink,
                         );
                     }
@@ -503,6 +536,28 @@ impl PlayDeck {
                     self.finish_keyboard();
                     return;
                 }
+                // Индикатор прокрутки результатов.
+                let total_rows = results.len().div_ceil(cols.max(1));
+                if total_rows > rows_visible {
+                    let track = Rect::from_min_size(
+                        Pos2::new(card.right() - 6.0, grid_top),
+                        Vec2::new(5.0, grid_h),
+                    );
+                    painter.rect_filled(track, CornerRadius::same(3), alpha(self.theme.ink, 42));
+                    let thumb_h = (grid_h * rows_visible as f32 / total_rows as f32).max(36.0);
+                    let max_start = (total_rows - rows_visible) as f32;
+                    let thumb_y = track.top()
+                        + (track.height() - thumb_h)
+                            * (start_row as f32 / max_start.max(1.0)).clamp(0.0, 1.0);
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(track.left(), thumb_y),
+                            Vec2::new(5.0, thumb_h),
+                        ),
+                        CornerRadius::same(3),
+                        self.theme.accent,
+                    );
+                }
             }
         }
 
@@ -525,14 +580,18 @@ impl PlayDeck {
                 self.theme,
             );
             let label_w = painter
-                .layout_no_wrap(label.to_string(), font(14.0), self.theme.muted)
+                .layout_no_wrap(
+                    label.to_string(),
+                    font(type_scale::CAPTION),
+                    self.theme.muted,
+                )
                 .size()
                 .x;
             painter.text(
                 Pos2::new(x + bw + 8.0, hint_y),
                 Align2::LEFT_CENTER,
                 label,
-                font(14.0),
+                font(type_scale::CAPTION),
                 self.theme.muted,
             );
             x += bw + 8.0 + label_w + 28.0;
@@ -543,7 +602,7 @@ impl PlayDeck {
             Pos2::new(card.right(), hint_y),
             Align2::RIGHT_CENTER,
             format!("⌨  {}", self.t("search_physical_hint")),
-            font(14.0),
+            font(type_scale::CAPTION),
             self.theme.muted,
         );
     }
