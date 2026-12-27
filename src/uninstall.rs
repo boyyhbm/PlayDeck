@@ -94,7 +94,12 @@ fn too_broad(path: &Path) -> bool {
     false
 }
 
-fn looks_like_playdeck_dir(path: &Path) -> bool {
+/// Папка похожа на папку PlayDeck: называется PlayDeck (регистр не
+/// важен). Только такие папки план предлагает удалить целиком:
+/// Inno Setup мог поставить PlayDeck в чужую общую папку
+/// (например D:\\Games), и сносить её целиком нельзя — тогда в
+/// план попадает только сам exe отдельным пунктом.
+pub fn looks_like_playdeck_dir(path: &Path) -> bool {
     path.file_name()
         .map(|name| name.to_string_lossy().eq_ignore_ascii_case("playdeck"))
         .unwrap_or(false)
@@ -109,15 +114,26 @@ pub fn build_plan(paths: UninstallPaths) -> Result<UninstallPlan, String> {
             paths.data_dir.display()
         ));
     }
-    for dir in [&paths.install_dir, &paths.installer_dir]
-        .into_iter()
-        .flatten()
-    {
-        if too_broad(dir) {
-            return Err(format!(
-                "папка установки выглядит небезопасно для удаления: {}",
-                dir.display()
-            ));
+    // Папки установки/установщика удаляем целиком, только если они
+    // похожи на папку PlayDeck. Чужая папка (Inno поставил в общую
+    // D:\\Games) в план целиком не попадает: exe перечислится
+    // отдельным пунктом ниже, остальное не трогаем.
+    let mut paths = paths;
+    for slot in [&mut paths.install_dir, &mut paths.installer_dir] {
+        if let Some(dir) = slot.as_ref() {
+            if too_broad(dir) {
+                return Err(format!(
+                    "папка установки выглядит небезопасно для удаления: {}",
+                    dir.display()
+                ));
+            }
+            if !looks_like_playdeck_dir(dir) {
+                crate::log::warn(format!(
+                    "удаление: папка {} не похожа на папку PlayDeck, целиком не удаляем",
+                    dir.display()
+                ));
+                *slot = None;
+            }
         }
     }
     let mut items = Vec::new();
@@ -491,6 +507,41 @@ mod tests {
             .exists());
         // Чужое не тронуто.
         assert!(desktop.join("Чужая игра.lnk").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn foreign_inno_dir_is_not_deleted_wholesale() {
+        let (root, mut paths) = fixture("foreign-inno");
+        // Inno поставил PlayDeck в общую папку игр: unins000.exe рядом,
+        // но папка чужая и целиком её сносить нельзя.
+        let games = root.join("Games");
+        std::fs::create_dir_all(&games).unwrap();
+        std::fs::write(games.join("unins000.exe"), "inno").unwrap();
+        std::fs::write(games.join("playdeck.exe"), "exe").unwrap();
+        std::fs::write(games.join("Чужая игра.exe"), "keep").unwrap();
+        paths.installer_dir = Some(games.clone());
+        paths.current_exe = games.join("playdeck.exe");
+        let plan = build_plan(paths).unwrap();
+        // Папка Games в план не попала ни одним пунктом целиком.
+        assert!(plan
+            .items
+            .iter()
+            .all(|i| i.target != games.display().to_string()));
+        assert!(!plan.items.iter().any(|i| i.kind == PlanKind::InstallerDir));
+        // Сам exe перечислен явно отдельным отложенным пунктом.
+        let exe_item = plan
+            .items
+            .iter()
+            .find(|i| i.kind == PlanKind::CurrentExe)
+            .expect("exe перечислен отдельно");
+        assert!(exe_item.target.ends_with("playdeck.exe"));
+        // Исполнение плана чужую папку и её содержимое не трогает
+        // (кроме отложенного exe, который удалит скрипт после выхода).
+        let errors = execute(&plan, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(games.join("Чужая игра.exe").exists());
+        assert!(games.join("unins000.exe").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -93,11 +93,17 @@ pub fn parse_assets(json: &serde_json::Value) -> Vec<ReleaseAsset> {
             let name = asset["name"].as_str()?.to_string();
             let download_url = asset["browser_download_url"].as_str()?.to_string();
             let size = asset["size"].as_u64().unwrap_or(0);
-            let sha256 = asset["digest"]
-                .as_str()
-                .and_then(|d| d.strip_prefix("sha256:"))
-                .map(|h| h.trim().to_lowercase())
-                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+            // B14: хэш обязателен, если опубликован. Digest есть, но
+            // битый — это опубликованный хэш, который не сойдётся,
+            // а не «хэша нет»: ставим заведомо невалидное значение,
+            // проверка в perform_self_update отменит обновление.
+            let sha256 = asset["digest"].as_str().map(|d| {
+                let hash = d
+                    .strip_prefix("sha256:")
+                    .map(|h| h.trim().to_lowercase())
+                    .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+                hash.unwrap_or_else(|| "invalid-published-digest".to_string())
+            });
             Some(ReleaseAsset {
                 name,
                 download_url,
@@ -117,8 +123,14 @@ pub fn parse_release_json(json: &serde_json::Value, current: &str) -> Option<Upd
         .to_string();
     let latest_tuple = parse_version(&tag)?;
     let current_tuple = parse_version(current)?;
+    // Ссылка на релиз — только github.com нашего репозитория,
+    // подменённый html_url не ведёт пользователя на чужой сайт.
     let url = json["html_url"]
         .as_str()
+        .filter(|u| {
+            u.to_lowercase()
+                .starts_with(&format!("https://github.com/{}/", REPO.to_lowercase()))
+        })
         .map(str::to_string)
         .unwrap_or_else(|| format!("https://github.com/{REPO}/releases"));
     Some(UpdateInfo {
@@ -235,14 +247,18 @@ mod tests {
         let info = parse_release_json(&setup_only, "0.4.0").unwrap();
         assert!(info.exe_asset().is_none());
         assert!(!info.hash_will_be_verified());
-        // Битый digest не считается хэшем.
+        // Битый digest — опубликованный, но невалидный хэш:
+        // обновление будет отменено проверкой, а не пойдёт без хэша.
         let bad = serde_json::json!({
             "tag_name": "v0.5.0",
             "assets": [{"name": "playdeck.exe", "browser_download_url": "https://x/e",
                         "size": 1, "digest": "sha256:xyz"}]
         });
         let info = parse_release_json(&bad, "0.4.0").unwrap();
-        assert!(info.exe_asset().unwrap().sha256.is_none());
-        assert!(!info.hash_will_be_verified());
+        assert_eq!(
+            info.exe_asset().unwrap().sha256.as_deref(),
+            Some("invalid-published-digest")
+        );
+        assert!(info.hash_will_be_verified());
     }
 }

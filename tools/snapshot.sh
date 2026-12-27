@@ -22,7 +22,7 @@ OUT="target/snapshots"
 mkdir -p "$OUT"
 BIN="target/release/playdeck"
 if [ "${PLAYDECK_SNAPSHOT_SKIP_BUILD:-}" != "1" ]; then
-    cargo build --release --offline || cargo build --release || exit 1
+    cargo build --release --offline --features dev-hooks || cargo build --release --features dev-hooks || exit 1
 fi
 [ -x "$BIN" ] || { echo "нет бинарника $BIN"; exit 1; }
 command -v Xvfb >/dev/null || { echo "нужен Xvfb"; exit 1; }
@@ -47,13 +47,35 @@ cat > "$FIXTURE/config/PlayDeck/profiles.json" <<'JSON'
           {"id": "steam:570", "title": "Dota 2", "source": "steam", "appid": 570,
            "last_played": 1700000300, "playtime_secs": 360000, "launch_count": 42,
            "size_on_disk": 40000000000, "favorite": true,
-           "extra": {"achievements_unlocked": 12, "achievements_total": 40, "friends_online": 2}, "play_history": [[20730, 5400], [20731, 3600]]},
+           "extra": {"achievements_unlocked": 12, "achievements_total": 40, "friends_online": 2}, "play_history": [[1794700800, 5400], [1796860800, 3600], [1797724800, 7200]]},
           {"id": "steam:730", "title": "Counter-Strike 2", "source": "steam", "appid": 730,
            "last_played": 1700000200, "playtime_secs": 72000, "launch_count": 10},
           {"id": "browser:https://krunker.io", "title": "Krunker", "source": "browser",
-           "target": "https://krunker.io", "trusted": true}
+           "target": "https://krunker.io", "trusted": true, "tags": ["шутер", "с друзьями"]},
+          {"id": "app:discord", "title": "Discord", "source": "local",
+           "target": "https://discord.com/app", "is_app": true}
         ],
-        "hidden_ids": []
+        "hidden_ids": [],
+        "collections": [
+          {"id": "col-1", "name": "Любимое на вечер", "game_ids": ["steam:570", "browser:https://krunker.io"]},
+          {"id": "col-2", "name": "С друзьями", "game_ids": ["steam:730"]}
+        ],
+        "wishlist": [
+          {"appid": 1091500, "title": "Cyberpunk 2077", "price_final": "1 499 ₽", "price_initial": "2 999 ₽",
+           "discount_percent": 50, "fetched_unix": 1798000000,
+           "news_title": "Обновление уже доступно"}
+        ],
+        "epic_free": [
+          {"title": "Пример бесплатной игры", "url": "https://store.epicgames.com/",
+           "ends_unix": 1799000000}
+        ],
+        "epic_fetched_unix": 1798000000,
+        "notifications": [
+          {"id": "n1", "kind": "wishlist", "title": "Скидка в вишлисте",
+           "body": "Cyberpunk 2077: -50%", "created_unix": 1798000000, "read": false},
+          {"id": "n2", "kind": "achievement", "title": "Новое достижение",
+           "body": "Dota 2: Первая победа", "created_unix": 1797900000, "read": true}
+        ]
       },
       "settings": {"version": 3, "fullscreen": false, "boot_animation": false,
                    "sound": false, "vibration": false, "language": "ru",
@@ -72,6 +94,14 @@ cat > "$FIXTURE/config/PlayDeck/profiles.json" <<'JSON'
   ]
 }
 JSON
+
+# Галерея: тестовые скриншоты в Pictures/Screenshots фикстуры.
+mkdir -p "$FIXTURE/Pictures/Screenshots"
+for i in 1 2 3 4 5 6; do
+    ffmpeg -y -loglevel error -f lavfi \
+        -i "gradients=s=640x360:c0=0x1a2a6c:c1=0xb21f1f:c2=0xfdbb2d:c3=0x0f2027:speed=0.0$((i*3))" \
+        -frames:v 1 "$FIXTURE/Pictures/Screenshots/shot-$i.png" 2>/dev/null || true
+done
 
 DISPLAY_NUM=99
 Xvfb :$DISPLAY_NUM -screen 0 1600x900x24 >/dev/null 2>&1 &
@@ -134,11 +164,23 @@ shoot light PLAYDECK_THEME=light PLAYDECK_NO_PROFILE_PICKER=1
 shoot search PLAYDECK_OPEN_SEARCH=1 PLAYDECK_SEARCH_QUERY=dota
 shoot context PLAYDECK_OPEN_CONTEXT=1
 shoot power PLAYDECK_OPEN_POWER=1
+shoot hub-collections PLAYDECK_OPEN_HUB=collections
+shoot hub-stats PLAYDECK_OPEN_HUB=stats
+shoot hub-gallery PLAYDECK_OPEN_HUB=gallery
+shoot hub-wishlist PLAYDECK_OPEN_HUB=wishlist
+shoot hub-notifications PLAYDECK_OPEN_HUB=notifications
+shoot hub-storage PLAYDECK_OPEN_HUB=storage
+shoot hub-system PLAYDECK_OPEN_HUB=system
+shoot power-menu PLAYDECK_OPEN_POWER_MENU=1
+shoot screensaver PLAYDECK_OPEN_SCREENSAVER=1
 
 # Ключевые кадры v0.5 — в docs/ для просмотра (в .gitignore).
 mkdir -p docs
 for name in library profiles onboarding settings settings-appearance diagnostics game uninstall light search context power; do
     [ -f "$OUT/$name.png" ] && cp "$OUT/$name.png" "docs/v0.5-$name.png"
+done
+for name in hub-collections hub-stats hub-gallery hub-wishlist hub-notifications hub-storage hub-system power-menu screensaver; do
+    [ -f "$OUT/$name.png" ] && cp "$OUT/$name.png" "docs/v0.6-$name.png"
 done
 
 if [ "$fail" -eq 0 ]; then
