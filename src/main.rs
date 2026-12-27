@@ -6,6 +6,7 @@
 
 mod app;
 mod backdrop;
+mod cache;
 mod exe_icon;
 mod gamepad;
 mod i18n;
@@ -14,14 +15,35 @@ mod images;
 mod importers;
 mod install;
 mod launch;
+mod log;
 mod model;
 mod net;
+mod proc_watch;
+mod profiles;
 mod rows;
+mod self_update;
+mod sha256;
+mod single_instance;
 mod sound;
 mod steam;
+mod tasks;
+mod theme;
+mod uninstall;
 mod updates;
+mod window_guard;
 
 use eframe::egui;
+use std::time::Instant;
+
+/// Момент старта процесса: замер быстрого старта до первого кадра.
+pub static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+pub fn process_elapsed_ms() -> u128 {
+    PROCESS_START
+        .get()
+        .map(|start| start.elapsed().as_millis())
+        .unwrap_or(0)
+}
 
 /// Лог падений: panic hook пишет время, сообщение, место и бэктрейс
 /// в `crash.log` в конфиг-папке, затем работает стандартный вывод.
@@ -47,6 +69,7 @@ fn install_panic_hook() {
             model::now_unix(),
             std::backtrace::Backtrace::force_capture()
         );
+        log::error(format!("паника: {payload} (место: {location})"));
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -60,10 +83,25 @@ fn install_panic_hook() {
 }
 
 fn main() -> eframe::Result<()> {
+    let _ = PROCESS_START.set(Instant::now());
+    log::init(&model::Library::config_dir());
+    log::info(format!("PlayDeck {} запущен", env!("CARGO_PKG_VERSION")));
     install_panic_hook();
-    // Настройки читаем до создания окна: fullscreen по умолчанию,
-    // как у приставки; в оконном режиме возвращаем рамку окна.
-    let (settings, _) = model::Settings::load_with_warning();
+    // Один экземпляр: второй запуск передаёт фокус существующему
+    // окну и завершается, не открывая второе.
+    let instance_guard = match single_instance::acquire(&model::Library::config_dir()) {
+        single_instance::Acquire::Primary(guard) => Some(guard),
+        single_instance::Acquire::Secondary => {
+            log::info("PlayDeck уже запущен: фокус передан существующему окну, второй экземпляр завершается");
+            return Ok(());
+        }
+    };
+    // Остатки самообновления прошлого запуска.
+    self_update::cleanup_old_exe();
+    // Настройки активного профиля читаем до создания окна:
+    // fullscreen по умолчанию, как у приставки; в оконном режиме
+    // возвращаем рамку окна. Миграцию данных v0.3 делает приложение.
+    let settings = profiles::ProfilesFile::peek_active_settings();
     let icon = egui::IconData {
         rgba: icon::render(256),
         width: 256,
@@ -91,13 +129,21 @@ fn main() -> eframe::Result<()> {
             .with_decorations(!fullscreen),
         ..Default::default()
     };
+    let mut instance_guard = instance_guard;
     eframe::run_native(
         "PlayDeck",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(dark_visuals());
-            Ok(Box::new(app::PlayDeck::new()))
+            let app_started = Instant::now();
+            let app = app::PlayDeck::new(instance_guard.take());
+            log::info(format!(
+                "старт: приложение собрано за {} мс ({} мс от запуска процесса), ряды из кэша готовы",
+                app_started.elapsed().as_millis(),
+                process_elapsed_ms()
+            ));
+            Ok(Box::new(app))
         }),
     )
 }
@@ -184,4 +230,21 @@ fn dark_visuals() -> egui::Visuals {
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(12);
     visuals.widgets.active.corner_radius = egui::CornerRadius::same(12);
     visuals
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    /// Снапшоты экранов под Xvfb: локальный скрипт, в CI без
+    /// изменения workflow не запускается (см. tools/snapshot.sh
+    /// и README). Запуск вручную:
+    /// `cargo test --release -- --ignored snapshot_screens`
+    #[test]
+    #[ignore = "нужен Xvfb и собранный release; см. tools/snapshot.sh"]
+    fn snapshot_screens() {
+        let status = std::process::Command::new("bash")
+            .arg("tools/snapshot.sh")
+            .status()
+            .expect("tools/snapshot.sh");
+        assert!(status.success(), "снапшоты экранов не прошли");
+    }
 }
