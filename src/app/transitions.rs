@@ -78,9 +78,10 @@ impl PlayDeck {
         (full as f32 * self.transition_progress(kind)) as u8
     }
 
-    /// Фон оверлея: размытый кадр выбранной игры (предобработка)
-    /// под вуалью темы. Нет кадра — просто вуаль. Так настройки и
-    /// поиск живут «поверх» игры, а не на чёрном экране.
+    /// Фон оверлея: размытый кадр выбранной игры под градиентной
+    /// вуалью темы. Нет кадра — градиент bg→surface2 с мягким
+    /// свечением и точечным паттерном: настройки/поиск/диалоги
+    /// не должны быть чёрной пустотой без арта.
     pub(super) fn draw_overlay_backdrop(
         &self,
         painter: &egui::Painter,
@@ -88,15 +89,56 @@ impl PlayDeck {
         kind: ScreenKind,
         dim: u8,
     ) {
+        let progress = self.transition_progress(kind);
         if let Some(tex) = self.current_blurred_frame() {
-            let a = (255.0 * self.transition_progress(kind)) as u8;
+            let a = (255.0 * progress) as u8;
             draw_cover_image(painter, screen, &tex, a, 0.5, 1.0, 0.0);
+            // Вуаль градиентная: плотнее снизу и слева, где текст.
+            let full = self.transition_dim_alpha(kind, dim);
+            gradient_rect(
+                painter,
+                screen,
+                [
+                    alpha(self.theme.scrim, full),
+                    alpha(self.theme.scrim, full * 3 / 4),
+                    alpha(self.theme.scrim, full),
+                    alpha(self.theme.scrim, full),
+                ],
+            );
+        } else {
+            gradient_rect(
+                painter,
+                screen,
+                [
+                    self.theme.surface2,
+                    self.theme.bg,
+                    self.theme.bg,
+                    mix(self.theme.bg, self.theme.surface2, 0.55),
+                ],
+            );
+            radial_glow(
+                painter,
+                Pos2::new(screen.right() - screen.width() * 0.18, screen.top() + 90.0),
+                520.0,
+                self.theme.accent,
+                if self.theme.light { 26 } else { 40 },
+            );
+            // Тонкий точечный паттерн в правой половине.
+            let step = 46.0;
+            let mut y = screen.top() + 60.0;
+            while y < screen.bottom() - 40.0 {
+                let mut x = screen.center().x + 80.0;
+                while x < screen.right() - 40.0 {
+                    painter.circle_filled(
+                        Pos2::new(x, y),
+                        2.0,
+                        alpha(self.theme.ink, if self.theme.light { 22 } else { 30 }),
+                    );
+                    x += step;
+                }
+                y += step;
+            }
         }
-        painter.rect_filled(
-            screen,
-            CornerRadius::ZERO,
-            alpha(self.theme.scrim, self.transition_dim_alpha(kind, dim)),
-        );
     }
 
     /// Вуаль закрытия поверх библиотеки (рисуется последней).
