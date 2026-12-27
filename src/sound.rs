@@ -239,7 +239,7 @@ mod windows {
         const SND_MEMORY: u32 = 0x0004;
         const SND_NODEFAULT: u32 = 0x0002;
         if let Ok(mut current) = CURRENT.lock() {
-            *current = synth_wav(sound);
+            *current = synth_wav_volume(sound, volume);
             unsafe {
                 PlaySoundW(
                     current.as_ptr(),
