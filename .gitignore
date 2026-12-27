@@ -1,0 +1,5 @@
+/target
+*.pdb
+.DS_Store
+assets/fonts/Inter.ttf
+docs/screenshot.png
