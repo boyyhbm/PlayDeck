@@ -64,7 +64,7 @@ pub fn install_now() -> Result<String, String> {
     }
     #[cfg(not(windows))]
     {
-        Err("ярлыки создаются только на Windows".into())
+        Err("err_shortcuts_windows_only".into())
     }
 }
 
@@ -241,7 +241,7 @@ mod windows {
                 .status()
                 .map_err(|e| e.to_string())?;
             if !status.success() {
-                return Err("не удалось создать ярлык".into());
+                return Err("err_shortcut_failed".into());
             }
         }
         Ok(())
@@ -320,7 +320,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = enabled;
-        Err("автозапуск поддерживается на Windows и Linux".into())
+        Err("err_autostart_unsupported".into())
     }
 }
 
