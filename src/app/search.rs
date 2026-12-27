@@ -18,9 +18,11 @@ impl PlayDeck {
             egui::Order::Foreground,
             egui::Id::new("context_menu"),
         ));
-        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Menu, 165);
+        // Полноэкранная сцена, как диалоги: библиотека не просвечивает.
+        painter.rect_filled(screen, CornerRadius::ZERO, self.theme.bg);
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Menu, 205);
 
-        let card_w = 520.0_f32.min(screen.width() - 48.0);
+        let card_w = 600.0_f32.min(screen.width() - 64.0);
         let item_h = 62.0;
         let card_h = 154.0 + items.len() as f32 * (item_h + 8.0) + 24.0;
         let card = self.transition_rect(
@@ -139,12 +141,12 @@ impl PlayDeck {
                 }
             }
             if focused {
-                painter.rect_stroke(
-                    btn.expand(3.0),
-                    CornerRadius::same(19),
-                    Stroke::new(2.5_f32, self.theme.ink),
-                    egui::StrokeKind::Outside,
+                painter.rect_filled(
+                    btn.translate(Vec2::new(0.0, 5.0)),
+                    CornerRadius::same(16),
+                    alpha(Color32::BLACK, 100),
                 );
+                focus_ring(&painter, btn, 16, self.theme);
             }
             painter.rect_filled(
                 btn,
@@ -235,28 +237,23 @@ impl PlayDeck {
             egui::Order::Foreground,
             egui::Id::new("keyboard"),
         ));
-        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Search, 190);
-
-        let card_w = 980.0_f32.min(screen.width() - 64.0);
-        let card_h = (if is_search { 760.0_f32 } else { 580.0 }).min(screen.height() - 48.0);
-        let card = self.transition_rect(
-            ScreenKind::Search,
-            Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h)),
-        );
-        painter.rect_filled(
-            card.translate(Vec2::new(0.0, 14.0)),
-            CornerRadius::same(28),
-            alpha(Color32::BLACK, 150),
-        );
-        painter.rect_filled(card, CornerRadius::same(28), self.theme.surface);
-        painter.rect_stroke(
-            card,
-            CornerRadius::same(28),
-            Stroke::new(1.0_f32, alpha(self.theme.ink, 52)),
-            egui::StrokeKind::Inside,
+        // Полноэкранная сцена: непрозрачный фон перекрывает и ряды
+        // библиотеки, и её панель подсказок — подсказки только одни,
+        // внизу этой сцены.
+        painter.rect_filled(screen, CornerRadius::ZERO, self.theme.bg);
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Search, 212);
+        let progress = self.transition_progress(ScreenKind::Search);
+        let slide = (1.0 - progress) * 36.0;
+        let card_w = 1180.0_f32.min(screen.width() - 96.0).max(640.0);
+        let card = Rect::from_min_size(
+            Pos2::new(
+                screen.center().x - card_w / 2.0,
+                screen.top() + 48.0 + slide,
+            ),
+            Vec2::new(card_w, (screen.height() - 96.0).max(520.0)),
         );
         painter.text(
-            Pos2::new(card.left() + 40.0, card.top() + 44.0),
+            Pos2::new(card.left(), card.top() + 28.0),
             Align2::LEFT_CENTER,
             match &mode {
                 KbMode::Search => self.t("search_title"),
@@ -265,13 +262,13 @@ impl PlayDeck {
                 KbMode::ProfileRename(_) => self.t("profile_name"),
                 KbMode::SettingsSearch => self.t("settings_search"),
             },
-            extrabold(30.0),
+            extrabold(38.0),
             self.theme.ink,
         );
         // Поле ввода с курсором.
         let field = Rect::from_min_size(
-            Pos2::new(card.left() + 40.0, card.top() + 76.0),
-            Vec2::new(card_w - 80.0, 58.0),
+            Pos2::new(card.left(), card.top() + 64.0),
+            Vec2::new(card_w, 62.0),
         );
         painter.rect_filled(field, CornerRadius::same(16), alpha(self.theme.ink, 18));
         painter.rect_stroke(
@@ -299,13 +296,13 @@ impl PlayDeck {
         );
 
         // Клавиши.
-        let keys_top = card.top() + 156.0;
+        let keys_top = card.top() + 150.0;
         let key_gap = 8.0;
         let mut clicked_key: Option<(usize, usize)> = None;
         for (row_idx, row) in layout.iter().enumerate() {
             let is_actions = row_idx + 1 == layout.len();
             let key_h = 56.0;
-            let available = card_w - 80.0;
+            let available = card_w;
             let widest = layout.iter().map(|r| r.len()).max().unwrap_or(10) as f32;
             let key_w = if is_actions {
                 (available - key_gap * (row.len() as f32 - 1.0)) / row.len() as f32
@@ -342,18 +339,18 @@ impl PlayDeck {
                     clicked_key = Some((row_idx, col_idx));
                 }
                 if focused {
-                    painter.rect_stroke(
-                        btn.expand(3.0),
-                        CornerRadius::same(15),
-                        Stroke::new(2.5_f32, self.theme.ink),
-                        egui::StrokeKind::Outside,
+                    painter.rect_filled(
+                        btn.translate(Vec2::new(0.0, 5.0)),
+                        CornerRadius::same(12),
+                        alpha(Color32::BLACK, 100),
                     );
+                    focus_ring(&painter, btn, 12, self.theme);
                 }
                 painter.rect_filled(
                     btn,
                     CornerRadius::same(12),
                     if focused {
-                        Color32::WHITE
+                        self.theme.focus_fill
                     } else {
                         alpha(self.theme.ink, 24)
                     },
@@ -381,71 +378,105 @@ impl PlayDeck {
             return;
         }
 
-        // Результаты поиска: горизонтальная лента карточек-миниатюр.
+        // Результаты поиска: сетка карточек нормального размера
+        // (как в библиотеке), а не одна огромная карточка или лента
+        // миниатюр. Навигация линейная ←/→, сетка листается за фокусом.
         if is_search {
-            let results_y = keys_top + layout.len() as f32 * 64.0 + 26.0;
+            let results_y = keys_top + layout.len() as f32 * 64.0 + 30.0;
             painter.text(
-                Pos2::new(card.left() + 40.0, results_y),
+                Pos2::new(card.left(), results_y),
                 Align2::LEFT_CENTER,
                 self.t("row_search"),
-                extrabold(19.0),
+                extrabold(22.0),
                 self.theme.ink,
             );
+            if !buffer.is_empty() {
+                painter.text(
+                    Pos2::new(card.right(), results_y),
+                    Align2::RIGHT_CENTER,
+                    self.tf("search_found", &[("n", &results.len().to_string())]),
+                    tabular(type_scale::BODY_SMALL),
+                    self.theme.muted,
+                );
+            }
             if results.is_empty() {
                 painter.text(
-                    Pos2::new(card.left() + 40.0, results_y + 44.0),
+                    Pos2::new(card.left(), results_y + 48.0),
                     Align2::LEFT_CENTER,
                     self.t("search_empty"),
-                    font(17.0),
+                    font(type_scale::BODY),
                     self.theme.muted,
                 );
             } else {
-                let card_w_r = 104.0;
-                let card_h_r = 146.0;
-                let gap_r = 14.0;
-                let visible = ((card_w - 80.0) / (card_w_r + gap_r)) as usize;
-                let start = result_focus
-                    .saturating_sub(visible / 2)
-                    .min(results.len().saturating_sub(visible.max(1)));
+                let gap_r = 16.0;
+                let grid_top = results_y + 28.0;
+                let grid_h = (card.bottom() - 64.0 - grid_top).max(150.0);
+                let rows_visible = if grid_h >= 380.0 { 2 } else { 1 };
+                let card_h_r = ((grid_h - (rows_visible as f32 - 1.0) * gap_r)
+                    / rows_visible as f32)
+                    .clamp(140.0, 205.0);
+                let card_w_r = card_h_r * 0.72;
+                let cols = (((card_w + gap_r) / (card_w_r + gap_r)) as usize).max(1);
+                if let Some(kb) = &mut self.keyboard {
+                    kb.result_cols = cols;
+                }
+                let focus_row = result_focus / cols;
+                let start_row = focus_row.saturating_sub(rows_visible - 1);
+                let start = start_row * cols;
+                let visible = cols * rows_visible;
                 let mut clicked_result: Option<usize> = None;
-                for (slot, &game_idx) in results.iter().enumerate().skip(start).take(visible.max(1))
-                {
-                    let x = card.left() + 40.0 + (slot - start) as f32 * (card_w_r + gap_r);
+                for (slot, &game_idx) in results.iter().enumerate().skip(start).take(visible) {
+                    let col = (slot - start) % cols;
+                    let row = (slot - start) / cols;
                     let rect_r = Rect::from_min_size(
-                        Pos2::new(x, results_y + 24.0),
+                        Pos2::new(
+                            card.left() + col as f32 * (card_w_r + gap_r),
+                            grid_top + row as f32 * (card_h_r + gap_r),
+                        ),
                         Vec2::new(card_w_r, card_h_r),
                     );
                     let focused = in_results && result_focus == slot;
+                    let lift = if focused { 8.0 } else { 0.0 };
+                    let rect_r = rect_r.translate(Vec2::new(0.0, -lift));
                     let (game_id, cover, title) = {
                         let game = &self.lib.library().games[game_idx];
                         (game.id.clone(), game.cover.clone(), game.title.clone())
                     };
+                    painter.rect_filled(
+                        rect_r.translate(Vec2::new(0.0, 10.0)),
+                        CornerRadius::same(14),
+                        alpha(Color32::BLACK, 130),
+                    );
+                    if focused {
+                        focus_ring(&painter, rect_r, 14, self.theme);
+                    }
                     let tex = self.texture_for(&game_id, cover.as_ref());
+                    let has_tex = tex.is_some();
                     match tex {
                         Some(tex) => {
-                            draw_rounded_image(&painter, rect_r, 12.0, &tex, Color32::WHITE)
+                            draw_rounded_image(&painter, rect_r, 14.0, &tex, Color32::WHITE)
                         }
                         None => {
                             let game = self.lib.library().games[game_idx].clone();
                             self.draw_cover_placeholder(&painter, rect_r, &game, false);
                         }
                     }
-                    if focused {
-                        painter.rect_stroke(
-                            rect_r.expand(3.0),
-                            CornerRadius::same(15),
-                            Stroke::new(2.5_f32, self.theme.ink),
-                            egui::StrokeKind::Outside,
+                    let clipped = painter.with_clip_rect(rect_r);
+                    if has_tex {
+                        clipped.text(
+                            Pos2::new(rect_r.left() + 10.0, rect_r.bottom() - 16.0),
+                            Align2::LEFT_CENTER,
+                            ellipsize(
+                                &painter,
+                                &title,
+                                semibold(13.5),
+                                self.theme.ink,
+                                card_w_r - 20.0,
+                            ),
+                            semibold(13.5),
+                            self.theme.ink,
                         );
                     }
-                    let clipped = painter.with_clip_rect(rect_r);
-                    clipped.text(
-                        Pos2::new(rect_r.left() + 8.0, rect_r.bottom() - 14.0),
-                        Align2::LEFT_CENTER,
-                        truncate(&title, 12),
-                        semibold(11.5),
-                        self.theme.ink,
-                    );
                     let (hovered, clicked) = ctx.input(|input| {
                         let hovered = input
                             .pointer
@@ -475,9 +506,9 @@ impl PlayDeck {
             }
         }
 
-        // Подсказки внизу карточки.
-        let hint_y = card.bottom() - 30.0;
-        let mut x = card.left() + 40.0;
+        // Одна панель подсказок внизу сцены.
+        let hint_y = card.bottom() - 26.0;
+        let mut x = card.left();
         for (action, label, key) in [
             ("confirm", self.t("hint_choose"), "Enter"),
             ("alt", self.t("hint_delete"), "Bksp"),
@@ -506,5 +537,14 @@ impl PlayDeck {
             );
             x += bw + 8.0 + label_w + 28.0;
         }
+        // Физическая клавиатура тоже печатает — честная подсказка
+        // в той же панели, а не второй панелью поверх.
+        painter.text(
+            Pos2::new(card.right(), hint_y),
+            Align2::RIGHT_CENTER,
+            format!("⌨  {}", self.t("search_physical_hint")),
+            font(14.0),
+            self.theme.muted,
+        );
     }
 }

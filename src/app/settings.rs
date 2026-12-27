@@ -17,7 +17,7 @@ impl PlayDeck {
                 self.feedback(UiSound::Enter);
             }
             Err(error) => {
-                self.toast(self.tf("uninstall_plan_error", &[("error", &error)]));
+                self.toast_error(self.tf("uninstall_plan_error", &[("error", &error)]));
                 self.feedback_error();
             }
         }
@@ -39,14 +39,14 @@ impl PlayDeck {
             self.uninstalling = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
-            self.toast(self.tf("uninstall_failed", &[("errors", &errors.join("; "))]));
+            self.toast_error(self.tf("uninstall_failed", &[("errors", &errors.join("; "))]));
             self.feedback_error();
         }
     }
 
     pub(super) fn power_off(&mut self, ctx: &egui::Context) {
         self.save_settings_now();
-        self.lib.save();
+        let _ = self.lib.save(); // ошибка уже залогирована
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -220,10 +220,12 @@ impl PlayDeck {
             mode: KbMode::SettingsSearch,
             buffer: self.settings_query.clone(),
             layout_ru: self.lang() == Lang::Ru,
-            focus_row: 0,
+            // Стартовый фокус — первая буква, цифры рядом выше.
+            focus_row: 1,
             focus_col: 0,
             in_results: false,
             result_focus: 0,
+            result_cols: 7,
         });
         let origin = Pos2::new(self.screen_rect.right() - 256.0, 46.0);
         self.start_transition(ScreenKind::Search, origin);
@@ -262,7 +264,7 @@ impl PlayDeck {
             }
             Err(e) => {
                 crate::log::error(format!("автозапуск: {e}"));
-                self.toast(self.tf("autostart_error", &[("error", &e)]));
+                self.toast_error(self.tf("autostart_error", &[("error", &e)]));
             }
         }
     }
@@ -291,7 +293,7 @@ impl PlayDeck {
             return;
         }
         let Some(&(x, y, _w, _h)) = self.monitors.get(index - 1) else {
-            self.toast(self.t("toast_monitor_missing"));
+            self.toast_error(self.t("toast_monitor_missing"));
             return;
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -374,7 +376,7 @@ impl PlayDeck {
             }
             SettingsRow::Shortcuts => match install::install_now() {
                 Ok(msg) => self.toast(self.t(&msg).to_string()),
-                Err(e) => self.toast(self.t(&e).to_string()),
+                Err(e) => self.toast_error(self.t(&e).to_string()),
             },
             SettingsRow::Unhide => {
                 let n = self.lib.unhide_all();
@@ -406,7 +408,7 @@ impl PlayDeck {
             }
             SettingsRow::Vibrate => match self.pads.vibrate() {
                 Ok(msg) => self.toast(self.t(&msg).to_string()),
-                Err(e) => self.toast(self.t(&e).to_string()),
+                Err(e) => self.toast_error(self.t(&e).to_string()),
             },
             SettingsRow::RepeatSpeed => self.cycle_repeat_speed(1),
             SettingsRow::InvertStickX => {
@@ -425,13 +427,16 @@ impl PlayDeck {
                 );
                 self.cache_size_bytes = crate::cache::art_cache_size();
                 self.toast(self.tf(
-                    "cache_cleared",
-                    &[("size", &crate::cache::format_bytes(report.freed_bytes))],
+                    "toast_cache_cleared",
+                    &[(
+                        "size",
+                        &format_size_or_empty(self.lang(), report.freed_bytes),
+                    )],
                 ));
                 crate::log::info(format!(
                     "кэш арта очищен вручную: единиц {}, освобождено {}",
                     report.removed_units,
-                    crate::cache::format_bytes(report.freed_bytes)
+                    format_size_or_empty(self.lang(), report.freed_bytes)
                 ));
             }
             SettingsRow::UpdateCheck => self.queue_update_check(true),
@@ -481,9 +486,11 @@ impl PlayDeck {
             }
             SettingsRow::OpenData => {
                 let dir = crate::model::Library::config_dir();
-                let _ = std::fs::create_dir_all(&dir);
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    crate::log::warn(format!("папка данных {}: {e}", dir.display()));
+                }
                 if let Err(e) = crate::launch::open_path(&dir) {
-                    self.toast(self.t(&e).to_string());
+                    self.toast_error(self.t(&e).to_string());
                     self.feedback_error();
                 }
             }
@@ -500,7 +507,11 @@ impl PlayDeck {
                     .unwrap_or_else(|| {
                         format!("https://github.com/{}/releases", crate::updates::REPO)
                     });
-                let _ = crate::launch::open_url(&url);
+                if let Err(e) = crate::launch::open_url(&url) {
+                    crate::log::warn(format!("страница релизов {url}: {e}"));
+                    self.toast_error(self.tf("toast_open_failed", &[("error", self.t(&e))]));
+                    self.feedback_error();
+                }
             }
             SettingsRow::Power => {
                 self.close_settings();
@@ -590,10 +601,10 @@ impl PlayDeck {
     /// Пресеты скорости повтора: (задержка мс, интервал мс, ключ подписи).
     pub(super) fn repeat_presets() -> [(u32, u32, &'static str); 4] {
         [
-            (600, 220, "repeat_slow"),
-            (450, 160, "repeat_normal"),
-            (300, 110, "repeat_fast"),
-            (200, 80, "repeat_very_fast"),
+            (500, 200, "repeat_slow"),
+            (350, 120, "repeat_normal"),
+            (250, 90, "repeat_fast"),
+            (180, 65, "repeat_very_fast"),
         ]
     }
 

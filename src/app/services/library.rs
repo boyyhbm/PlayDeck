@@ -75,9 +75,9 @@ impl LibraryService {
     }
 
     /// Сохранить профили (библиотеку и настройки всех профилей).
-    pub(crate) fn save(&mut self) {
+    pub(crate) fn save(&mut self) -> Result<(), String> {
         self.refresh_counts();
-        self.profiles.save();
+        self.profiles.save()
     }
 
     pub(crate) fn stats_for(&self, profile: &Profile) -> ProfileStats {
@@ -92,7 +92,7 @@ impl LibraryService {
     /// этого перестраивает UI и сбрасывает арт (см. ArtService::reset).
     pub(crate) fn switch_profile(&mut self, id: &str) -> bool {
         if self.profiles.switch_to(id) {
-            self.save();
+            let _ = self.save(); // ошибка сохранения уже залогирована
             crate::log::info(format!(
                 "активный профиль: {} ({})",
                 self.profile().name,
@@ -106,13 +106,13 @@ impl LibraryService {
 
     pub(crate) fn create_profile(&mut self, name: &str) -> Option<String> {
         let id = self.profiles.create(name)?;
-        self.save();
+        let _ = self.save(); // ошибка сохранения уже залогирована
         Some(id)
     }
 
     pub(crate) fn rename_profile(&mut self, id: &str, name: &str) -> bool {
         if self.profiles.rename(id, name) {
-            self.save();
+            let _ = self.save(); // ошибка сохранения уже залогирована
             true
         } else {
             false
@@ -121,7 +121,7 @@ impl LibraryService {
 
     pub(crate) fn cycle_profile_color(&mut self, id: &str, delta: i32) -> bool {
         if self.profiles.cycle_color(id, delta) {
-            self.save();
+            let _ = self.save(); // ошибка сохранения уже залогирована
             true
         } else {
             false
@@ -130,7 +130,7 @@ impl LibraryService {
 
     pub(crate) fn delete_profile(&mut self, id: &str) -> bool {
         if self.profiles.delete(id) {
-            self.save();
+            let _ = self.save(); // ошибка сохранения уже залогирована
             true
         } else {
             false
@@ -164,7 +164,7 @@ impl LibraryService {
         }
         self.library_mut().sort_console();
         if report.changed {
-            self.save();
+            let _ = self.save(); // ошибка сохранения уже залогирована
         } else {
             self.refresh_counts();
         }
@@ -209,7 +209,7 @@ impl LibraryService {
         }
         if added > 0 {
             self.library_mut().sort_console();
-            self.save();
+            let _ = self.save(); // ошибка сохранения уже залогирована
         }
         (added, first_added)
     }
@@ -220,7 +220,7 @@ impl LibraryService {
         let id = game.id.clone();
         self.library_mut().upsert(game);
         self.library_mut().sort_console();
-        self.save();
+        let _ = self.save(); // ошибка сохранения уже залогирована
         id
     }
 
@@ -235,7 +235,7 @@ impl LibraryService {
         } else {
             self.library_mut().games.retain(|g| g.id != id);
         }
-        self.save();
+        let _ = self.save(); // ошибка сохранения уже залогирована
         Some(imported)
     }
 
@@ -244,7 +244,7 @@ impl LibraryService {
         let game = self.library_mut().games.iter_mut().find(|g| g.id == id)?;
         game.favorite = !game.favorite;
         let result = (game.title.clone(), game.favorite);
-        self.save();
+        let _ = self.save(); // ошибка сохранения уже залогирована
         Some(result)
     }
 
@@ -253,7 +253,7 @@ impl LibraryService {
             Some(game) => {
                 game.title = title;
                 game.renamed = true;
-                self.save();
+                let _ = self.save(); // ошибка сохранения уже залогирована
                 true
             }
             None => false,
@@ -265,7 +265,7 @@ impl LibraryService {
             Some(game) => {
                 game.cover = Some(cover);
                 game.custom_cover = true;
-                self.save();
+                let _ = self.save(); // ошибка сохранения уже залогирована
                 true
             }
             None => false,
@@ -283,7 +283,7 @@ impl LibraryService {
         match self.library_mut().games.iter_mut().find(|g| g.id == id) {
             Some(game) if !only_if_missing || (game.cover.is_none() && !game.custom_cover) => {
                 game.cover = Some(cover);
-                self.save();
+                let _ = self.save(); // ошибка сохранения уже залогирована
                 true
             }
             _ => false,
@@ -297,7 +297,7 @@ impl LibraryService {
             game.launch_count += 1;
         }
         self.library_mut().sort_console();
-        self.save();
+        let _ = self.save(); // ошибка сохранения уже залогирована
     }
 
     /// Подтвердить первый запуск вручную добавленной игры.
@@ -305,7 +305,7 @@ impl LibraryService {
         if let Some(game) = self.library_mut().games.iter_mut().find(|g| g.id == id) {
             game.trusted = true;
         }
-        self.save();
+        let _ = self.save(); // ошибка сохранения уже залогирована
     }
 
     /// Добавить время игры локального процесса после его завершения.
@@ -314,14 +314,14 @@ impl LibraryService {
             game.playtime_secs += secs;
             game.record_session(now_unix(), secs);
         }
-        self.save();
+        let _ = self.save(); // ошибка сохранения уже залогирована
     }
 
     /// Вернуть все скрытые игры (подтянутся при следующем скане).
     pub(crate) fn unhide_all(&mut self) -> usize {
         let n = self.library_mut().unhide_all();
         if n > 0 {
-            self.save();
+            let _ = self.save(); // ошибка сохранения уже залогирована
         }
         n
     }
