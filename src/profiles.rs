@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-pub const PROFILES_VERSION: u32 = 1;
+/// Версия схемы profiles.json. 2 (v0.6): месячные агрегаты истории,
+/// толерантный Source; старые файлы читаются как раньше.
+pub const PROFILES_VERSION: u32 = 2;
 /// Имя профиля, в который мигрируют данные v0.3.
 pub const DEFAULT_PROFILE_NAME: &str = "Игрок 1";
 /// Максимум профилей: экран выбора — ряд карточек, не список.
@@ -146,6 +148,170 @@ pub struct ProfilesFile {
     pub ephemeral: bool,
 }
 
+// --- Дебаунс-сохранение профилей вне UI-потока ---------------------------
+//
+// Раньше каждое изменение (включая каждую скачанную обложку) писало
+// весь profiles.json синхронно из UI-потока. Теперь save() только
+// кладёт снимок в очередь: фоновый писатель ждёт паузу тишины
+// (DEBOUNCE), берёт самый свежий снимок и пишет атомарно. Серия
+// обложек = одна запись. Ошибки не глотаются: лог + очередь ошибок,
+// которую UI может забрать через take_save_errors(). flush_saves()
+// дожидается записи — main вызывает её после выхода из приложения,
+// save_sync() пишет немедленно (выход/удаление/перезапуск).
+
+pub const SAVE_DEBOUNCE_MS: u64 = 350;
+
+struct SaverState {
+    pending: Option<(PathBuf, ProfilesFile)>,
+    writing: bool,
+    worker_started: bool,
+    writes_done: u64,
+    /// Поколение снимка: растёт при каждом enqueue, дебаунс ждёт
+    /// паузу, в которой поколение не менялось.
+    generation: u64,
+}
+
+struct DebouncedSaver {
+    state: std::sync::Mutex<SaverState>,
+    wake: std::sync::Condvar,
+    errors: std::sync::Mutex<std::collections::VecDeque<String>>,
+}
+
+impl DebouncedSaver {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(SaverState {
+                pending: None,
+                writing: false,
+                worker_started: false,
+                writes_done: 0,
+                generation: 0,
+            }),
+            wake: std::sync::Condvar::new(),
+            errors: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        })
+    }
+
+    fn enqueue(self: &std::sync::Arc<Self>, path: PathBuf, snapshot: ProfilesFile) {
+        {
+            let mut state = self.state.lock().expect("saver poisoned");
+            state.pending = Some((path, snapshot));
+            state.generation += 1;
+            if !state.worker_started {
+                state.worker_started = true;
+                let saver = std::sync::Arc::clone(self);
+                let _ = std::thread::Builder::new()
+                    .name("playdeck-saver".into())
+                    .spawn(move || saver.worker_loop());
+            }
+        }
+        self.wake.notify_all();
+    }
+
+    fn worker_loop(self: std::sync::Arc<Self>) {
+        loop {
+            // Ждём работу, затем паузу тишины: пока приходят новые
+            // снимки, запись откладывается (дебаунс).
+            let (path, snapshot) = {
+                let mut state = self.state.lock().expect("saver poisoned");
+                while state.pending.is_none() {
+                    state = self.wake.wait(state).expect("saver poisoned");
+                }
+                // Дебаунс: ждём, пока поколение снимка не перестанет
+                // меняться в течение SAVE_DEBOUNCE_MS.
+                loop {
+                    let generation = state.generation;
+                    let (result, _) = self
+                        .wake
+                        .wait_timeout(state, std::time::Duration::from_millis(SAVE_DEBOUNCE_MS))
+                        .expect("saver poisoned");
+                    state = result;
+                    if state.generation == generation {
+                        break;
+                    }
+                }
+                let taken = state.pending.take().expect("pending checked");
+                state.writing = true;
+                taken
+            };
+            // Папка данных исчезла (полное удаление PlayDeck):
+            // отложенный снимок не должен пересоздавать её.
+            let result = if path.parent().map(|dir| !dir.exists()).unwrap_or(false) {
+                crate::log::warn(
+                    "сохранение профилей пропущено: папки данных больше нет (удаление?)",
+                );
+                Ok(())
+            } else {
+                save_json_atomic(&path, &snapshot)
+            };
+            {
+                let mut state = self.state.lock().expect("saver poisoned");
+                state.writing = false;
+                state.writes_done += 1;
+            }
+            if let Err(e) = result {
+                let message = format!("не удалось сохранить профили: {e}");
+                crate::log::error(&message);
+                let mut errors = self.errors.lock().expect("saver errors poisoned");
+                errors.push_back(message);
+                while errors.len() > 20 {
+                    errors.pop_front();
+                }
+            }
+            self.wake.notify_all();
+        }
+    }
+
+    /// Дождаться, пока очередь пуста и запись не идёт.
+    fn flush(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().expect("saver poisoned");
+        while state.pending.is_some() || state.writing {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (result, _) = self
+                .wake
+                .wait_timeout(state, remaining)
+                .expect("saver poisoned");
+            state = result;
+        }
+        true
+    }
+
+    #[allow(dead_code)] // потребитель — UX-этап (тост ошибок сохранения)
+    fn take_errors(&self) -> Vec<String> {
+        self.errors
+            .lock()
+            .expect("saver errors poisoned")
+            .drain(..)
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn writes_done(&self) -> u64 {
+        self.state.lock().expect("saver poisoned").writes_done
+    }
+}
+
+fn global_saver() -> &'static std::sync::Arc<DebouncedSaver> {
+    static SAVER: std::sync::OnceLock<std::sync::Arc<DebouncedSaver>> = std::sync::OnceLock::new();
+    SAVER.get_or_init(DebouncedSaver::new)
+}
+
+/// Дождаться завершения всех отложенных сохранений профилей.
+/// Вызывать при выходе приложения (main после run_native).
+pub fn flush_saves() -> bool {
+    global_saver().flush(std::time::Duration::from_secs(10))
+}
+
+/// Ошибки фоновых сохранений для UI (тост): лог уже записан,
+/// здесь — канал до интерфейса, чтобы ошибка не глоталась молча.
+#[allow(dead_code)] // потребитель — UX-этап
+pub fn take_save_errors() -> Vec<String> {
+    global_saver().take_errors()
+}
+
 impl ProfilesFile {
     pub fn file_path() -> PathBuf {
         Library::config_dir().join("profiles.json")
@@ -224,17 +390,21 @@ impl ProfilesFile {
         // бэкапа и предупреждения — дело полноценной загрузки в
         // приложении, здесь нельзя трогать файлы до неё.
         let dir = Library::config_dir();
-        if let Ok(text) = std::fs::read_to_string(dir.join("profiles.json")) {
-            if let Ok(file) = serde_json::from_str::<ProfilesFile>(&text) {
-                let mut settings = file
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == file.active_id)
-                    .or_else(|| file.profiles.first())
-                    .map(|p| p.settings.clone())
-                    .unwrap_or_default();
-                settings.migrate_and_sanitize();
-                return settings;
+        // Основной файл, а если его нет/он битый — резервная копия
+        // (только чтение: восстановление файла сделает load_from).
+        for candidate in ["profiles.json", "profiles.json.bak"] {
+            if let Ok(text) = std::fs::read_to_string(dir.join(candidate)) {
+                if let Ok(file) = serde_json::from_str::<ProfilesFile>(&text) {
+                    let mut settings = file
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == file.active_id)
+                        .or_else(|| file.profiles.first())
+                        .map(|p| p.settings.clone())
+                        .unwrap_or_default();
+                    settings.migrate_and_sanitize();
+                    return settings;
+                }
             }
         }
         if let Ok(text) = std::fs::read_to_string(Self::legacy_settings_path(&dir)) {
@@ -254,12 +424,27 @@ impl ProfilesFile {
         file
     }
 
-    /// Сохранить; ошибка логируется здесь и возвращается
-    /// вызывающему, чтобы UI мог показать её, а не глотать молча.
+    /// Сохранить с дебаунсом вне UI-потока: снимок уходит в очередь
+    /// фонового писателя, серия вызовов схлопывается в одну запись.
+    /// Ошибка записи логируется и кладётся в очередь для UI
+    /// (`take_save_errors`), а не глотается. Для немедленной записи
+    /// (выход, удаление, перезапуск после обновления) — `save_sync`.
     pub fn save(&self) -> Result<(), String> {
         if self.ephemeral {
             return Ok(());
         }
+        global_saver().enqueue(Self::file_path(), self.clone());
+        Ok(())
+    }
+
+    /// Немедленная синхронная запись: сначала дожидаемся очереди,
+    /// чтобы отложенный старый снимок не перезаписал свежий.
+    #[allow(dead_code)] // потребитель — UX-этап (выход/удаление/перезапуск)
+    pub fn save_sync(&self) -> Result<(), String> {
+        if self.ephemeral {
+            return Ok(());
+        }
+        let _ = flush_saves();
         save_json_atomic(&Self::file_path(), self).map_err(|e| {
             crate::log::error(format!("не удалось сохранить профили: {e}"));
             e.to_string()
@@ -276,6 +461,10 @@ impl ProfilesFile {
         }
         self.profiles.truncate(MAX_PROFILES);
         for profile in &mut self.profiles {
+            // Агрегаты истории для данных до v0.6.
+            for game in &mut profile.library.games {
+                game.rebuild_history_aggregates();
+            }
             profile.color_index %= AVATAR_COLORS.len() as u8;
             if profile.name.trim().is_empty() {
                 profile.name = DEFAULT_PROFILE_NAME.to_string();
@@ -363,6 +552,43 @@ impl ProfilesFile {
             }
             None => false,
         }
+    }
+
+    /// Засчитать время игры именно тому профилю, который её
+    /// запустил, даже если активный профиль уже переключили
+    /// (несколько detached-игр одновременно, см. proc_watch).
+    /// `false` — профиля или игры в нём нет.
+    #[allow(dead_code)] // потребитель — UX-этап (наблюдатель игр)
+    pub fn add_playtime_to_profile(
+        &mut self,
+        profile_id: &str,
+        game_id: &str,
+        secs: u64,
+        now: i64,
+    ) -> bool {
+        let Some(profile) = self.profiles.iter_mut().find(|p| p.id == profile_id) else {
+            return false;
+        };
+        let Some(game) = profile.library.games.iter_mut().find(|g| g.id == game_id) else {
+            return false;
+        };
+        game.playtime_secs += secs;
+        game.record_session(now, secs);
+        true
+    }
+
+    /// Зафиксировать запуск в профиле запустившего (см. выше).
+    #[allow(dead_code)] // потребитель — UX-этап
+    pub fn mark_launched_in_profile(&mut self, profile_id: &str, game_id: &str, now: i64) -> bool {
+        let Some(profile) = self.profiles.iter_mut().find(|p| p.id == profile_id) else {
+            return false;
+        };
+        let Some(game) = profile.library.games.iter_mut().find(|g| g.id == game_id) else {
+            return false;
+        };
+        game.last_played = Some(now);
+        game.launch_count += 1;
+        true
     }
 
     /// Удалить профиль. Нельзя удалить последний и активный —
@@ -517,6 +743,57 @@ mod tests {
         assert_eq!(file.active_id, file.profiles[0].id);
         assert!((file.profiles[0].color_index as usize) < AVATAR_COLORS.len());
         assert_eq!(file.profiles[0].name, DEFAULT_PROFILE_NAME);
+    }
+
+    #[test]
+    fn debounced_saver_coalesces_burst_into_one_write() {
+        let dir = temp_dir("saver");
+        let path = dir.join("profiles.json");
+        let saver = DebouncedSaver::new();
+        // Серия «обложек»: 20 снимков подряд — одна запись на диск,
+        // и в файле самый свежий снимок.
+        for i in 0..20 {
+            let mut file = ProfilesFile::migrate_legacy(Library::default(), Settings::default());
+            file.profiles[0].name = format!("Игрок {i}");
+            saver.enqueue(path.clone(), file);
+        }
+        assert!(saver.flush(std::time::Duration::from_secs(10)));
+        assert_eq!(saver.writes_done(), 1, "серия сохранений = одна запись");
+        let (loaded, _) = load_json::<ProfilesFile>(&path);
+        assert_eq!(loaded.unwrap().profiles[0].name, "Игрок 19");
+        assert!(saver.take_errors().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saver_does_not_recreate_deleted_data_dir() {
+        let dir = temp_dir("saver-deleted");
+        let path = dir.join("profiles.json");
+        let saver = DebouncedSaver::new();
+        let file = ProfilesFile::migrate_legacy(Library::default(), Settings::default());
+        saver.enqueue(path.clone(), file);
+        // Папку данных удалили до записи (деинсталляция).
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(saver.flush(std::time::Duration::from_secs(10)));
+        assert!(!dir.exists(), "папка данных не пересоздана");
+    }
+
+    #[test]
+    fn playtime_is_credited_to_launching_profile() {
+        let mut file = ProfilesFile::migrate_legacy(Library::default(), Settings::default());
+        let first = file.active_id.clone();
+        file.active_mut()
+            .library
+            .upsert(Game::steam(570, "Dota 2".into()));
+        let second = file.create("Аня").unwrap();
+        // Активный профиль переключили, пока игра первого ещё шла.
+        assert!(file.switch_to(&second));
+        assert!(file.add_playtime_to_profile(&first, "steam:570", 3600, 1_735_689_600));
+        assert_eq!(file.profiles[0].library.games[0].playtime_secs, 3600);
+        assert_eq!(file.profiles[0].library.games[0].total_history_secs(), 3600);
+        // Чужие профиль/игра — честный отказ.
+        assert!(!file.add_playtime_to_profile("nope", "steam:570", 1, 0));
+        assert!(!file.add_playtime_to_profile(&second, "steam:570", 1, 0));
     }
 
     #[test]
