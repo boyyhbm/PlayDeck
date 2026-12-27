@@ -1,6 +1,7 @@
 //! Hero-блок выбранной игры: название, описание, чипы.
 use super::super::*;
 use super::widgets::*;
+use crate::theme::radius;
 
 impl PlayDeck {
     pub(in crate::app) fn hero_cache(&mut self) -> Option<&HeroCache> {
@@ -21,18 +22,17 @@ impl PlayDeck {
                 badge_parts.extend(b.genres.iter().cloned());
             }
             let title_size = if game.title.chars().count() > 26 {
-                46.0
+                54.0
             } else if game.title.chars().count() > 16 {
-                58.0
+                68.0
             } else {
-                76.0
+                84.0
             };
             let lang = self.lang();
-            let mut chips: Vec<String> = vec![format!(
-                "{}: {}",
-                tr(lang, "source"),
-                source_label(lang, &game.source)
-            )];
+            // Источник уже в бейдже над названием — чип «Источник:
+            // Steam» был дублем. Чипы по приоритету: важное слева,
+            // хвост отрезается при нехватке ширины.
+            let mut chips: Vec<String> = Vec::new();
             // Данные источника из локальных файлов (этап 2):
             // достижения, обновление, друзья в игре, облако.
             if let (Some(done), Some(total)) = (
@@ -54,7 +54,7 @@ impl PlayDeck {
                 chips.push(trf(
                     lang,
                     "chip_update",
-                    &[("size", &crate::cache::format_bytes(bytes))],
+                    &[("size", &format_size(lang, bytes))],
                 ));
             } else if game.extra.install_incomplete {
                 chips.push(tr(lang, "chip_install_incomplete").to_string());
@@ -70,10 +70,18 @@ impl PlayDeck {
                 ));
             }
             if let Some(size) = game.size_on_disk {
+                // Человеческие числа: «37 ГБ», а не «37.3 ГБ»;
+                // десятые только у маленьких игр.
+                let gb = size as f64 / 1_073_741_824.0;
+                let shown = if gb >= 10.0 {
+                    format!("{gb:.0}")
+                } else {
+                    format!("{gb:.1}")
+                };
                 chips.push(format!(
-                    "{}: {:.1} {}",
+                    "{}: {} {}",
                     tr(lang, "size"),
-                    size as f64 / 1_073_741_824.0,
+                    shown,
                     tr(lang, "gb")
                 ));
             }
@@ -93,9 +101,6 @@ impl PlayDeck {
             } else {
                 chips.push(tr(lang, "never_played").into());
             }
-            if let Some(appid) = game.appid {
-                chips.push(format!("Steam AppID: {appid}"));
-            }
             self.hero_cache = Some(HeroCache {
                 game_id,
                 badge: badge_parts.join("  ·  "),
@@ -110,64 +115,84 @@ impl PlayDeck {
 
     pub(in crate::app) fn draw_hero(&mut self, ui: &mut egui::Ui, rect: Rect, accent: Color32) {
         let painter = ui.painter().clone();
-        let x = rect.left() + 72.0;
-        let title_y = rect.top() + rect.height() * 0.255;
+        // Hero живёт в колонке контента и в фиксированных слотах
+        // над рядами: смена игры не дёргает кнопки, а два ряда
+        // ниже всегда видны целиком (см. library_layout).
+        let layout = library_layout(rect);
+        let content = layout.content;
+        let x = content.left();
+        let unit = ((layout.rows_top - rect.top()) / 405.0).clamp(0.55, 1.12);
+        let at = |offset: f32| rect.top() + offset * unit;
         let Some(hero) = self.hero_cache() else {
             return;
         };
         // Копируем только строки hero-блока (кэш), а не всю игру/библиотеку.
         let badge = hero.badge.clone();
         let title = hero.title.clone();
-        let title_size = hero.title_size;
+        let title_size = hero.title_size * unit;
         let description = hero.description.clone();
         let chips = hero.chips.clone();
 
-        // Подложка под hero-текстом: читаемость на любом кадре,
-        // плотность зависит от яркости фона.
-        let hero_panel = Rect::from_min_size(
-            Pos2::new(x - 28.0, title_y - 132.0),
-            Vec2::new((rect.width() * 0.62).min(980.0), 430.0),
-        );
+        // Мягкая вуаль под hero-текстом без жёстких краёв панели:
+        // плотная слева, растворяется к арту справа.
         let panel_alpha = match self.current_frame_brightness() {
-            Some(b) => (self.theme.backdrop_shade_alpha(b) / 2 + 40).min(190),
-            None => 90,
+            Some(b) => (self.theme.backdrop_shade_alpha(b) / 2 + 34).min(175),
+            None => 84,
         };
-        painter.rect_filled(
-            hero_panel,
-            CornerRadius::same(30),
-            alpha(self.theme.scrim, panel_alpha),
+        gradient_rect(
+            &painter,
+            Rect::from_min_max(
+                Pos2::new(rect.left(), at(88.0)),
+                Pos2::new(x + content.width() * 0.78, layout.rows_top - 4.0),
+            ),
+            [
+                alpha(self.theme.scrim, panel_alpha),
+                alpha(self.theme.scrim, 0),
+                alpha(self.theme.scrim, panel_alpha * 3 / 4),
+                alpha(self.theme.scrim, 0),
+            ],
         );
-        let badge_font = semibold(13.5);
+
+        // Бейдж источника и жанров: стекло поверхности, акцентная
+        // точка, волосяная обводка.
+        let badge_font = semibold(14.0 * unit.max(0.72));
         let badge_text_w = painter
             .layout_no_wrap(badge.clone(), badge_font.clone(), self.theme.ink)
             .size()
             .x;
         let badge_rect = Rect::from_min_size(
-            Pos2::new(x, title_y - 104.0),
-            Vec2::new(badge_text_w + 34.0, 32.0),
+            Pos2::new(x, at(102.0)),
+            Vec2::new(badge_text_w + 54.0, 34.0 * unit.max(0.72)),
         );
+        soft_shadow(&painter, badge_rect, radius::CHIP, self.theme, 0.5);
         painter.rect_filled(
             badge_rect,
-            CornerRadius::same(16),
-            alpha(self.theme.scrim, 130),
+            radius::pill(badge_rect.height()),
+            alpha(self.theme.surface, 172),
         );
         painter.rect_stroke(
             badge_rect,
-            CornerRadius::same(16),
-            Stroke::new(1.0_f32, alpha(accent, 190)),
+            radius::pill(badge_rect.height()),
+            Stroke::new(1.0_f32, self.theme.border),
             egui::StrokeKind::Inside,
         );
+        painter.circle_filled(
+            Pos2::new(badge_rect.left() + 19.0, badge_rect.center().y),
+            4.5,
+            accent,
+        );
         painter.text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
+            Pos2::new(badge_rect.left() + 32.0, badge_rect.center().y),
+            Align2::LEFT_CENTER,
             badge,
             badge_font,
             self.theme.ink,
         );
 
         // Длинные названия не уезжают за край: шрифт ужимается под
-        // ширину экрана, в пределе — многоточие.
-        let max_title_w = rect.width() - 144.0;
+        // ширину колонки, в пределе — многоточие.
+        let title_y = at(188.0);
+        let max_title_w = content.width() * 0.82;
         let mut fitted_size = title_size;
         let mut fitted_title = title.clone();
         loop {
@@ -190,11 +215,11 @@ impl PlayDeck {
         // Тень заголовка для читаемости поверх арта (тёмная тема).
         if !self.theme.light {
             painter.text(
-                Pos2::new(x, title_y + 3.0),
+                Pos2::new(x + 2.0, title_y + 3.0),
                 Align2::LEFT_CENTER,
                 &fitted_title,
                 extrabold(fitted_size),
-                alpha(Color32::BLACK, 160),
+                alpha(Color32::BLACK, 150),
             );
         }
         painter.text(
@@ -205,121 +230,129 @@ impl PlayDeck {
             self.theme.ink,
         );
 
-        let mut cursor_y = title_y + fitted_size * 0.62 + 14.0;
+        // Описание широкое — использует правую часть hero, а не
+        // жмётся узкой колонкой слева; максимум две строки.
         if let Some(desc) = description {
-            let wrap = (rect.width() * 0.44).min(760.0);
-            let galley = painter.layout(desc, font(18.5), alpha(self.theme.muted, 245), wrap);
+            let wrap = (content.width() * 0.62).min(1120.0);
+            let desc_font = font(19.0 * unit.max(0.72));
+            let galley = painter.layout(desc, desc_font, alpha(self.theme.muted, 248), wrap);
             let lines = galley.rows.len().min(2);
             let height = galley.size().y / galley.rows.len().max(1) as f32 * lines as f32;
             let clipped = painter.with_clip_rect(Rect::from_min_size(
-                Pos2::new(x, cursor_y),
+                Pos2::new(x, at(228.0)),
                 Vec2::new(wrap, height + 4.0),
             ));
-            clipped.galley(Pos2::new(x, cursor_y), galley, alpha(self.theme.muted, 245));
-            cursor_y += height + 18.0;
+            clipped.galley(
+                Pos2::new(x, at(228.0)),
+                galley,
+                alpha(self.theme.muted, 248),
+            );
         }
 
+        // Чипы метаданных одним рядом крупным текстом; хвост по
+        // приоритету отрезается, дублей источника здесь нет.
+        let chip_h = 38.0 * unit.max(0.72);
+        let chip_y = at(300.0) - chip_h / 2.0;
         let mut chip_x = x;
-        let chip_y = cursor_y + 12.0;
         for chip in &chips {
             let w = painter
-                .layout_no_wrap(chip.clone(), semibold(14.5), self.theme.ink)
+                .layout_no_wrap(chip.clone(), semibold(15.5), self.theme.ink)
                 .size()
                 .x
-                + 30.0;
-            if chip_x + w > rect.left() + rect.width() * 0.72 {
+                + 36.0;
+            if chip_x + w > x + content.width() * 0.88 {
                 break;
             }
-            let chip_rect = Rect::from_min_size(Pos2::new(chip_x, chip_y), Vec2::new(w, 34.0));
+            let chip_rect = Rect::from_min_size(Pos2::new(chip_x, chip_y), Vec2::new(w, chip_h));
+            soft_shadow(&painter, chip_rect, radius::CHIP, self.theme, 0.4);
             painter.rect_filled(
                 chip_rect,
-                CornerRadius::same(17),
-                alpha(self.theme.scrim, 135),
+                radius::pill(chip_h),
+                alpha(self.theme.surface, 158),
             );
             painter.rect_stroke(
                 chip_rect,
-                CornerRadius::same(17),
-                Stroke::new(1.0_f32, alpha(self.theme.ink, 52)),
+                radius::pill(chip_h),
+                Stroke::new(1.0_f32, self.theme.border),
                 egui::StrokeKind::Inside,
             );
             painter.text(
                 chip_rect.center(),
                 Align2::CENTER_CENTER,
                 chip,
-                semibold(14.5),
-                alpha(self.theme.ink, 238),
+                semibold(15.5),
+                alpha(self.theme.ink, 242),
             );
             chip_x += w + 10.0;
         }
-        cursor_y = chip_y + 34.0;
 
-        // Кнопка «Играть» в стиле PS5: белая пилюля с цветным бейджем.
-        let play_rect = Rect::from_min_size(Pos2::new(x, cursor_y + 26.0), Vec2::new(258.0, 58.0));
+        // Кнопка «Играть» в стиле PS5: залитая пилюля с ▶ и
+        // подписью по центру. Бейджа Enter внутри нет — это
+        // выглядело второй кнопкой; подсказки живут в нижней
+        // панели. Фокус — общее кольцо акцентом.
+        let btn_h = 56.0 * unit.max(0.72);
+        let play_rect = Rect::from_min_size(Pos2::new(x, at(330.0)), Vec2::new(252.0, btn_h));
         let resp = ui.interact(play_rect, egui::Id::new("play"), Sense::click());
-        painter.rect_filled(
-            play_rect.translate(Vec2::new(0.0, 8.0)),
-            CornerRadius::same(29),
-            alpha(Color32::BLACK, 120),
-        );
+        soft_shadow(&painter, play_rect, btn_h / 2.0, self.theme, 1.0);
         if self.focus_zone == FocusZone::Library {
-            painter.rect_stroke(
-                play_rect.expand(3.0),
-                CornerRadius::same(32),
-                Stroke::new(2.0_f32, alpha(self.theme.ink, 200)),
-                egui::StrokeKind::Outside,
-            );
+            focus_ring(&painter, play_rect, (btn_h / 2.0) as u8, self.theme);
         }
         painter.rect_filled(
             play_rect,
-            CornerRadius::same(29),
+            radius::pill(btn_h),
             if resp.hovered() {
-                self.theme.accent
+                accent
             } else {
                 self.theme.focus_fill
             },
         );
+        let play_color = if resp.hovered() {
+            self.theme.on_accent
+        } else {
+            self.theme.on_focus
+        };
+        let label = self.t("play");
+        let label_w = painter
+            .layout_no_wrap(label.to_string(), semibold(20.0), play_color)
+            .size()
+            .x;
+        let group_x = play_rect.center().x - (20.0 + 10.0 + label_w) / 2.0;
         painter.text(
-            Pos2::new(play_rect.left() + 34.0, play_rect.center().y),
+            Pos2::new(group_x, play_rect.center().y),
             Align2::LEFT_CENTER,
-            self.t("play"),
-            semibold(20.0),
-            if resp.hovered() {
-                self.theme.on_accent
-            } else {
-                self.theme.on_focus
-            },
+            "▶",
+            semibold(17.0),
+            play_color,
         );
-        draw_button_badge_styled(
-            &painter,
-            Pos2::new(play_rect.right() - 38.0, play_rect.center().y),
-            16.0,
-            self.pads.kind,
-            bound_button(self.lib.settings(), "confirm"),
-            "Enter",
-            true,
-            self.theme,
+        painter.text(
+            Pos2::new(group_x + 30.0, play_rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            semibold(20.0),
+            play_color,
         );
         if resp.clicked() {
             self.launch_selected();
         }
-        // Кнопка «Подробнее» — экран игры.
+        // Кнопка «Подробнее» — экран игры: стекло, как чипы.
         let details_rect = Rect::from_min_size(
             Pos2::new(play_rect.right() + 16.0, play_rect.top()),
-            Vec2::new(210.0, 58.0),
+            Vec2::new(212.0, btn_h),
         );
         let details_resp = ui.interact(details_rect, egui::Id::new("details"), Sense::click());
+        soft_shadow(&painter, details_rect, btn_h / 2.0, self.theme, 0.7);
         painter.rect_filled(
             details_rect,
-            CornerRadius::same(29),
+            radius::pill(btn_h),
             alpha(
-                self.theme.scrim,
-                if details_resp.hovered() { 190 } else { 140 },
+                self.theme.surface,
+                if details_resp.hovered() { 205 } else { 158 },
             ),
         );
         painter.rect_stroke(
             details_rect,
-            CornerRadius::same(29),
-            Stroke::new(1.2_f32, alpha(self.theme.ink, 90)),
+            radius::pill(btn_h),
+            Stroke::new(1.0_f32, self.theme.border),
             egui::StrokeKind::Inside,
         );
         painter.text(

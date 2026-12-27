@@ -1,6 +1,7 @@
 //! Пустая библиотека, подсказки управления и тосты.
 use super::super::*;
 use super::widgets::*;
+use crate::theme::radius;
 
 impl PlayDeck {
     /// Пустая библиотека полностью управляется с геймпада: фокус на
@@ -9,7 +10,14 @@ impl PlayDeck {
         let painter = ui.painter().clone();
         let cx = rect.center().x;
         let cy = rect.center().y - 150.0;
-        painter.circle_filled(Pos2::new(cx, cy - 110.0), 104.0, alpha(accent, 36));
+        for (r, a) in [(150.0, 16u8), (122.0, 24), (100.0, 36)] {
+            painter.circle_filled(Pos2::new(cx, cy - 110.0), r, alpha(accent, a));
+        }
+        painter.circle_stroke(
+            Pos2::new(cx, cy - 110.0),
+            100.0,
+            Stroke::new(1.5_f32, alpha(accent, 110)),
+        );
         painter.text(
             Pos2::new(cx, cy - 110.0),
             Align2::CENTER_CENTER,
@@ -50,7 +58,11 @@ impl PlayDeck {
                             * (self.started.elapsed().as_secs_f32() * 3.2 + i as f32 * 0.7).sin())
                         as u8
                 };
-                painter.rect_filled(card, CornerRadius::same(17), alpha(self.theme.ink, pulse));
+                painter.rect_filled(
+                    card,
+                    radius::corner(radius::CARD),
+                    alpha(self.theme.ink, pulse),
+                );
                 painter.rect_filled(
                     Rect::from_min_size(
                         Pos2::new(card.left() + 14.0, card.bottom() - 42.0),
@@ -80,28 +92,27 @@ impl PlayDeck {
             if resp.hovered() && self.mouse_moved {
                 self.empty_focus = i;
             }
-            painter.rect_filled(
-                btn.translate(Vec2::new(0.0, 7.0)),
-                CornerRadius::same(29),
-                alpha(Color32::BLACK, 110),
-            );
+            soft_shadow(&painter, btn, btn.height() / 2.0, self.theme, 0.9);
             if focused {
-                painter.rect_stroke(
-                    btn.expand(3.5),
-                    CornerRadius::same(32),
-                    Stroke::new(2.5_f32, self.theme.ink),
-                    egui::StrokeKind::Outside,
-                );
+                focus_ring(&painter, btn, (btn.height() / 2.0) as u8, self.theme);
             }
             painter.rect_filled(
                 btn,
-                CornerRadius::same(29),
+                radius::pill(btn.height()),
                 if focused {
                     self.theme.focus_fill
                 } else {
-                    alpha(self.theme.scrim, 150)
+                    alpha(self.theme.surface, 165)
                 },
             );
+            if !focused {
+                painter.rect_stroke(
+                    btn,
+                    radius::pill(btn.height()),
+                    Stroke::new(1.0_f32, self.theme.border),
+                    egui::StrokeKind::Inside,
+                );
+            }
             painter.text(
                 btn.center(),
                 Align2::CENTER_CENTER,
@@ -113,18 +124,6 @@ impl PlayDeck {
                     self.theme.ink
                 },
             );
-            if focused {
-                draw_button_badge_styled(
-                    &painter,
-                    Pos2::new(btn.right() - 40.0, btn.center().y),
-                    15.0,
-                    self.pads.kind,
-                    bound_button(self.lib.settings(), "confirm"),
-                    "Enter",
-                    true,
-                    self.theme,
-                );
-            }
             if resp.clicked() {
                 self.empty_focus = i;
                 self.handle_empty_nav(Nav::Confirm);
@@ -154,19 +153,31 @@ impl PlayDeck {
             .size()
             .x;
         let retry_w = if retry { 118.0 } else { 0.0 };
+        // Тихий индикатор статуса внизу справа над панелью
+        // подсказок, не баннер поверх заголовков/hero. Если тост
+        // виден, баннер встаёт над ним стеком.
+        let toast_visible = self
+            .toast
+            .as_ref()
+            .map(|(_, at)| at.elapsed().as_secs_f32() < 6.0)
+            .unwrap_or(false);
+        let pill_w = label_w + retry_w + 56.0;
         let pill = Rect::from_center_size(
-            Pos2::new(rect.center().x, rect.top() + 104.0),
-            Vec2::new(label_w + retry_w + 56.0, 44.0),
+            Pos2::new(
+                rect.right() - 48.0 - pill_w / 2.0,
+                rect.bottom() - 112.0 - if toast_visible { 52.0 } else { 0.0 },
+            ),
+            Vec2::new(pill_w, 44.0),
         );
+        soft_shadow(&painter, pill, pill.height() / 2.0, self.theme, 0.9);
         painter.rect_filled(
-            pill.translate(Vec2::new(0.0, 5.0)),
-            CornerRadius::same(22),
-            alpha(Color32::BLACK, 110),
+            pill,
+            radius::pill(pill.height()),
+            alpha(self.theme.surface, 242),
         );
-        painter.rect_filled(pill, CornerRadius::same(22), alpha(self.theme.surface, 235));
         painter.rect_stroke(
             pill,
-            CornerRadius::same(22),
+            radius::pill(pill.height()),
             Stroke::new(
                 1.2_f32,
                 if retry {
@@ -201,7 +212,7 @@ impl PlayDeck {
             let resp = ui.interact(btn, egui::Id::new("state_retry"), Sense::click());
             painter.rect_filled(
                 btn,
-                CornerRadius::same(17),
+                radius::corner(radius::CARD),
                 if resp.hovered() {
                     self.theme.accent
                 } else {
@@ -233,25 +244,33 @@ impl PlayDeck {
     /// мышь — текстовые подсказки кликов).
     pub(in crate::app) fn draw_hints(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter().clone();
+        // Панель по колонке контента: на ultrawide центрирована
+        // вместе с рядами, а не растянута от края до края.
+        let content = content_rect(rect);
         let panel = Rect::from_min_max(
-            Pos2::new(rect.left() + 48.0, rect.bottom() - 78.0),
-            Pos2::new(rect.right() - 48.0, rect.bottom() - 18.0),
+            Pos2::new(content.left(), rect.bottom() - 78.0),
+            Pos2::new(content.right(), rect.bottom() - 18.0),
         );
-        painter.rect_filled(
-            panel.translate(Vec2::new(0.0, 6.0)),
-            CornerRadius::same(30),
-            alpha(Color32::BLACK, 110),
-        );
+        soft_shadow(&painter, panel, radius::PANEL, self.theme, 1.0);
         painter.rect_filled(
             panel,
-            CornerRadius::same(30),
-            alpha(self.theme.surface, 225),
+            radius::corner(radius::PANEL),
+            alpha(self.theme.surface, 244),
         );
         painter.rect_stroke(
             panel,
-            CornerRadius::same(30),
-            Stroke::new(1.0_f32, alpha(self.theme.ink, 42)),
+            radius::corner(radius::PANEL),
+            Stroke::new(1.0_f32, self.theme.border),
             egui::StrokeKind::Inside,
+        );
+        // Акцентная риска сверху слева: панель следует за темой.
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(panel.left() + 28.0, panel.top()),
+                Vec2::new(44.0, 3.0),
+            ),
+            radius::corner(1.5),
+            self.theme.accent,
         );
 
         let empty = self.lib.library().games.is_empty();
@@ -299,7 +318,7 @@ impl PlayDeck {
                 Align2::LEFT_CENTER,
                 text,
                 font(type_scale::BODY_SMALL),
-                self.theme.muted,
+                alpha(self.theme.ink, 215),
             );
         } else {
             // Геймпад — цветные бейджи, клавиатура — клавиши:
@@ -333,7 +352,7 @@ impl PlayDeck {
                     Align2::LEFT_CENTER,
                     label,
                     font(15.0),
-                    self.theme.muted,
+                    alpha(self.theme.ink, 215),
                 );
                 x += bw + 10.0 + label_w + 30.0;
             }
@@ -355,7 +374,7 @@ impl PlayDeck {
             let resp = ui.interact(btn, egui::Id::new(id), Sense::click());
             painter.rect_filled(
                 btn,
-                CornerRadius::same(19),
+                radius::pill(btn.height()),
                 alpha(self.theme.ink, if resp.hovered() { 52 } else { 24 }),
             );
             painter.text(
@@ -376,53 +395,83 @@ impl PlayDeck {
         }
     }
 
+    /// Тихий индикатор статуса: компактная пилюля внизу справа
+    /// над панелью подсказок. Не перекрывает заголовки, контент
+    /// и диалоги (рисуется до диалогов в update.rs). Ошибка —
+    /// иконка «!» и показ дольше, детали — в логе/диагностике.
     pub(in crate::app) fn draw_toast(&self, painter: &egui::Painter, rect: Rect) {
-        if let Some((text, at)) = &self.toast {
-            let age = at.elapsed().as_secs_f32();
-            if age < 3.6 {
-                let a = if age > 3.0 {
-                    ((3.6 - age) / 0.6 * 255.0) as u8
-                } else {
-                    255
-                };
-                let mut shown = text.clone();
-                while painter
-                    .layout_no_wrap(shown.clone(), semibold(16.0), self.theme.ink)
-                    .size()
-                    .x
-                    > rect.width() - 180.0
-                    && shown.chars().count() > 8
-                {
-                    shown = truncate(&shown, shown.chars().count() - 1);
-                }
-                let text_w = painter
-                    .layout_no_wrap(shown.clone(), semibold(16.0), self.theme.ink)
-                    .size()
-                    .x;
-                let pill = Rect::from_center_size(
-                    Pos2::new(rect.center().x, rect.bottom() - 122.0),
-                    Vec2::new(text_w + 56.0, 46.0),
-                );
-                painter.rect_filled(
-                    pill.translate(Vec2::new(0.0, 5.0)),
-                    CornerRadius::same(23),
-                    alpha(Color32::BLACK, a / 2),
-                );
-                painter.rect_filled(pill, CornerRadius::same(23), alpha(self.theme.surface, a));
-                painter.rect_stroke(
-                    pill,
-                    CornerRadius::same(23),
-                    Stroke::new(1.0_f32, alpha(self.theme.ink, a / 3)),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    pill.center(),
-                    Align2::CENTER_CENTER,
-                    shown,
-                    semibold(16.0),
-                    alpha(self.theme.ink, a),
-                );
-            }
+        let Some((text, at)) = &self.toast else {
+            return;
+        };
+        let error = self.toast_kind == ToastKind::Error;
+        let ttl = if error { 6.0 } else { 3.6 };
+        let age = at.elapsed().as_secs_f32();
+        if age >= ttl {
+            return;
         }
+        let a = if age > ttl - 0.6 {
+            ((ttl - age) / 0.6 * 255.0) as u8
+        } else {
+            255
+        };
+        let font = semibold(type_scale::CAPTION + 1.0);
+        let max_text_w = (rect.width() * 0.45).min(520.0) - 64.0;
+        let mut shown = text.clone();
+        while painter
+            .layout_no_wrap(shown.clone(), font.clone(), self.theme.ink)
+            .size()
+            .x
+            > max_text_w
+            && shown.chars().count() > 8
+        {
+            shown = truncate(&shown, shown.chars().count() - 1);
+        }
+        let text_w = painter
+            .layout_no_wrap(shown.clone(), font.clone(), self.theme.ink)
+            .size()
+            .x;
+        let pill_w = text_w + 64.0;
+        let pill = Rect::from_center_size(
+            Pos2::new(rect.right() - 48.0 - pill_w / 2.0, rect.bottom() - 112.0),
+            Vec2::new(pill_w, 42.0),
+        );
+        soft_shadow(
+            painter,
+            pill,
+            pill.height() / 2.0,
+            self.theme,
+            a as f32 / 255.0,
+        );
+        painter.rect_filled(
+            pill,
+            radius::pill(pill.height()),
+            alpha(self.theme.surface, a),
+        );
+        painter.rect_stroke(
+            pill,
+            radius::pill(pill.height()),
+            Stroke::new(1.0_f32, alpha(self.theme.border, a)),
+            egui::StrokeKind::Inside,
+        );
+        let dot = Pos2::new(pill.left() + 22.0, pill.center().y);
+        if error {
+            painter.circle_filled(dot, 9.0, alpha(self.theme.danger, a));
+            painter.text(
+                dot,
+                Align2::CENTER_CENTER,
+                "!",
+                extrabold(12.0),
+                alpha(Color32::WHITE, a),
+            );
+        } else {
+            painter.circle_filled(dot, 5.0, alpha(self.theme.accent, a));
+        }
+        painter.text(
+            Pos2::new(pill.left() + 40.0, pill.center().y),
+            Align2::LEFT_CENTER,
+            shown,
+            font,
+            alpha(self.theme.ink, a),
+        );
     }
 }

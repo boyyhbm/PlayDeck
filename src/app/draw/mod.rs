@@ -26,12 +26,17 @@ impl PlayDeck {
                 Color32::from_rgb(24, 44, 86),
                 self.theme.accent,
             ));
-        // Акцент интерфейса — выбор пользователя, не палитра игры.
+        // Акцент интерфейса — выбор пользователя, не палитра игры:
+        // свечение и глубина фона подмешивают акцент, поэтому
+        // розовый акцент перекрашивает сцену, а не только логотип.
         let accent = self.theme.accent;
         let (deep, glow) = if self.theme.light {
-            (self.theme.bg, mix(glow, self.theme.bg, 0.55))
+            (
+                self.theme.bg,
+                mix(mix(glow, accent, 0.45), self.theme.bg, 0.55),
+            )
         } else {
-            (deep, glow)
+            (mix(deep, accent, 0.16), mix(glow, accent, 0.45))
         };
 
         self.draw_background(&painter, rect, deep, glow);
@@ -44,10 +49,24 @@ impl PlayDeck {
             self.draw_rows(ui, rect, accent, dt);
         }
 
-        self.draw_frame_dots(&painter, rect);
-        self.draw_state_banner(ui, rect);
-        self.draw_hints(ui, rect);
-        self.draw_toast(&painter, rect);
+        // Одна панель подсказок: библиотечные подсказки, баннер
+        // состояния и точки кадров не просвечивают под настройками,
+        // диалогами, поиском/клавиатурой, профилями, онбордингом,
+        // экраном игры, контекстным меню и формой браузерной игры —
+        // у каждого оверлея свои подсказки внутри.
+        let overlay_open = self.show_settings
+            || self.dialog.is_some()
+            || self.keyboard.is_some()
+            || self.profile_picker.is_some()
+            || self.onboarding.is_some()
+            || self.game_screen.is_some()
+            || self.context_menu.is_some()
+            || self.show_browser_form;
+        if !overlay_open {
+            self.draw_frame_dots(&painter, rect);
+            self.draw_state_banner(ui, rect);
+            self.draw_hints(ui, rect);
+        }
         let _ = ctx;
     }
 }
