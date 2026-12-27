@@ -13,7 +13,8 @@
 //! Windows как запасной, если `SetForegroundWindow` запретила ОС).
 //!
 //! `PLAYDECK_ALLOW_MULTIPLE=1` отключает проверку — для скриншотов
-//! и отладки, когда рядом нужен второй экземпляр.
+//! и отладки, когда рядом нужен второй экземпляр. Только в debug-
+//! сборках и с фичей `dev-hooks`: в обычном release bypass нет.
 
 use std::path::{Path, PathBuf};
 
@@ -91,6 +92,7 @@ impl FocusWatcher {
 
 /// Занять роль единственного экземпляра или передать фокус живому.
 pub fn acquire(config_dir: &Path) -> Acquire {
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     if std::env::var_os("PLAYDECK_ALLOW_MULTIPLE").is_some() {
         return Acquire::Primary(Guard {
             #[cfg(windows)]
