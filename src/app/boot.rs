@@ -8,22 +8,14 @@ impl PlayDeck {
             self.boot_done = true;
             return;
         }
-        if self.boot_icon.is_none() {
-            let rgba = crate::icon::render(256);
-            let image = egui::ColorImage::from_rgba_unmultiplied([256, 256], &rgba);
-            self.boot_icon = Some(ctx.load_texture("boot-icon", image, TextureOptions::LINEAR));
-        }
+        let _ = self.ensure_logo(ctx);
         let rect = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("boot"),
         ));
         let a = |v: u8| (v as f32 * fade_out) as u8;
-        painter.rect_filled(
-            rect,
-            CornerRadius::ZERO,
-            alpha(Color32::from_rgb(4, 6, 14), a(255)),
-        );
+        painter.rect_filled(rect, CornerRadius::ZERO, alpha(self.theme.bg, a(255)));
         let hues = [
             Color32::from_rgb(28, 78, 200),
             Color32::from_rgb(110, 44, 200),
@@ -52,7 +44,7 @@ impl PlayDeck {
             painter.circle_filled(
                 center,
                 logo_size * (0.95 - f * 0.35),
-                alpha(ACCENT, a((16.0 * pulse * (1.0 - f)) as u8)),
+                alpha(self.theme.accent, a((16.0 * pulse * (1.0 - f)) as u8)),
             );
         }
         if let Some(tex) = &self.boot_icon {
@@ -70,40 +62,34 @@ impl PlayDeck {
             Pos2::new(rect.center().x, center.y + 168.0 + slide),
             Align2::CENTER_CENTER,
             "P L A Y D E C K",
-            extrabold(54.0),
-            alpha(INK, a((255.0 * title_a) as u8)),
+            extrabold(type_scale::DISPLAY),
+            alpha(self.theme.ink, a((255.0 * title_a) as u8)),
         );
         painter.text(
             Pos2::new(rect.center().x, center.y + 222.0 + slide),
             Align2::CENTER_CENTER,
-            match self.lang() {
-                Lang::Ru => "Твой компьютер. Твоя приставка.",
-                Lang::En => "Your PC. Your console.",
-            },
+            self.t("boot_tagline"),
             font(20.0),
-            alpha(MUTED, a((235.0 * title_a) as u8)),
+            alpha(self.theme.muted, a((235.0 * title_a) as u8)),
         );
         let bar_w = 300.0;
         let bar = Rect::from_center_size(
             Pos2::new(rect.center().x, rect.bottom() - 110.0),
             Vec2::new(bar_w, 4.0),
         );
-        painter.rect_filled(bar, CornerRadius::same(2), alpha(INK, a(46)));
+        painter.rect_filled(bar, CornerRadius::same(2), alpha(self.theme.ink, a(46)));
         let progress = smoothstep(t / 2.5);
         painter.rect_filled(
             Rect::from_min_size(bar.min, Vec2::new(bar_w * progress, 4.0)),
             CornerRadius::same(2),
-            alpha(INK, a(230)),
+            alpha(self.theme.ink, a(230)),
         );
         painter.text(
             Pos2::new(rect.center().x, rect.bottom() - 76.0),
             Align2::CENTER_CENTER,
-            match self.lang() {
-                Lang::Ru => "Нажми любую кнопку, чтобы пропустить",
-                Lang::En => "Press any button to skip",
-            },
+            self.t("boot_skip"),
             font(14.5),
-            alpha(MUTED, a(170)),
+            alpha(self.theme.muted, a(170)),
         );
     }
 }
