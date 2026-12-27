@@ -13,16 +13,16 @@ pub fn render(size: usize) -> Vec<u8> {
         for x in 0..big {
             let px = shade(x as f32 / big as f32, y as f32 / big as f32);
             let cell = &mut acc[(y / ss) * size + (x / ss)];
-            for c in 0..4 {
-                cell[c] += px[c] as u32;
+            for (sum, value) in cell.iter_mut().zip(px) {
+                *sum += value as u32;
             }
         }
     }
     let n = (ss * ss) as u32;
     let mut out = Vec::with_capacity(size * size * 4);
     for cell in acc {
-        for c in 0..4 {
-            out.push((cell[c] / n) as u8);
+        for sum in cell {
+            out.push((sum / n) as u8);
         }
     }
     out
