@@ -190,6 +190,19 @@ impl PlayDeck {
             );
         }
 
+        // Чистка пружин карточек: держим только ряды рядом с
+        // фокусом, иначе карта растёт со всей библиотекой.
+        if self.card_anim.len() > 192 {
+            let keep: Vec<String> = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| idx.abs_diff(self.row_focus) <= 1)
+                .map(|(_, row)| format!("{}:", row.id.as_str()))
+                .collect();
+            self.card_anim
+                .retain(|key, _| keep.iter().any(|prefix| key.starts_with(prefix)));
+        }
         // Приоритет последнего ввода явный: ховер выбирает только
         // когда последний ввод — мышь и она реально двигалась.
         let hover_select_allowed = self.mouse_moved
@@ -203,14 +216,22 @@ impl PlayDeck {
         ));
 
         for row_idx in 0..self.rows.len() {
+            // Без клона всего ряда: вид + индексы видимого ряда.
             let row = self.rows[row_idx].clone();
             let block_y = rows_top + (row_idx as f32 - self.rows_scroll) * block_h;
             if block_y + block_h < rows_top - 10.0 || block_y > rows_bottom {
                 continue;
             }
             let focused_row = row_idx == self.row_focus;
-            let title_size = if focused_row { 24.0 } else { 20.0 };
-            let title_text = self.t(row.kind.title_key()).to_string();
+            let title_size = if focused_row {
+                type_scale::HEADING * 0.86
+            } else {
+                type_scale::SUBHEADING
+            };
+            let title_text = row
+                .title
+                .clone()
+                .unwrap_or_else(|| self.t(row.kind.title_key()).to_string());
             let title_w = clip
                 .layout_no_wrap(title_text.clone(), extrabold(title_size), self.theme.ink)
                 .size()
@@ -235,10 +256,13 @@ impl PlayDeck {
             let counter_w = counter
                 .as_ref()
                 .map(|c| {
-                    clip.layout_no_wrap(c.clone(), semibold(15.0), self.theme.on_accent)
-                        .size()
-                        .x
-                        + 28.0
+                    clip.layout_no_wrap(
+                        c.clone(),
+                        tabular(type_scale::CAPTION),
+                        self.theme.on_accent,
+                    )
+                    .size()
+                    .x + 28.0
                 })
                 .unwrap_or(0.0);
             text_backdrop(
@@ -278,7 +302,7 @@ impl PlayDeck {
                     pill.center(),
                     Align2::CENTER_CENTER,
                     counter,
-                    semibold(15.0),
+                    tabular(type_scale::CAPTION),
                     self.theme.on_accent,
                 );
             }
@@ -288,14 +312,14 @@ impl PlayDeck {
                 .indices
                 .iter()
                 .position(|&i| i == self.selected)
-                .unwrap_or_else(|| self.row_cols.get(row.kind.id()).copied().unwrap_or(0));
+                .unwrap_or_else(|| self.row_cols.get(row.id.as_str()).copied().unwrap_or(0));
             let total_w = row.indices.len() as f32 * (card_w + gap) - gap;
             let max_scroll = (total_w - content.width()).max(0.0);
             let target_scroll = (col as f32 * (card_w + gap) - (content.width() - card_w) * 0.36)
                 .clamp(0.0, max_scroll);
             let scroll_entry = self
                 .row_scrolls
-                .entry(row.kind.id().to_string())
+                .entry(row.id.as_str().to_string())
                 .or_insert(target_scroll);
             *scroll_entry += (target_scroll - *scroll_entry) * speed;
             if (target_scroll - *scroll_entry).abs() < 0.5 {
@@ -309,28 +333,36 @@ impl PlayDeck {
                 if x + card_w < content.left() - 40.0 || x > content.right() + 40.0 {
                     continue;
                 }
-                let is_selected = focused_row && game_idx == self.selected;
-                // Анимация подъёма выбранной карточки.
-                let game_id = self.lib.library().games[game_idx].id.clone();
-                // Анимация по (ряд, игра): одна игра в нескольких рядах
-                // не должна дёргать карточку в соседнем ряду.
-                let anim_key = format!("{}:{game_id}", row.kind.id());
-                let anim_entry = self.card_anim.entry(anim_key).or_insert(0.0);
+                // Один фокус: кольцо/подъём только когда фокус в
+                // библиотеке, а не в топбаре/баннере/действиях.
+                let is_selected = focused_row
+                    && game_idx == self.selected
+                    && self.focus_zone == FocusZone::Library;
+                let game_id = &self.lib.library().games[game_idx].id;
+                // Пружина по (ряд, игра): одна игра в нескольких
+                // рядах не дёргает карточку в соседнем ряду.
+                let anim_key = format!("{}:{game_id}", row.id.as_str());
+                let anim_entry = self.card_anim.entry(anim_key).or_insert((0.0, 0.0));
                 let anim_target = if is_selected { 1.0 } else { 0.0 };
-                *anim_entry += (anim_target - *anim_entry)
-                    * if self.lib.settings().reduce_motion {
-                        1.0
-                    } else {
-                        1.0 - (-dt * 11.0).exp()
-                    };
-                let a = smoothstep(*anim_entry);
-                // Лёгкий масштаб и подъём: карточка не налезает на
-                // заголовок соседнего ряда.
-                let scale = 1.0 + a * 0.06;
+                if self.lib.settings().reduce_motion {
+                    *anim_entry = (anim_target, 0.0);
+                } else {
+                    *anim_entry = spring_step(anim_entry.0, anim_entry.1, anim_target, dt);
+                }
+                // Overshoot пружины — в масштаб; кольцо/подъём
+                // прижимаются к 0..=1.
+                let spring = anim_entry.0;
+                let a = spring.clamp(0.0, 1.0);
+                let scale = 1.0 + spring.clamp(-0.2, 1.15) * 0.06;
                 let w = card_w * scale;
                 let h = card_h * scale;
+                let bump = if is_selected {
+                    self.edge_bump_offset()
+                } else {
+                    Vec2::ZERO
+                };
                 let card = Rect::from_min_size(
-                    Pos2::new(x - (w - card_w) / 2.0, cards_y - a * 6.0),
+                    Pos2::new(x - (w - card_w) / 2.0, cards_y - a * 6.0) + bump,
                     Vec2::new(w, h),
                 );
                 self.draw_card(
@@ -502,16 +534,48 @@ impl PlayDeck {
         // Типографика: название в две строки внизу, над ним
         // акцентная черта.
         let pad = card.width() * 0.10;
-        let title_font = extrabold((card.width() * 0.118).clamp(14.0, 31.0));
-        let galley = clipped.layout(
-            game.title.clone(),
-            title_font,
+        let title_font = extrabold((card.width() * 0.118).clamp(type_scale::MICRO, 31.0));
+        // Название максимум в две строки с многоточием, а не
+        // обрезкой клипом посреди слова.
+        let mut shown_title = game.title.clone();
+        let mut galley = clipped.layout(
+            shown_title.clone(),
+            title_font.clone(),
             Color32::WHITE,
             card.width() - pad * 2.0,
         );
+        if galley.rows.len() > 2 {
+            shown_title = ellipsize(
+                &clipped,
+                &game.title,
+                title_font.clone(),
+                Color32::WHITE,
+                (card.width() - pad * 2.0) * 1.85,
+            );
+            galley = clipped.layout(
+                shown_title,
+                title_font,
+                Color32::WHITE,
+                card.width() - pad * 2.0,
+            );
+        }
         let lines = galley.rows.len().min(2);
         let height = galley.size().y / galley.rows.len().max(1) as f32 * lines as f32;
-        let title_y = card.bottom() - height - card.height() * 0.075;
+        // Резерв под полоску достижений/обновления внизу:
+        // текст её не пересекает.
+        let bar_reserve = if game.extra.update_bytes.is_some()
+            || game.extra.install_incomplete
+            || game
+                .extra
+                .achievements_percent()
+                .map(|pct| pct > 0)
+                .unwrap_or(false)
+        {
+            18.0
+        } else {
+            0.0
+        };
+        let title_y = card.bottom() - height - card.height() * 0.075 - bar_reserve;
         clipped.rect_filled(
             Rect::from_min_size(
                 Pos2::new(card.left() + pad, title_y - 14.0),
@@ -559,8 +623,19 @@ impl PlayDeck {
         // Глубина: мягкая тень, у фокусной глубже.
         soft_shadow(painter, card, r, self.theme, 0.75 + a * 0.65);
         let dim = (208.0 + 47.0 * a) as u8;
-        let game = self.lib.library().games[game_idx].clone();
-        let tex = self.texture_for(&game.id, game.cover.as_ref());
+        // Без клона всей игры на карточку: только нужные поля.
+        let (game_id, cover, source, favorite, update_bar, achievements_pct) = {
+            let game = &self.lib.library().games[game_idx];
+            (
+                game.id.clone(),
+                game.cover.clone(),
+                game.source.clone(),
+                game.favorite,
+                game.extra.update_bytes.is_some() || game.extra.install_incomplete,
+                game.extra.achievements_percent(),
+            )
+        };
+        let tex = self.texture_for(&game_id, cover.as_ref());
         match tex {
             Some(tex) => {
                 draw_rounded_image(painter, card, r, &tex, Color32::from_rgb(dim, dim, dim));
@@ -571,7 +646,7 @@ impl PlayDeck {
                     egui::StrokeKind::Inside,
                 );
             }
-            None if self.art.is_cover_pending(&game.id) || self.scan.is_pending() => {
+            None if self.art.is_cover_pending(&game_id) || self.scan.is_pending() => {
                 // Скелетон карточки при скане/загрузке обложки:
                 // пульсирующая подложка и силуэт названия.
                 let pulse = if self.lib.settings().reduce_motion {
@@ -601,7 +676,8 @@ impl PlayDeck {
                 );
             }
             None => {
-                self.draw_cover_placeholder(painter, card, &game, false);
+                let game = &self.lib.library().games[game_idx];
+                self.draw_cover_placeholder(painter, card, game, false);
             }
         }
         // Бейдж источника иконкой вместо текста на каждой карточке.
@@ -609,10 +685,10 @@ impl PlayDeck {
             painter,
             Pos2::new(card.left() + 23.0, card.top() + 23.0),
             14.5,
-            &game.source,
+            &source,
             self.theme,
         );
-        if game.favorite {
+        if favorite {
             let center = Pos2::new(card.right() - 23.0, card.top() + 23.0);
             painter.circle_filled(
                 center + Vec2::new(0.0, 2.0),
@@ -623,19 +699,19 @@ impl PlayDeck {
             painter.circle_stroke(
                 center,
                 13.75,
-                Stroke::new(1.5_f32, alpha(self.theme.warning, 220)),
+                Stroke::new(1.5_f32, alpha(self.theme.favorite, 220)),
             );
             painter.text(
                 center + Vec2::new(0.0, 0.5),
                 Align2::CENTER_CENTER,
                 "★",
-                semibold(15.0),
+                tabular(type_scale::CAPTION),
                 self.theme.warning,
             );
         }
         // Полоска внизу: обновление — предупреждающая, иначе
         // прогресс достижений акцентом.
-        if game.extra.update_bytes.is_some() || game.extra.install_incomplete {
+        if update_bar {
             painter.rect_filled(
                 Rect::from_min_size(
                     Pos2::new(card.left() + 12.0, card.bottom() - 10.0),
@@ -644,7 +720,7 @@ impl PlayDeck {
                 radius::corner(2.25),
                 self.theme.warning,
             );
-        } else if let Some(pct) = game.extra.achievements_percent() {
+        } else if let Some(pct) = achievements_pct {
             if pct > 0 {
                 let bar = Rect::from_min_size(
                     Pos2::new(card.left() + 12.0, card.bottom() - 10.0),
@@ -658,8 +734,14 @@ impl PlayDeck {
                 );
             }
         }
-        // Единый фокус: кольцо акцентом с гало поверх карточки.
-        focus_ring_strength(painter, card, r, self.theme, a);
+        // Единый фокус: кольцо акцентом с гало поверх карточки;
+        // упор в край добавляет пульс кольца.
+        let ring_strength = if a > 0.5 {
+            (a + self.edge_bump_pulse() * 0.35).clamp(0.0, 1.0)
+        } else {
+            a
+        };
+        focus_ring_strength(painter, card, r, self.theme, ring_strength);
         let resp = ui.interact(
             card,
             egui::Id::new(("card", row_idx, game_idx)),
