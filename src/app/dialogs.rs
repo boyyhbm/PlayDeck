@@ -14,7 +14,11 @@ impl PlayDeck {
             egui::Order::Foreground,
             egui::Id::new("dialog"),
         ));
-        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Dialog, 185);
+        // Полноэкранная сцена приставки: непрозрачный фон, живой
+        // кадр игры под вуалью, контент по центру с воздухом —
+        // не маленькая карточка в пустоте поверх библиотеки.
+        painter.rect_filled(screen, CornerRadius::ZERO, self.theme.bg);
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Dialog, 205);
 
         let (title, subtitle) = match &dialog {
             Dialog::Power => (
@@ -101,89 +105,71 @@ impl PlayDeck {
                     self.t("profile_delete_sub").to_string(),
                 )
             }
-            Dialog::Uninstall => unreachable!("отдельный диалог выше"),
+            // Полное удаление рисует draw_uninstall_dialog выше;
+            // сюда не попадаем, но и паниковать нечем.
+            Dialog::Uninstall => (String::new(), String::new()),
         };
 
-        let card_h: f32 = match dialog {
-            Dialog::Power | Dialog::Remove => 380.0,
-            _ => 440.0,
-        };
-        let card = self.transition_rect(
-            ScreenKind::Dialog,
-            Rect::from_center_size(
-                screen.center(),
-                Vec2::new(
-                    680.0_f32.min(screen.width() - 48.0),
-                    card_h.min(screen.height() - 48.0),
-                ),
-            ),
-        );
-        painter.rect_filled(
-            card.translate(Vec2::new(0.0, 14.0)),
-            CornerRadius::same(28),
-            alpha(Color32::BLACK, 150),
-        );
-        painter.rect_filled(card, CornerRadius::same(28), self.theme.surface);
-        painter.rect_stroke(
-            card,
-            CornerRadius::same(28),
-            Stroke::new(1.0_f32, alpha(self.theme.ink, 44)),
-            egui::StrokeKind::Inside,
-        );
-
+        let danger = matches!(dialog, Dialog::Remove | Dialog::ProfileDelete(_));
+        let progress = self.transition_progress(ScreenKind::Dialog);
+        let slide = (1.0 - progress) * 36.0;
+        let content_w = 920.0_f32.min(screen.width() - 96.0).max(520.0);
+        let cx = screen.center().x;
+        let mut y = screen.center().y - 230.0 + slide;
         if dialog == Dialog::Power {
-            let center = Pos2::new(card.center().x, card.top() + 78.0);
-            painter.circle_filled(center, 38.0, alpha(self.theme.danger, 36));
+            let center = Pos2::new(cx, y + 52.0);
+            painter.circle_filled(center, 52.0, alpha(self.theme.danger, 36));
             painter.circle_stroke(
                 center,
-                38.0,
+                52.0,
                 Stroke::new(1.5_f32, alpha(self.theme.danger, 170)),
             );
-            draw_power_glyph(&painter, center, 17.0, self.theme.danger);
+            draw_power_glyph(&painter, center, 23.0, self.theme.danger);
+            y += 140.0;
         }
         painter.text(
-            Pos2::new(
-                card.center().x,
-                card.top() + if dialog == Dialog::Power { 152.0 } else { 84.0 },
-            ),
+            Pos2::new(cx, y + 30.0),
             Align2::CENTER_CENTER,
             ellipsize(
                 &painter,
                 &title,
-                extrabold(type_scale::HEADING + 4.0),
+                extrabold(type_scale::TITLE + 6.0),
                 self.theme.ink,
-                card.width() - 80.0,
+                content_w,
             ),
-            extrabold(type_scale::HEADING + 4.0),
-            self.theme.ink,
+            extrabold(type_scale::TITLE + 6.0),
+            if danger {
+                self.theme.danger
+            } else {
+                self.theme.ink
+            },
         );
-        let galley = painter.layout(
+        let mut sub_job = egui::text::LayoutJob::simple(
             subtitle,
-            font(type_scale::BODY_SMALL + 1.0),
+            font(type_scale::SUBHEADING),
             self.theme.muted,
-            card.width() - 110.0,
+            content_w - 60.0,
         );
+        sub_job.halign = egui::Align::Center;
+        let galley = painter.fonts(|fonts| fonts.layout_job(sub_job));
+        let sub_h = galley.size().y;
         painter.galley(
-            Pos2::new(
-                card.center().x - galley.size().x / 2.0,
-                card.top()
-                    + if dialog == Dialog::Power {
-                        186.0
-                    } else {
-                        118.0
-                    },
-            ),
+            Pos2::new(cx - galley.size().x / 2.0, y + 76.0),
             galley,
             self.theme.muted,
         );
+        // Кнопки ниже подзаголовка, с воздухом; подсказка под ними.
+        let card = Rect::from_min_size(
+            Pos2::new(cx - content_w / 2.0, y + 76.0 + sub_h + 56.0),
+            Vec2::new(content_w, 170.0),
+        );
+        self.draw_dialog_buttons(ctx, &painter, card, self.t("yes"), self.t("no"), danger);
 
-        self.draw_dialog_buttons(ctx, &painter, card, self.t("yes"), self.t("no"));
-
-        // Подсказка внизу карточки.
-        let hint_y = card.bottom() - 32.0;
+        // Подсказка под кнопками.
+        let hint_y = card.top() + 116.0;
         draw_button_badge(
             &painter,
-            Pos2::new(card.center().x - 118.0, hint_y),
+            Pos2::new(card.center().x - 92.0, hint_y),
             11.0,
             self.pads.kind,
             bound_button(self.lib.settings(), "back"),
@@ -191,7 +177,7 @@ impl PlayDeck {
             self.theme,
         );
         painter.text(
-            Pos2::new(card.center().x - 98.0, hint_y),
+            Pos2::new(card.center().x - 72.0, hint_y),
             Align2::LEFT_CENTER,
             self.t("cancel_hint"),
             font(type_scale::CAPTION),
@@ -207,13 +193,14 @@ impl PlayDeck {
         card: Rect,
         yes_label: &str,
         no_label: &str,
+        danger_yes: bool,
     ) {
-        let btn_y = card.bottom() - 86.0;
+        let btn_y = card.top() + 36.0;
         for (yes, label, cx) in [
-            (true, yes_label, card.center().x - 140.0),
-            (false, no_label, card.center().x + 140.0),
+            (true, yes_label, card.center().x - 162.0),
+            (false, no_label, card.center().x + 162.0),
         ] {
-            let btn = Rect::from_center_size(Pos2::new(cx, btn_y), Vec2::new(244.0, 60.0));
+            let btn = Rect::from_center_size(Pos2::new(cx, btn_y), Vec2::new(300.0, 68.0));
             let focused = self.dialog_yes == yes;
             let (hovered, clicked) = ctx.input(|i| {
                 let hovered = i
@@ -227,17 +214,20 @@ impl PlayDeck {
                 self.dialog_yes = yes;
             }
             if focused {
-                painter.rect_stroke(
-                    btn.expand(3.5),
-                    CornerRadius::same(33),
-                    Stroke::new(2.5_f32, self.theme.accent),
-                    egui::StrokeKind::Outside,
+                // Подъём тенью + единое акцентное кольцо 2 px.
+                painter.rect_filled(
+                    btn.translate(Vec2::new(0.0, 6.0)),
+                    CornerRadius::same(34),
+                    alpha(Color32::BLACK, 110),
                 );
+                focus_ring(painter, btn, 34, self.theme);
             }
             painter.rect_filled(
                 btn,
-                CornerRadius::same(30),
-                if focused {
+                CornerRadius::same(34),
+                if focused && yes && danger_yes {
+                    self.theme.danger
+                } else if focused {
                     self.theme.focus_fill
                 } else {
                     alpha(self.theme.ink, 26)
@@ -248,7 +238,9 @@ impl PlayDeck {
                 Align2::CENTER_CENTER,
                 label,
                 semibold(19.0),
-                if focused {
+                if focused && yes && danger_yes {
+                    Color32::WHITE
+                } else if focused {
                     self.theme.on_focus
                 } else {
                     self.theme.ink
@@ -257,7 +249,7 @@ impl PlayDeck {
             if focused {
                 draw_button_badge_styled(
                     painter,
-                    Pos2::new(btn.right() - 38.0, btn.center().y),
+                    Pos2::new(btn.right() - 42.0, btn.center().y),
                     14.0,
                     self.pads.kind,
                     bound_button(self.lib.settings(), "confirm"),
@@ -282,8 +274,11 @@ impl PlayDeck {
             egui::Order::Foreground,
             egui::Id::new("uninstall_dialog"),
         ));
-        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Dialog, 200);
-        let items: Vec<String> = self
+        // Полноэкранная сцена: непрозрачный фон + вуаль, план по
+        // центру читаемыми строками «что» / «где» в две линии.
+        painter.rect_filled(screen, CornerRadius::ZERO, self.theme.bg);
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Dialog, 215);
+        let items: Vec<(String, String)> = self
             .uninstall_plan
             .as_ref()
             .map(|plan| {
@@ -299,92 +294,131 @@ impl PlayDeck {
                             crate::uninstall::PlanKind::Registry => "uninstall_registry",
                             crate::uninstall::PlanKind::CurrentExe => "uninstall_exe",
                         };
-                        self.tf(key, &[("path", &item.target)])
+                        let line = self.tf(key, &[("path", &item.target)]);
+                        // «Что удаляем: /путь» -> заголовок и путь отдельно.
+                        match line.rsplit_once(": ") {
+                            Some((head, path)) => (head.to_string(), path.to_string()),
+                            None => (line, String::new()),
+                        }
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let card_h = (430.0 + items.len() as f32 * 30.0).min(screen.height() - 48.0);
-        let card = self.transition_rect(
-            ScreenKind::Dialog,
-            Rect::from_center_size(
-                screen.center(),
-                Vec2::new(860.0_f32.min(screen.width() - 48.0), card_h),
-            ),
+        let progress = self.transition_progress(ScreenKind::Dialog);
+        let slide = (1.0 - progress) * 36.0;
+        let content_w = 1040.0_f32.min(screen.width() - 96.0).max(560.0);
+        let cx = screen.center().x;
+        let row_h = 56.0;
+        let panel_h = 64.0 + items.len() as f32 * row_h + 76.0;
+        let total_h = 92.0 + panel_h + 190.0;
+        let top = (screen.center().y - total_h / 2.0 + slide).max(screen.top() + 32.0);
+        painter.text(
+            Pos2::new(cx, top + 30.0),
+            Align2::CENTER_CENTER,
+            self.t("uninstall_title"),
+            extrabold(type_scale::TITLE + 6.0),
+            self.theme.danger,
+        );
+        // Панель плана.
+        let panel = Rect::from_min_size(
+            Pos2::new(cx - content_w / 2.0, top + 92.0),
+            Vec2::new(content_w, panel_h),
         );
         painter.rect_filled(
-            card.translate(Vec2::new(0.0, 14.0)),
-            CornerRadius::same(28),
-            alpha(Color32::BLACK, 160),
+            panel.translate(Vec2::new(0.0, 12.0)),
+            CornerRadius::same(26),
+            alpha(Color32::BLACK, 130),
         );
-        painter.rect_filled(card, CornerRadius::same(28), self.theme.surface);
+        painter.rect_filled(
+            panel,
+            CornerRadius::same(26),
+            alpha(self.theme.surface, 235),
+        );
         painter.rect_stroke(
-            card,
-            CornerRadius::same(28),
+            panel,
+            CornerRadius::same(26),
             Stroke::new(1.5_f32, alpha(self.theme.danger, 160)),
             egui::StrokeKind::Inside,
         );
         painter.text(
-            Pos2::new(card.center().x, card.top() + 56.0),
-            Align2::CENTER_CENTER,
-            self.t("uninstall_title"),
-            extrabold(type_scale::HEADING + 4.0),
-            self.theme.danger,
-        );
-        painter.text(
-            Pos2::new(card.left() + 44.0, card.top() + 104.0),
+            Pos2::new(panel.left() + 36.0, panel.top() + 34.0),
             Align2::LEFT_CENTER,
             self.t("uninstall_intro"),
-            semibold(type_scale::BODY),
+            semibold(type_scale::SUBHEADING),
             self.theme.ink,
         );
-        let mut y = card.top() + 140.0;
-        for item in &items {
-            painter.circle_filled(Pos2::new(card.left() + 54.0, y), 3.5, self.theme.danger);
+        let mut y = panel.top() + 64.0;
+        for (head, path) in &items {
+            painter.circle_filled(
+                Pos2::new(panel.left() + 44.0, y + 16.0),
+                4.0,
+                self.theme.danger,
+            );
             painter.text(
-                Pos2::new(card.left() + 70.0, y),
+                Pos2::new(panel.left() + 64.0, y + 16.0),
                 Align2::LEFT_CENTER,
                 ellipsize(
                     &painter,
-                    item,
-                    font(type_scale::BODY_SMALL),
-                    self.theme.muted,
-                    card.width() - 114.0,
+                    head,
+                    semibold(type_scale::BODY),
+                    self.theme.ink,
+                    panel.width() - 100.0,
                 ),
-                font(type_scale::BODY_SMALL),
-                self.theme.muted,
+                semibold(type_scale::BODY),
+                self.theme.ink,
             );
-            y += 30.0;
+            if !path.is_empty() {
+                painter.text(
+                    Pos2::new(panel.left() + 64.0, y + 40.0),
+                    Align2::LEFT_CENTER,
+                    ellipsize(
+                        &painter,
+                        path,
+                        tabular(type_scale::CAPTION + 1.0),
+                        self.theme.muted,
+                        panel.width() - 100.0,
+                    ),
+                    tabular(type_scale::CAPTION + 1.0),
+                    self.theme.muted,
+                );
+            }
+            y += row_h;
         }
         let note = painter.layout(
             self.t("uninstall_deferred").to_string(),
-            font(type_scale::CAPTION + 1.0),
+            font(type_scale::BODY_SMALL),
             self.theme.muted,
-            card.width() - 88.0,
+            panel.width() - 72.0,
         );
         painter.galley(
-            Pos2::new(card.left() + 44.0, y + 8.0),
+            Pos2::new(panel.left() + 36.0, y + 10.0),
             note,
             self.theme.muted,
         );
 
         // Кнопки: «Удалить всё» слева, «Отмена» справа и по умолчанию.
+        // Удержание подтверждения 1.2 с сохраняется (update.rs).
+        let card = Rect::from_min_size(
+            Pos2::new(cx - content_w / 2.0, panel.bottom() + 36.0),
+            Vec2::new(content_w, 170.0),
+        );
         self.draw_dialog_buttons(
             ctx,
             &painter,
             card,
             self.t("uninstall_confirm"),
             self.t("form_cancel"),
+            true,
         );
-        // Прогресс удержания под кнопкой удаления.
+        // Прогресс удержания под кнопкой удаления + подсказка.
         if self.dialog_yes {
             let held = self
                 .uninstall_hold_since
                 .map(|since| (since.elapsed().as_secs_f32() / 1.2).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             let bar = Rect::from_center_size(
-                Pos2::new(card.center().x - 140.0, card.bottom() - 44.0),
-                Vec2::new(244.0, 8.0),
+                Pos2::new(card.center().x - 162.0, card.top() + 92.0),
+                Vec2::new(300.0, 8.0),
             );
             painter.rect_filled(bar, CornerRadius::same(4), alpha(self.theme.ink, 36));
             painter.rect_filled(
@@ -393,10 +427,10 @@ impl PlayDeck {
                 self.theme.danger,
             );
             painter.text(
-                Pos2::new(card.center().x + 140.0, card.bottom() - 44.0),
+                Pos2::new(card.center().x, card.top() + 128.0),
                 Align2::CENTER_CENTER,
                 self.t("uninstall_hold"),
-                font(type_scale::CAPTION),
+                font(type_scale::CAPTION + 1.0),
                 self.theme.muted,
             );
         }

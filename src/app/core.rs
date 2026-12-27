@@ -89,6 +89,7 @@ impl PlayDeck {
             keyboard: None,
             profile_picker,
             toast: None,
+            toast_kind: ToastKind::Info,
             settings_dirty_since: None,
             show_settings: (interactive_hooks
                 && std::env::var_os("PLAYDECK_OPEN_SETTINGS").is_some())
@@ -121,6 +122,7 @@ impl PlayDeck {
             last_pad_nav: Instant::now() - Duration::from_secs(10),
             last_mouse_pos: None,
             mouse_moved: false,
+            mouse_seen: false,
             keyboard_repeater: DirectionRepeater::new(),
             deadzone_repeater: DirectionRepeater::new(),
             monitors: if interactive_hooks {
@@ -241,7 +243,7 @@ impl PlayDeck {
         }
         if let Some(warning) = warning {
             crate::log::warn(format!("загрузка данных: {warning}"));
-            app.toast(warning);
+            app.toast_error(warning);
         }
         app
     }
@@ -304,9 +306,9 @@ impl PlayDeck {
     /// экземпляра, запускаем новый exe и закрываемся.
     pub(super) fn restart_after_update(&mut self, ctx: &egui::Context) {
         self.save_settings_now();
-        self.lib.save();
-        // Guard отпускаем до спауна, иначе новая версия решит,
-        // что PlayDeck уже запущен, и сразу завершится.
+        let _ = self.lib.save(); // ошибка уже залогирована
+                                 // Guard отпускаем до спауна, иначе новая версия решит,
+                                 // что PlayDeck уже запущен, и сразу завершится.
         self.instance_guard = None;
         match std::env::current_exe() {
             Ok(exe) => match std::process::Command::new(&exe).spawn() {
@@ -316,15 +318,28 @@ impl PlayDeck {
                 }
                 Err(e) => {
                     crate::log::error(format!("самообновление: перезапуск не удался: {e}"));
-                    self.toast(self.tf("toast_restart_failed", &[("error", &e.to_string())]));
+                    self.toast_error(self.tf("toast_restart_failed", &[("error", &e.to_string())]));
                 }
             },
-            Err(e) => self.toast(self.tf("toast_exe_path_failed", &[("error", &e.to_string())])),
+            Err(e) => {
+                crate::log::error(format!("самообновление: путь exe не определён: {e}"));
+                self.toast_error(self.tf("toast_exe_path_failed", &[("error", &e.to_string())]));
+            }
         }
     }
 
+    /// Тихий статус-тост (пилюля внизу справа, см. ToastKind).
     pub(super) fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
+        self.toast_kind = ToastKind::Info;
+    }
+
+    /// Ошибка тем же тихим индикатором, но с иконкой ошибки.
+    /// В лог пишет вызывающий (здесь не дублируем): ошибка не
+    /// должна глотаться молча ни в логе, ни на экране.
+    pub(super) fn toast_error(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+        self.toast_kind = ToastKind::Error;
     }
 
     pub(super) fn lang(&self) -> Lang {
@@ -376,7 +391,10 @@ impl PlayDeck {
     /// звука/вибрации уважаются.
     pub(super) fn feedback(&mut self, sound: UiSound) {
         if self.lib.settings().sound {
-            let throttle = if sound == UiSound::Move { 45 } else { 0 };
+            // Минимум 30 мс между тиками фокуса: при быстром
+            // листании (повтор ~120 мс, ручные нажатия чаще) звук
+            // идёт в такт движению, а не отстаёт и не спамит.
+            let throttle = if sound == UiSound::Move { 30 } else { 0 };
             if self.last_sound.elapsed() > Duration::from_millis(throttle) {
                 sound::play_volume(sound, self.lib.settings().sound_volume);
                 self.last_sound = Instant::now();
@@ -409,8 +427,10 @@ impl PlayDeck {
         if !self.lib.settings().vibration {
             return;
         }
+        // 35 мс вместо прежних 80: вибрация фокуса в такт
+        // быстрому листанию, без спама эффектами gilrs.
         if pattern == VibratePattern::Focus
-            && self.last_vibrate.elapsed() <= Duration::from_millis(80)
+            && self.last_vibrate.elapsed() <= Duration::from_millis(35)
         {
             return;
         }
@@ -581,7 +601,11 @@ impl PlayDeck {
     }
 
     pub(super) fn save_settings_now(&mut self) {
-        self.lib.save();
+        if let Err(error) = self.lib.save() {
+            // Ошибка сохранения не глотается: лог уже в profiles,
+            // пользователю — тихий тост-ошибка.
+            self.toast_error(self.tf("toast_save_failed", &[("error", &error)]));
+        }
         self.settings_dirty_since = None;
     }
 

@@ -2,6 +2,35 @@
 use super::super::*;
 use super::widgets::*;
 
+/// Тайл процедурного шума 256×256, кэшируется в egui-контексте:
+/// тонкое зерно поверх градиентов фона против бэндинга и для
+/// «киношной» фактуры. Альфа пикселей 3..=10 — на грани видимости.
+fn noise_texture(painter: &egui::Painter) -> TextureHandle {
+    let ctx = painter.ctx().clone();
+    let id = egui::Id::new("playdeck-dither-noise");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return tex;
+    }
+    let mut rgba = Vec::with_capacity(256 * 256 * 4);
+    let mut state: u32 = 0x2545_f491;
+    for _ in 0..256 * 256 {
+        // xorshift32: детерминированный шум без зависимостей.
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let v = if state & 1 == 0 { 255 } else { 0 };
+        rgba.extend_from_slice(&[v, v, v, 3 + (state >> 8) as u8 % 8]);
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([256, 256], &rgba);
+    let tex = ctx.load_texture(
+        "playdeck-dither-noise",
+        image,
+        TextureOptions::NEAREST_REPEAT,
+    );
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
 impl PlayDeck {
     pub(in crate::app) fn draw_background(
         &self,
@@ -11,39 +40,48 @@ impl PlayDeck {
         glow: Color32,
     ) {
         let t = self.started.elapsed().as_secs_f32();
-        for i in 0..48 {
-            let f = i as f32 / 47.0;
-            let color = mix(mix(deep, self.theme.bg, 0.25), self.theme.bg, f.powf(1.4));
-            let y0 = rect.top() + rect.height() * f;
-            let y1 = rect.top() + rect.height() * (f + 1.0 / 48.0) + 1.0;
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1)),
-                CornerRadius::ZERO,
-                color,
-            );
-        }
+        // Базовый вертикальный градиент дизеринг-мешем вместо
+        // 48 полос: полос бэндинга больше нет.
+        let top_color = mix(deep, self.theme.bg, 0.25);
+        gradient_rect(
+            painter,
+            rect,
+            [top_color, top_color, self.theme.bg, self.theme.bg],
+        );
         let drift = if self.lib.settings().reduce_motion {
             0.0
         } else {
             (t * 0.07).sin() * 26.0
         };
+        // Свечение палитры игры (уже подмешано акцентом в draw/mod).
         for (cx, cy, r, a) in [
-            (0.82, 0.16, 420.0, 52u8),
-            (0.94, 0.42, 300.0, 36),
-            (0.68, 0.05, 240.0, 30),
+            (0.82, 0.16, 560.0, 74u8),
+            (0.96, 0.44, 400.0, 50),
+            (0.66, 0.02, 340.0, 42),
         ] {
-            for step in 0..14 {
-                let f = step as f32 / 14.0;
-                painter.circle_filled(
-                    Pos2::new(
-                        rect.left() + rect.width() * cx + drift,
-                        rect.top() + rect.height() * cy,
-                    ),
-                    r * (1.0 - f * 0.55),
-                    alpha(glow, (a as f32 * 0.16) as u8),
-                );
-            }
+            radial_glow(
+                painter,
+                Pos2::new(
+                    rect.left() + rect.width() * cx + drift,
+                    rect.top() + rect.height() * cy,
+                ),
+                r,
+                glow,
+                a,
+            );
         }
+        // Акцентная вуаль по диагонали: розовый акцент заметно
+        // перекрашивает сцену даже поверх чужого арта.
+        gradient_rect(
+            painter,
+            rect,
+            [
+                alpha(self.theme.accent, 0),
+                alpha(self.theme.accent, if self.theme.light { 26 } else { 34 }),
+                alpha(self.theme.accent, 0),
+                alpha(self.theme.accent, if self.theme.light { 14 } else { 20 }),
+            ],
+        );
         let fade_elapsed = self.frame_since.elapsed().as_secs_f32();
         let fade_t = if self.lib.settings().reduce_motion {
             1.0
@@ -130,6 +168,26 @@ impl PlayDeck {
                 alpha(shade, 0),
             ],
         );
+        // Зерно поверх градиентов и вуалей: дизеринг бэндинга.
+        // Только фон — текст и карточки рисуются позже и чисты.
+        let noise = noise_texture(painter);
+        let mut mesh = egui::epaint::Mesh::with_texture(noise.id());
+        let uv_max = Pos2::new(rect.width() / 256.0, rect.height() / 256.0);
+        let tint = alpha(Color32::WHITE, if self.theme.light { 150 } else { 255 });
+        for (pos, uv) in [
+            (rect.left_top(), Pos2::ZERO),
+            (rect.right_top(), Pos2::new(uv_max.x, 0.0)),
+            (rect.right_bottom(), uv_max),
+            (rect.left_bottom(), Pos2::new(0.0, uv_max.y)),
+        ] {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos,
+                uv,
+                color: tint,
+            });
+        }
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        painter.add(Shape::mesh(mesh));
     }
 
     pub(in crate::app) fn draw_frame_dots(&self, painter: &egui::Painter, rect: Rect) {
@@ -147,14 +205,21 @@ impl PlayDeck {
         }
         let n = loaded.frames.len();
         let total_w = n as f32 * 18.0;
-        let mut x = rect.center().x - total_w / 2.0 + 9.0;
-        let y = rect.bottom() - 98.0;
+        // Точки кадров — в зазоре между hero и рядами по центру
+        // колонки контента, а не поверх карточек у подсказок.
+        let layout = library_layout(rect);
+        let mut x = layout.content.center().x - total_w / 2.0 + 9.0;
+        let y = layout.rows_top - 16.0;
         for i in 0..n {
             let active = i == self.frame_idx % n;
             painter.circle_filled(
                 Pos2::new(x, y),
                 if active { 4.5 } else { 3.0 },
-                alpha(self.theme.ink, if active { 255 } else { 90 }),
+                if active {
+                    self.theme.accent
+                } else {
+                    alpha(self.theme.ink, 90)
+                },
             );
             x += 18.0;
         }
