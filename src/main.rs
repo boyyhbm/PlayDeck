@@ -6,37 +6,89 @@
 
 mod app;
 mod backdrop;
-mod icon;
-mod install;
+mod exe_icon;
 mod gamepad;
+mod i18n;
+mod icon;
+mod images;
+mod importers;
+mod install;
 mod launch;
 mod model;
+mod net;
+mod rows;
+mod sound;
 mod steam;
+mod updates;
 
 use eframe::egui;
 
+/// Лог падений: panic hook пишет время, сообщение, место и бэктрейс
+/// в `crash.log` в конфиг-папке, затем работает стандартный вывод.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = model::Library::config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let payload = if let Some(text) = info.payload().downcast_ref::<&str>() {
+            text.to_string()
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "неизвестная паника".into()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "неизвестно".into());
+        let entry = format!(
+            "\n=== PlayDeck {} · unix {} ===\n{payload}\nместо: {location}\n{}\n",
+            env!("CARGO_PKG_VERSION"),
+            model::now_unix(),
+            std::backtrace::Backtrace::force_capture()
+        );
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("crash.log"))
+        {
+            let _ = file.write_all(entry.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    install_panic_hook();
     // Настройки читаем до создания окна: fullscreen по умолчанию,
     // как у приставки; в оконном режиме возвращаем рамку окна.
-    let settings = model::Settings::load();
+    let (settings, _) = model::Settings::load_with_warning();
     let icon = egui::IconData {
         rgba: icon::render(256),
         width: 256,
         height: 256,
     };
+    // Отладка/скриншоты: PLAYDECK_WINDOW=3440x1440 — окно заданного
+    // размера без fullscreen (проверка масштаба на разных экранах).
+    let debug_window = std::env::var("PLAYDECK_WINDOW").ok().and_then(|text| {
+        let (w, h) = text.split_once('x')?;
+        Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
+    });
+    let fullscreen = debug_window.is_none() && (settings.fullscreen || settings.kiosk);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PlayDeck")
             .with_icon(icon)
-            .with_fullscreen(settings.fullscreen)
-            .with_maximized(settings.fullscreen)
-            .with_inner_size(if settings.fullscreen {
+            .with_fullscreen(fullscreen)
+            .with_maximized(fullscreen)
+            .with_inner_size(debug_window.unwrap_or(if settings.fullscreen {
                 [1920.0, 1080.0]
             } else {
                 [1600.0, 900.0]
-            })
-            .with_min_inner_size([1100.0, 640.0])
-            .with_decorations(!settings.fullscreen),
+            }))
+            .with_min_inner_size([900.0, 560.0])
+            .with_decorations(!fullscreen),
         ..Default::default()
     };
     eframe::run_native(
@@ -83,11 +135,23 @@ fn install_fonts(ctx: &egui::Context) {
     }
     fonts.families.insert(
         egui::FontFamily::Name("semibold".into()),
-        vec!["Onest-SemiBold".to_owned(), "Onest".to_owned(), "Ubuntu-Light".to_owned(), "NotoEmoji-Regular".to_owned(), "emoji-icon-font".to_owned()],
+        vec![
+            "Onest-SemiBold".to_owned(),
+            "Onest".to_owned(),
+            "Ubuntu-Light".to_owned(),
+            "NotoEmoji-Regular".to_owned(),
+            "emoji-icon-font".to_owned(),
+        ],
     );
     fonts.families.insert(
         egui::FontFamily::Name("extrabold".into()),
-        vec!["Onest-ExtraBold".to_owned(), "Onest-SemiBold".to_owned(), "Ubuntu-Light".to_owned(), "NotoEmoji-Regular".to_owned(), "emoji-icon-font".to_owned()],
+        vec![
+            "Onest-ExtraBold".to_owned(),
+            "Onest-SemiBold".to_owned(),
+            "Ubuntu-Light".to_owned(),
+            "NotoEmoji-Regular".to_owned(),
+            "emoji-icon-font".to_owned(),
+        ],
     );
     ctx.set_fonts(fonts);
 
@@ -98,10 +162,9 @@ fn install_fonts(ctx: &egui::Context) {
             TextStyle::Heading,
             FontId::new(22.0, FontFamily::Name("extrabold".into())),
         );
-        style.text_styles.insert(
-            TextStyle::Body,
-            FontId::new(16.0, FontFamily::Proportional),
-        );
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(16.0, FontFamily::Proportional));
         style.text_styles.insert(
             TextStyle::Button,
             FontId::new(16.0, FontFamily::Name("semibold".into())),
