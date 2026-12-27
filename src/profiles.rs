@@ -254,13 +254,16 @@ impl ProfilesFile {
         file
     }
 
-    pub fn save(&self) {
+    /// Сохранить; ошибка логируется здесь и возвращается
+    /// вызывающему, чтобы UI мог показать её, а не глотать молча.
+    pub fn save(&self) -> Result<(), String> {
         if self.ephemeral {
-            return;
+            return Ok(());
         }
-        if let Err(e) = save_json_atomic(&Self::file_path(), self) {
+        save_json_atomic(&Self::file_path(), self).map_err(|e| {
             crate::log::error(format!("не удалось сохранить профили: {e}"));
-        }
+            e.to_string()
+        })
     }
 
     /// Привести загруженный файл к инвариантам: хотя бы один

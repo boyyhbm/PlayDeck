@@ -297,6 +297,17 @@ mod linux {
         })
     }
 
+    /// Ошибка плеера пишется в лог один раз: звук фокуса играет
+    /// часто, спамить лог на каждый тик нельзя, но и глотать
+    /// молча ошибку запуска нельзя.
+    fn log_player_error_once(message: String) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            crate::log::warn(message);
+        }
+    }
+
     pub fn play(sound: UiSound, volume: f32) {
         let Some(player) = player_available() else {
             return; // нет плеера — тихий фолбэк без спавна потоков
@@ -314,13 +325,23 @@ mod linux {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
-            if let Ok(mut child) = child {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&wav);
+            match child {
+                Ok(mut child) => {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        if let Err(e) = stdin.write_all(&wav) {
+                            log_player_error_once(format!(
+                                "звук: запись в {player} не удалась: {e}"
+                            ));
+                        }
+                    }
+                    if let Err(e) = child.wait() {
+                        log_player_error_once(format!("звук: ожидание {player}: {e}"));
+                    }
                 }
-                let _ = child.wait();
+                Err(e) => {
+                    log_player_error_once(format!("звук: запуск {player} не удался: {e}"));
+                }
             }
-            // Плеер не запустился — тихо, без ошибок в UI.
         });
     }
 
@@ -347,11 +368,22 @@ mod linux {
                 match child {
                     Ok(mut child) => {
                         if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(&wav);
+                            if let Err(e) = stdin.write_all(&wav) {
+                                log_player_error_once(format!(
+                                    "амбиент: запись в {player} не удалась: {e}"
+                                ));
+                                break;
+                            }
                         }
-                        let _ = child.wait();
+                        if let Err(e) = child.wait() {
+                            log_player_error_once(format!("амбиент: ожидание {player}: {e}"));
+                            break;
+                        }
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        log_player_error_once(format!("амбиент: запуск {player} не удался: {e}"));
+                        break;
+                    }
                 }
             }
         });
