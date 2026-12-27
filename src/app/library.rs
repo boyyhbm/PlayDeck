@@ -8,8 +8,29 @@ use super::*;
 
 impl PlayDeck {
     pub(super) fn queue_scan(&mut self, manual: bool) {
-        if !self.scan.queue(manual, &self.tasks) && manual {
-            self.toast(self.t("scan_already_running"));
+        // Известные папки Xbox-игр: недоступный диск даст
+        // частичный скан, а не «все Xbox-игры удалены».
+        let known_xbox_dirs: Vec<PathBuf> = self
+            .lib
+            .library()
+            .games
+            .iter()
+            .filter(|game| game.source == Source::Xbox)
+            .filter_map(|game| game.install_dir.clone())
+            .collect();
+        if !self.scan.queue(manual, known_xbox_dirs, &self.tasks) && manual {
+            self.toast(self.t("toast_scan_running"));
+        }
+    }
+
+    /// Скан-задача упала/отменена: тихая ошибка с повтором
+    /// с геймпада (баннер), библиотека не тронута.
+    pub(super) fn apply_scan_failure(&mut self, manual: bool) {
+        self.scan_failed = true;
+        crate::log::warn("скан библиотек не завершился (задача прервана)");
+        if manual {
+            self.toast_error(self.t("state_scan_failed"));
+            self.feedback_error();
         }
     }
 
@@ -18,12 +39,16 @@ impl PlayDeck {
         let report = self.lib.apply_scan(bundle);
         if !report.any_source {
             self.scan_failed = true;
+            self.partial_scan = false;
             if manual {
-                self.toast(self.t("no_sources_found"));
+                self.toast(self.t("state_no_sources"));
             }
             return;
         }
         self.scan_failed = false;
+        // Частичный скан — тихий статус, не ошибка: найденное
+        // применено, удаления не делались.
+        self.partial_scan = report.partial;
         self.restore_selection(selected_before);
         self.sanitize_covers();
         if report.changed {
@@ -32,7 +57,7 @@ impl PlayDeck {
         }
         if manual {
             self.toast(self.tf(
-                "libraries_updated",
+                "toast_libraries_updated",
                 &[
                     ("total", &self.lib.library().games.len().to_string()),
                     ("added", &report.added.to_string()),
@@ -41,7 +66,7 @@ impl PlayDeck {
             ));
         } else if report.added > 0 || report.removed > 0 {
             self.toast(self.tf(
-                "libraries_changed",
+                "toast_libraries_changed",
                 &[
                     ("added", &report.added.to_string()),
                     ("removed", &report.removed.to_string()),
@@ -57,7 +82,7 @@ impl PlayDeck {
             self.refresh_library_meta();
             self.sync_row_to_selected();
             self.queue_missing_icons();
-            self.toast(self.tf("games_added", &[("n", &added.to_string())]));
+            self.toast(self.tf("toast_games_added", &[("n", &added.to_string())]));
         }
     }
 
@@ -75,6 +100,16 @@ impl PlayDeck {
     }
 
     pub(super) fn launch_selected(&mut self) {
+        // Родительский лимит сессии: запуск закрыт до PIN.
+        if crate::product::session_limit_reached(
+            self.lib.settings(),
+            self.session_started.elapsed().as_secs(),
+        ) && !self.parental_unlocked
+        {
+            self.toast_error(self.t("session_limit_reached"));
+            self.open_keyboard_mode(KbMode::ParentalUnlock, String::new());
+            return;
+        }
         let Some(game) = self.lib.library().games.get(self.selected).cloned() else {
             return;
         };
@@ -115,7 +150,15 @@ impl PlayDeck {
     fn launch_game(&mut self, game: &Game) {
         let now_ms = self.started.elapsed().as_millis() as u64;
         if let Err(msg) = self.launch_guard.try_acquire(&game.id, now_ms) {
-            self.toast_error(format!("{}: {msg}", game.title));
+            // Двойной запуск: человеческий локализованный тост,
+            // а не сырой ключ backend.
+            let key = if msg == "err_already_launching" {
+                "toast_already_launching"
+            } else {
+                "toast_already_running"
+            };
+            self.toast_error(self.tf(key, &[("title", &game.title)]));
+            self.feedback_error();
             return;
         }
         // Pid уже существующих копий exe: наблюдатель за процессом
@@ -123,7 +166,7 @@ impl PlayDeck {
         let will_detach = game.launch_uri.is_some()
             || matches!(game.source, Source::Steam | Source::SteamShortcut);
         let preexisting_pids: Vec<u32> = match (&game.target, will_detach) {
-            (Some(target), true) => crate::proc_watch::list_processes()
+            (Some(target), true) => crate::proc_watch::list_processes_fresh()
                 .iter()
                 .filter(|proc| {
                     proc.exe_name.to_lowercase()
@@ -140,104 +183,145 @@ impl PlayDeck {
         };
         match launch(game) {
             Ok(launched) => {
+                let profile_id = self.lib.profile().id.clone();
                 match launched {
                     Launched::Process(child) => {
                         self.launch_guard.mark_running(&game.id);
-                        self.running = Some((game.id.clone(), child, Instant::now()));
+                        self.child_watcher.add(
+                            profile_id,
+                            game.id.clone(),
+                            game.title.clone(),
+                            child,
+                            Instant::now(),
+                        );
                     }
                     Launched::Detached => {
                         // Игра ушла в лаунчер источника (Epic/Steam/
                         // ярлык): следим за её процессом по exe,
                         // чтобы время в игре считалось для всех
-                        // источников одинаково.
+                        // источников одинаково. Несколько игр могут
+                        // отслеживаться одновременно.
                         if let Some(target) = &game.target {
                             let is_exe =
                                 target.to_lowercase().ends_with(".exe") || !target.contains("://");
                             if is_exe && game.source != Source::Browser {
-                                if self.detached_watch.is_some() {
-                                    crate::log::warn(
-                                        "наблюдение за предыдущей игрой прервано новым запуском",
-                                    );
-                                }
-                                self.detached_watch = Some(DetachedWatch {
-                                    game_id: game.id.clone(),
-                                    title: game.title.clone(),
-                                    target: target.clone(),
-                                    launched_at: Instant::now(),
-                                    pid: None,
-                                    found_at: None,
+                                self.detached_watcher.add(
+                                    profile_id,
+                                    game.id.clone(),
+                                    game.title.clone(),
+                                    target.clone(),
                                     preexisting_pids,
-                                    last_poll: Instant::now() - Duration::from_secs(10),
-                                });
+                                    Instant::now(),
+                                );
                             }
                         }
                     }
                 }
+                // Снимок достижений до сессии: после выхода
+                // сравним и покажем новые (тост + уведомление).
+                if let Some(appid) = game.appid {
+                    if game.source == Source::Steam {
+                        self.achievement_snapshots.insert(
+                            game.id.clone(),
+                            crate::steam::scan_achievement_details(appid),
+                        );
+                    }
+                }
+                // Discord Rich Presence — только со своим id.
+                crate::discord::set_presence(
+                    &self.lib.settings().discord_app_id.clone(),
+                    game.title.clone(),
+                    "PlayDeck".into(),
+                );
                 self.lib.mark_launched(&game.id);
                 self.restore_selection(Some(game.id.clone()));
                 self.feedback(UiSound::Launch);
-                self.toast(self.tf("launching_game", &[("title", &game.title)]));
+                self.toast(self.tf("toast_launching", &[("title", &game.title)]));
             }
             Err(e) => {
                 self.launch_guard.mark_finished(&game.id);
                 crate::log::error(format!("запуск игры {}: {e}", game.title));
-                self.toast_error(self.t(&e).to_string());
+                self.toast_backend_error(&e);
             }
         }
     }
 
-    /// Опрос наблюдателя за игрой из лаунчера: найти процесс,
-    /// дождаться завершения, засчитать время в игре.
-    pub(super) fn poll_detached_watch(&mut self) {
-        let Some(watch) = &mut self.detached_watch else {
-            return;
-        };
-        if watch.last_poll.elapsed() < Duration::from_secs(2) {
-            return;
+    /// Опрос наблюдателей запущенных игр (несколько одновременно):
+    /// завершение засчитывает время профилю запустившего, даже
+    /// если активный профиль уже сменился.
+    pub(super) fn poll_watchers(&mut self) {
+        let now = Instant::now();
+        let mut events = self.child_watcher.poll(now);
+        if !self.detached_watcher.is_empty() {
+            let processes = crate::proc_watch::list_processes();
+            events.extend(self.detached_watcher.poll(&processes, now));
         }
-        watch.last_poll = Instant::now();
-        let processes = crate::proc_watch::list_processes();
-        match watch.pid {
-            None => {
-                // Лаунчеру нужно время: ищем процесс до 2 минут.
-                if watch.launched_at.elapsed() > Duration::from_secs(120) {
-                    crate::log::warn(format!(
-                        "процесс игры {} не найден за 2 минуты, время в игре не засчитается",
-                        watch.title
-                    ));
-                    let game_id = watch.game_id.clone();
-                    self.detached_watch = None;
-                    self.launch_guard.mark_finished(&game_id);
-                    return;
-                }
-                if let Some(found) = crate::proc_watch::find_game_process(
-                    &processes,
-                    &watch.target.clone(),
-                    &watch.preexisting_pids.clone(),
-                ) {
-                    watch.pid = Some(found.pid);
-                    watch.found_at = Some(Instant::now());
-                    let game_id = watch.game_id.clone();
+        for event in events {
+            match event {
+                crate::proc_watch::WatchEvent::Found {
+                    game_id,
+                    title,
+                    pid,
+                    ..
+                } => {
                     self.launch_guard.mark_running(&game_id);
                     crate::log::info(format!(
-                        "игра {} запущена (pid {}), следим за завершением",
-                        watch.title, found.pid
+                        "игра {title} запущена (pid {pid}), следим за завершением"
                     ));
                 }
-            }
-            Some(pid) => {
-                if !crate::proc_watch::process_alive(&processes, pid) {
-                    let secs = watch.found_at.map(|at| at.elapsed().as_secs()).unwrap_or(0);
-                    let game_id = watch.game_id.clone();
-                    let title = watch.title.clone();
-                    self.detached_watch = None;
-                    self.lib.add_playtime(&game_id, secs);
+                crate::proc_watch::WatchEvent::Finished {
+                    profile_id,
+                    game_id,
+                    title,
+                    secs,
+                } => {
+                    self.lib
+                        .add_playtime_to_profile(&profile_id, &game_id, secs);
                     self.launch_guard.mark_finished(&game_id);
+                    // Новые достижения за сессию — тост и центр
+                    // уведомлений. Нет локальных данных — молчим.
+                    if let Some(before) = self.achievement_snapshots.remove(&game_id) {
+                        let appid = self
+                            .lib
+                            .library()
+                            .games
+                            .iter()
+                            .find(|g| g.id == game_id)
+                            .and_then(|g| g.appid);
+                        if let Some(appid) = appid {
+                            let after = crate::steam::scan_achievement_details(appid);
+                            for achievement in crate::steam::newly_unlocked(&before, &after) {
+                                self.toast(
+                                    self.tf(
+                                        "toast_achievement_new",
+                                        &[("name", achievement.title())],
+                                    ),
+                                );
+                                let notif_title = self.tf("notif_achievement", &[("game", &title)]);
+                                crate::product::push_notification(
+                                    self.lib.library_mut(),
+                                    &format!("achievement:{}:{}", game_id, achievement.api_name),
+                                    "achievement",
+                                    notif_title,
+                                    achievement.title().to_string(),
+                                );
+                            }
+                            if !after.is_empty() {
+                                let _ = self.lib.save();
+                            }
+                        }
+                    }
                     self.hero_cache = None;
                     self.last_input = Instant::now();
                     crate::log::info(format!(
                         "игра {title} завершена, засчитано {secs} с времени в игре"
                     ));
+                }
+                crate::proc_watch::WatchEvent::NotFound { game_id, title, .. } => {
+                    crate::log::warn(format!(
+                        "процесс игры {title} не найден, время в игре не засчитается"
+                    ));
+                    self.launch_guard.mark_finished(&game_id);
                 }
             }
         }
@@ -246,9 +330,9 @@ impl PlayDeck {
     /// Запуск самообновления после подтверждения в диалоге.
     pub(super) fn start_self_update(&mut self) {
         if self.updates.queue_self_update(&self.tasks) {
-            self.toast(self.t("self_update_downloading"));
+            self.toast(self.t("toast_update_downloading"));
         } else {
-            self.toast(self.t("self_update_busy"));
+            self.toast(self.t("toast_update_busy"));
         }
     }
 
@@ -269,9 +353,9 @@ impl PlayDeck {
         self.sync_row_to_selected();
         self.feedback(UiSound::Back);
         self.toast(if imported {
-            self.tf("hidden_from_library", &[("title", &game.title)])
+            self.tf("toast_hidden_game", &[("title", &game.title)])
         } else {
-            self.tf("removed_from_library", &[("title", &game.title)])
+            self.tf("toast_removed_game", &[("title", &game.title)])
         });
     }
 
@@ -287,9 +371,9 @@ impl PlayDeck {
         self.restore_selection(selected_id);
         self.feedback(UiSound::Confirm);
         self.toast(if favorite {
-            self.tf("added_to_favorites", &[("title", &title)])
+            self.tf("toast_favorite_added", &[("title", &title)])
         } else {
-            self.tf("removed_from_favorites", &[("title", &title)])
+            self.tf("toast_favorite_removed", &[("title", &title)])
         });
     }
 
@@ -299,9 +383,16 @@ impl PlayDeck {
         let mut items = vec![
             ContextItem::Play,
             ContextItem::Favorite,
-            ContextItem::Rename,
-            ContextItem::Cover,
+            ContextItem::Collection,
+            ContextItem::Tag,
         ];
+        if game.appid.is_some() && game.source == Source::Steam {
+            items.push(ContextItem::Wishlist);
+        }
+        items.push(ContextItem::PinApp);
+        items.push(ContextItem::SaveBackup);
+        items.push(ContextItem::Rename);
+        items.push(ContextItem::Cover);
         if game.source != Source::Browser && (game.install_dir.is_some() || game.target.is_some()) {
             items.push(ContextItem::Folder);
         }
@@ -338,6 +429,47 @@ impl PlayDeck {
                 self.context_menu = None;
                 self.toggle_favorite_selected();
             }
+            ContextItem::Collection => {
+                self.context_menu = None;
+                self.collection_picker = Some(CollectionPicker {
+                    game_id: game.id.clone(),
+                    focus: 0,
+                });
+                self.feedback(UiSound::Enter);
+            }
+            ContextItem::Tag => {
+                self.context_menu = None;
+                self.open_keyboard_mode(KbMode::AddTag(game.id.clone()), String::new());
+            }
+            ContextItem::Wishlist => {
+                self.context_menu = None;
+                if let Some(appid) = game.appid {
+                    self.wishlist_add(appid, game.title.clone());
+                }
+            }
+            ContextItem::PinApp => {
+                self.context_menu = None;
+                if let Some(entry) = self
+                    .lib
+                    .library_mut()
+                    .games
+                    .iter_mut()
+                    .find(|g| g.id == game.id)
+                {
+                    entry.is_app = !entry.is_app;
+                }
+                let _ = self.lib.save();
+                self.refresh_library_meta();
+                self.toast(self.t(if game.is_app {
+                    "toast_app_removed"
+                } else {
+                    "toast_app_added"
+                }));
+            }
+            ContextItem::SaveBackup => {
+                self.context_menu = None;
+                self.open_hub(HubSection::System);
+            }
             ContextItem::Rename => {
                 self.context_menu = None;
                 self.keyboard = Some(KeyboardState {
@@ -359,7 +491,7 @@ impl PlayDeck {
                 self.context_menu = None;
                 if let Err(e) = open_folder(&game) {
                     crate::log::warn(format!("открытие папки игры {}: {e}", game.title));
-                    self.toast_error(self.t(&e).to_string());
+                    self.toast_backend_error(&e);
                 }
             }
             ContextItem::Remove => {
@@ -372,7 +504,7 @@ impl PlayDeck {
     pub(super) fn change_cover_dialog(&mut self, game_id: &str) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter(self.t("filter_images"), &["jpg", "jpeg", "png", "webp"])
-            .set_title(self.t("cover_dialog_title"))
+            .set_title(self.t("ctx_cover"))
             .pick_file()
         else {
             return;
@@ -383,16 +515,39 @@ impl PlayDeck {
                 self.art.remove_texture(game_id);
                 self.art.clear_decode_failed(game_id);
                 self.feedback(UiSound::Confirm);
-                self.toast(self.t("cover_updated"));
+                self.toast(self.t("toast_cover_updated"));
             }
             Err(e) => {
                 crate::log::error(format!("своя обложка игры {game_id}: {e}"));
-                self.toast_error(self.t(&e).to_string());
+                self.toast_backend_error(&e);
             }
         }
     }
 
     // --- Поиск и экранная клавиатура -------------------------------------
+
+    /// Раскладка поиска: последний ввод пользователя, иначе —
+    /// по большинству букв в названиях библиотеки, иначе язык UI.
+    pub(super) fn preferred_search_layout_ru(&self) -> bool {
+        if let Some(layout_ru) = self.last_search_layout_ru {
+            return layout_ru;
+        }
+        let (mut cyrillic, mut latin) = (0usize, 0usize);
+        for game in &self.lib.library().games {
+            for ch in game.title.chars() {
+                if ('\u{0400}'..='\u{04FF}').contains(&ch) {
+                    cyrillic += 1;
+                } else if ch.is_ascii_alphabetic() {
+                    latin += 1;
+                }
+            }
+        }
+        if cyrillic == 0 && latin == 0 {
+            self.lang() == Lang::Ru
+        } else {
+            cyrillic > latin
+        }
+    }
 
     pub(super) fn open_search(&mut self) {
         let origin = Pos2::new(self.screen_rect.right() - 256.0, 46.0);
@@ -400,7 +555,7 @@ impl PlayDeck {
         self.keyboard = Some(KeyboardState {
             mode: KbMode::Search,
             buffer: String::new(),
-            layout_ru: self.lang() == Lang::Ru,
+            layout_ru: self.preferred_search_layout_ru(),
             focus_row: 1,
             focus_col: 0,
             in_results: false,
@@ -424,7 +579,8 @@ impl PlayDeck {
         };
         match kb.mode {
             KbMode::Search => {
-                let results = search_indices(&self.lib.library().games, &kb.buffer);
+                self.last_search_layout_ru = Some(kb.layout_ru);
+                let results = self.search_results(&kb.buffer);
                 if let Some(&game_idx) =
                     results.get(kb.result_focus.min(results.len().saturating_sub(1)))
                 {
@@ -437,18 +593,97 @@ impl PlayDeck {
             KbMode::Rename(game_id) => {
                 let title = kb.buffer.trim().to_string();
                 if title.is_empty() {
-                    self.toast_error(self.t("title_empty"));
+                    self.toast_error(self.t("toast_title_empty"));
                     return;
                 }
                 self.lib.rename_game(&game_id, title.clone());
                 self.refresh_library_meta();
                 self.feedback(UiSound::Confirm);
-                self.toast(self.tf("renamed_to", &[("title", &title)]));
+                self.toast(self.tf("toast_renamed", &[("title", &title)]));
             }
             KbMode::SettingsSearch => {
                 self.settings_query = kb.buffer.trim().to_string();
                 self.settings_focus = 0;
                 self.settings_scroll_pending = true;
+                self.feedback(UiSound::Confirm);
+            }
+            KbMode::NewCollection => {
+                match crate::product::create_collection(self.lib.library_mut(), &kb.buffer) {
+                    Ok(_) => {
+                        let _ = self.lib.save();
+                        self.refresh_library_meta();
+                        self.toast(
+                            self.tf("toast_collection_created", &[("name", kb.buffer.trim())]),
+                        );
+                    }
+                    Err(e) => self.toast_error(self.t(&e)),
+                }
+            }
+            KbMode::RenameCollection(id) => {
+                match crate::product::rename_collection(self.lib.library_mut(), &id, &kb.buffer) {
+                    Ok(()) => {
+                        let _ = self.lib.save();
+                        self.refresh_library_meta();
+                        self.feedback(UiSound::Confirm);
+                    }
+                    Err(e) => self.toast_error(self.t(&e)),
+                }
+            }
+            KbMode::AddTag(game_id) => {
+                let added = self
+                    .lib
+                    .library_mut()
+                    .games
+                    .iter_mut()
+                    .find(|g| g.id == game_id)
+                    .map(|game| crate::product::add_tag(game, &kb.buffer))
+                    .unwrap_or(false);
+                if added {
+                    let _ = self.lib.save();
+                    self.refresh_library_meta();
+                    self.toast(self.tf("toast_tag_added", &[("tag", kb.buffer.trim())]));
+                } else {
+                    self.toast_error(self.t("toast_tag_exists"));
+                }
+            }
+            KbMode::WishlistAppId => match kb.buffer.trim().parse::<u32>() {
+                Ok(appid) if appid > 0 => {
+                    self.wishlist_add(appid, format!("Steam {appid}"));
+                }
+                _ => self.toast_error(self.t("toast_wishlist_bad_appid")),
+            },
+            KbMode::AppUrl => self.add_app_url(&kb.buffer),
+            KbMode::ParentalPin => {
+                let pin = kb.buffer.trim();
+                if crate::product::pin_is_valid_format(pin) {
+                    self.lib.settings_mut().parental_pin_hash = Some(crate::product::pin_hash(pin));
+                    self.parental_unlocked = true;
+                    self.save_settings_now();
+                    self.feedback(UiSound::Confirm);
+                } else {
+                    self.toast_error(self.t("parental_bad_format"));
+                }
+            }
+            KbMode::ParentalUnlock => {
+                if crate::product::pin_matches(self.lib.settings(), kb.buffer.trim()) {
+                    self.parental_unlocked = true;
+                    self.session_started = Instant::now();
+                    self.session_warned = false;
+                    self.session_blocked_notified = false;
+                    self.feedback(UiSound::Confirm);
+                } else {
+                    self.toast_error(self.t("parental_wrong_pin"));
+                    self.feedback_error();
+                }
+            }
+            KbMode::DiscordAppId => {
+                self.lib.settings_mut().discord_app_id = kb
+                    .buffer
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .take(20)
+                    .collect();
+                self.save_settings_now();
                 self.feedback(UiSound::Confirm);
             }
             KbMode::NewProfile => self.create_profile_from_keyboard(&kb.buffer),
