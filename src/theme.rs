@@ -1,11 +1,12 @@
 //! Тема интерфейса: структура вместо разбросанных констант.
 //!
 //! Тёмная тема — основная «приставочная», светлая — полноценная
-//! альтернатива, «авто» выбирает по местному времени (светлая
-//! днём 07:00–19:00, тёмная ночью). Акцент выбирается из палитры
-//! и применяется к фокусу, прогрессу, бейджам и свечению: фон и
-//! поверхности слегка подмешивают акцент, поэтому смена акцента
-//! перекрашивает всю сцену, а не только логотип. Светлая тема —
+//! альтернатива, «авто» на Windows следует системной теме
+//! (реестр AppsUseLightTheme), иначе — по местному времени
+//! (светлая днём 07:00–19:00, тёмная ночью). Акцент выбирается
+//! из палитры и применяется к фокусу, прогрессу и бейджам;
+//! сцена остаётся нейтральной — фон лишь едва подмешивает
+//! акцент, а не перекрашивается целиком. Светлая тема —
 //! не инверсия тёмной: мягкий холодный фон, почти белые панели,
 //! тени вместо свечения, тёмный текст с запасом контраста.
 //! Типографическая шкала, радиусы и сетка контента — здесь же,
@@ -54,14 +55,14 @@ impl ThemeMode {
         }
     }
 
-    /// Светлая ли тема при заданном местном часе (0..24).
-    pub fn is_light(self, hour: u32) -> bool {
+    /// Авто-тема: системное предпочтение (Windows
+    /// AppsUseLightTheme) важнее времени суток; без него —
+    /// светлая днём 07:00–19:00, тёмная ночью.
+    pub fn is_light_with_system(self, hour: u32, system_light: Option<bool>) -> bool {
         match self {
             ThemeMode::Dark => false,
             ThemeMode::Light => true,
-            // Днём светлая, вечером/ночью тёмная — как у приставок
-            // с авто-темой; граница честно задокументирована в README.
-            ThemeMode::Auto => (7..19).contains(&(hour % 24)),
+            ThemeMode::Auto => system_light.unwrap_or((7..19).contains(&(hour % 24))),
         }
     }
 }
@@ -89,6 +90,29 @@ pub fn accent_index(code: &str) -> usize {
 
 pub fn accent_code(index: usize) -> &'static str {
     ACCENTS[index % ACCENTS.len()].0
+}
+
+/// Системное предпочтение светлой темы приложений.
+/// Windows: HKCU\...\Themes\Personalize\AppsUseLightTheme
+/// (1 — светлая, 0 — тёмная). Другие платформы: `None` —
+/// авто-тема честно падает на время суток. Вызывать не каждый
+/// кадр: приложение кэширует результат на несколько секунд.
+pub fn system_prefers_light() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key = hkcu
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .ok()?;
+        let value: u32 = key.get_value("AppsUseLightTheme").ok()?;
+        Some(value != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color32 {
@@ -132,21 +156,38 @@ pub struct Theme {
     pub danger: Color32,
     pub success: Color32,
     pub warning: Color32,
+    /// Золото избранного: отдельный цвет, не warning — звезда
+    /// избранного не должна читаться как предупреждение.
+    pub favorite: Color32,
+    /// Высококонтрастный режим включён (толще кольцо фокуса,
+    /// непрозрачные подложки текста поверх арта).
+    pub high_contrast: bool,
 }
 
 impl Theme {
     pub fn resolve(mode: ThemeMode, accent: &str, hour: u32) -> Theme {
+        Self::resolve_with_options(mode, accent, hour, false, None)
+    }
+
+    /// Полный резолв: высококонтрастный режим и системная тема
+    /// для «авто» (см. system_prefers_light).
+    pub fn resolve_with_options(
+        mode: ThemeMode,
+        accent: &str,
+        hour: u32,
+        high_contrast: bool,
+        system_light: Option<bool>,
+    ) -> Theme {
         let (_, dark_accent, light_accent) = ACCENTS[accent_index(accent)];
-        if mode.is_light(hour) {
+        let mut theme = if mode.is_light_with_system(hour, system_light) {
             let a = light_accent;
             Theme {
                 light: true,
-                // Мягкий холодный фон с примесью акцента: сцена
-                // розовеет/зеленеет вместе с выбором пользователя,
-                // но не спорит с белыми панелями поверх.
-                bg: mix_rgb((234, 237, 245), a, 0.06),
+                // Мягкий холодный нейтральный фон: акцент живёт
+                // в фокусе/прогрессе, а не перекрашивает сцену.
+                bg: mix_rgb((234, 237, 245), a, 0.02),
                 surface: Color32::from_rgb(252, 253, 255),
-                surface2: mix_rgb((237, 240, 248), a, 0.07),
+                surface2: mix_rgb((237, 240, 248), a, 0.03),
                 ink: Color32::from_rgb(18, 22, 36),
                 muted: Color32::from_rgb(82, 92, 114),
                 accent: Color32::from_rgb(a.0, a.1, a.2),
@@ -160,17 +201,18 @@ impl Theme {
                 danger: Color32::from_rgb(196, 28, 44),
                 success: Color32::from_rgb(16, 128, 66),
                 warning: Color32::from_rgb(172, 100, 0),
+                favorite: Color32::from_rgb(176, 124, 0),
+                high_contrast: false,
             }
         } else {
             let a = dark_accent;
             Theme {
                 light: false,
-                // Глубокий фон и поверхности подмешивают акцент:
-                // розовый акцент делает сцену розовой, а не только
-                // красит логотип и кольцо фокуса.
-                bg: mix_rgb((7, 9, 15), a, 0.08),
-                surface: mix_rgb((15, 19, 31), a, 0.06),
-                surface2: mix_rgb((26, 34, 56), a, 0.09),
+                // Глубокий нейтральный фон: лишь намёк акцента,
+                // сцена не розовеет от розового акцента целиком.
+                bg: mix_rgb((7, 9, 15), a, 0.025),
+                surface: mix_rgb((15, 19, 31), a, 0.02),
+                surface2: mix_rgb((26, 34, 56), a, 0.035),
                 ink: Color32::from_rgb(246, 248, 253),
                 muted: Color32::from_rgb(196, 204, 222),
                 accent: Color32::from_rgb(a.0, a.1, a.2),
@@ -183,8 +225,43 @@ impl Theme {
                 shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 150),
                 danger: Color32::from_rgb(255, 110, 110),
                 success: Color32::from_rgb(96, 220, 140),
-                warning: Color32::from_rgb(255, 201, 64),
+                warning: Color32::from_rgb(255, 160, 64),
+                favorite: Color32::from_rgb(255, 201, 64),
+                high_contrast: false,
             }
+        };
+        if high_contrast {
+            theme.apply_high_contrast();
+        }
+        theme
+    }
+
+    /// Высококонтрастный режим поверх обычной палитры: чистые
+    /// фон/текст, вторичный текст почти как основной, границы
+    /// заметно сильнее. Акцент и золото сохраняются — они и так
+    /// проходят контраст на чистом фоне.
+    fn apply_high_contrast(&mut self) {
+        self.high_contrast = true;
+        if self.light {
+            self.bg = Color32::WHITE;
+            self.surface = Color32::WHITE;
+            self.surface2 = Color32::from_rgb(238, 240, 245);
+            self.ink = Color32::BLACK;
+            self.muted = Color32::from_rgb(38, 44, 60);
+            self.scrim = Color32::WHITE;
+            self.border = Color32::from_rgba_unmultiplied(0, 0, 0, 140);
+            self.focus_fill = Color32::BLACK;
+            self.on_focus = Color32::WHITE;
+        } else {
+            self.bg = Color32::BLACK;
+            self.surface = Color32::from_rgb(10, 10, 14);
+            self.surface2 = Color32::from_rgb(24, 26, 34);
+            self.ink = Color32::WHITE;
+            self.muted = Color32::from_rgb(224, 230, 244);
+            self.scrim = Color32::BLACK;
+            self.border = Color32::from_rgba_unmultiplied(255, 255, 255, 150);
+            self.focus_fill = Color32::WHITE;
+            self.on_focus = Color32::BLACK;
         }
     }
 
@@ -211,13 +288,19 @@ impl Theme {
 /// для этого в UI часы рисуются в поле постоянной ширины.
 pub mod type_scale {
     pub const DISPLAY: f32 = 76.0;
+    /// Крупный заголовок hero/экрана игры (короткие названия).
+    pub const HERO: f32 = 84.0;
+    pub const HERO_MEDIUM: f32 = 68.0;
+    pub const HERO_SMALL: f32 = 54.0;
     pub const TITLE: f32 = 40.0;
+    pub const TITLE_SMALL: f32 = 34.0;
     pub const HEADING: f32 = 28.0;
     pub const SUBHEADING: f32 = 21.0;
     pub const BODY: f32 = 17.0;
-    pub const BODY_SMALL: f32 = 15.5;
-    pub const CAPTION: f32 = 14.0;
-    pub const MICRO: f32 = 12.5;
+    pub const BODY_SMALL: f32 = 16.0;
+    pub const CAPTION: f32 = 15.0;
+    /// Минимум, читаемый с дивана: мельче MICRO в UI не бывает.
+    pub const MICRO: f32 = 14.0;
 }
 
 /// Система радиусов: одна шкала на весь интерфейс вместо
@@ -285,12 +368,12 @@ mod tests {
 
     #[test]
     fn auto_theme_follows_time_of_day() {
-        assert!(ThemeMode::Auto.is_light(12));
-        assert!(ThemeMode::Auto.is_light(7));
-        assert!(!ThemeMode::Auto.is_light(19));
-        assert!(!ThemeMode::Auto.is_light(3));
-        assert!(!ThemeMode::Dark.is_light(12));
-        assert!(ThemeMode::Light.is_light(3));
+        assert!(ThemeMode::Auto.is_light_with_system(12, None));
+        assert!(ThemeMode::Auto.is_light_with_system(7, None));
+        assert!(!ThemeMode::Auto.is_light_with_system(19, None));
+        assert!(!ThemeMode::Auto.is_light_with_system(3, None));
+        assert!(!ThemeMode::Dark.is_light_with_system(12, None));
+        assert!(ThemeMode::Light.is_light_with_system(3, None));
         assert_eq!(ThemeMode::from_settings("auto"), ThemeMode::Auto);
         assert_eq!(ThemeMode::from_settings("мусор"), ThemeMode::Dark);
     }
@@ -311,8 +394,9 @@ mod tests {
     }
 
     #[test]
-    fn accent_tints_the_scene_not_only_the_logo() {
-        // Фон и поверхности следуют за акцентом в обеих темах.
+    fn accent_barely_tints_the_neutral_scene() {
+        // Сцена нейтральна: фон лишь едва следует за акцентом,
+        // фокус/прогресс несут акцент, а не вся картинка.
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let blue = Theme::resolve(mode, "blue", 12);
             let pink = Theme::resolve(mode, "pink", 12);
@@ -363,6 +447,31 @@ mod tests {
                 assert!(on_accent > 4.5, "{code} on_accent {mode:?}: {on_accent}");
             }
         }
+    }
+
+    #[test]
+    fn auto_theme_prefers_system_over_time() {
+        // Windows AppsUseLightTheme важнее часа суток.
+        assert!(ThemeMode::Auto.is_light_with_system(3, Some(true)));
+        assert!(!ThemeMode::Auto.is_light_with_system(12, Some(false)));
+        assert!(ThemeMode::Auto.is_light_with_system(12, None));
+        assert!(!ThemeMode::Auto.is_light_with_system(3, None));
+        // Явные режимы систему игнорируют.
+        assert!(!ThemeMode::Dark.is_light_with_system(12, Some(true)));
+        assert!(ThemeMode::Light.is_light_with_system(3, Some(false)));
+    }
+
+    #[test]
+    fn high_contrast_and_favorite_gold() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let th = Theme::resolve_with_options(mode, "blue", 12, true, None);
+            assert!(th.high_contrast);
+            assert!(contrast(th.ink, th.bg) > 12.0, "{mode:?}");
+            assert!(contrast(th.muted, th.surface) > 7.0, "{mode:?} muted");
+            // Золото избранного — не warning.
+            assert_ne!(th.favorite, th.warning);
+        }
+        const { assert!(type_scale::MICRO >= 14.0) };
     }
 
     #[test]

@@ -21,6 +21,13 @@
 //! Результат задачи по-прежнему доставляется вызывающему через его
 //! канал, захваченный замыканием: пул отвечает за исполнение,
 //! а не за типы результатов каждой подсистемы.
+//!
+//! Гарантия завершения (B4): `submit_with_completion` принимает
+//! колбэк, который пул вызывает ровно один раз при любом исходе —
+//! успех, ошибка, паника задачи, отмена в очереди, shutdown пула.
+//! Pending-флаги UI сбрасываются в этом колбэке и не могут зависнуть
+//! навсегда из-за паники или отмены ещё не стартовавшей задачи
+//! (раньше замыкание просто дропалось вместе с каналом результата).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -127,6 +134,16 @@ impl From<&str> for TaskFailure {
 
 pub type TaskResult = Result<(), TaskFailure>;
 
+/// Итог задачи для гарантированного колбэка завершения.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskOutcome {
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+type Completion = Box<dyn FnOnce(TaskOutcome) + Send>;
+
 /// Одна зафиксированная ошибка задачи — для лога и диагностики.
 #[derive(Clone, Debug)]
 pub struct TaskError {
@@ -155,6 +172,7 @@ struct QueuedTask {
     key: Option<String>,
     token: CancellationToken,
     job: Box<dyn FnOnce(&CancellationToken) -> TaskResult + Send>,
+    on_done: Option<Completion>,
 }
 
 #[derive(Default)]
@@ -212,6 +230,42 @@ impl TaskPool {
     where
         F: FnOnce(&CancellationToken) -> TaskResult + Send + 'static,
     {
+        self.submit_inner(kind, priority, key, job, None)
+    }
+
+    /// Как `submit`, но с гарантированным колбэком завершения:
+    /// если задача принята (`true`), `on_done` вызовется ровно один
+    /// раз при любом исходе, включая панику, отмену в очереди и
+    /// shutdown пула. Сюда вешается сброс pending-флагов UI.
+    /// Если задача отклонена дедупликацией/shutdown (`false`),
+    /// колбэк не вызывается — pending выставлять не надо.
+    #[allow(dead_code)] // потребитель — UX-этап (pending-флаги арта/скана)
+    pub fn submit_with_completion<F, C>(
+        &self,
+        kind: TaskKind,
+        priority: Priority,
+        key: Option<String>,
+        job: F,
+        on_done: C,
+    ) -> bool
+    where
+        F: FnOnce(&CancellationToken) -> TaskResult + Send + 'static,
+        C: FnOnce(TaskOutcome) + Send + 'static,
+    {
+        self.submit_inner(kind, priority, key, job, Some(Box::new(on_done)))
+    }
+
+    fn submit_inner<F>(
+        &self,
+        kind: TaskKind,
+        priority: Priority,
+        key: Option<String>,
+        job: F,
+        on_done: Option<Completion>,
+    ) -> bool
+    where
+        F: FnOnce(&CancellationToken) -> TaskResult + Send + 'static,
+    {
         let mut state = self.shared.state.lock().expect("task pool poisoned");
         if state.shutdown {
             return false;
@@ -230,6 +284,7 @@ impl TaskPool {
             key,
             token: CancellationToken::new(),
             job: Box::new(job),
+            on_done,
         });
         drop(state);
         self.shared.wake.notify_all();
@@ -241,26 +296,39 @@ impl TaskPool {
     /// сколько задач затронуто. Используется при смене профиля и
     /// для устаревшего арта далёких от фокуса игр.
     pub fn cancel_where(&self, mut predicate: impl FnMut(&str) -> bool) -> usize {
-        let mut state = self.shared.state.lock().expect("task pool poisoned");
-        let mut affected = 0;
-        let mut kept = VecDeque::with_capacity(state.queue.len());
-        while let Some(task) = state.queue.pop_front() {
-            if task.key.as_deref().map(&mut predicate).unwrap_or(false) {
-                if let Some(key) = &task.key {
-                    state.active_keys.remove(key);
+        let mut completions: Vec<Completion> = Vec::new();
+        let affected = {
+            let mut state = self.shared.state.lock().expect("task pool poisoned");
+            let mut affected = 0;
+            let mut kept = VecDeque::with_capacity(state.queue.len());
+            while let Some(mut task) = state.queue.pop_front() {
+                if task.key.as_deref().map(&mut predicate).unwrap_or(false) {
+                    if let Some(key) = &task.key {
+                        state.active_keys.remove(key);
+                    }
+                    state.cancelled += 1;
+                    affected += 1;
+                    // Гарантия B4: отменённая в очереди задача всё
+                    // равно завершается колбэком, pending не зависнет.
+                    if let Some(on_done) = task.on_done.take() {
+                        completions.push(on_done);
+                    }
+                } else {
+                    kept.push_back(task);
                 }
-                state.cancelled += 1;
-                affected += 1;
-            } else {
-                kept.push_back(task);
             }
-        }
-        state.queue = kept;
-        for (key, token) in &state.running_tokens {
-            if predicate(key) && !token.is_cancelled() {
-                token.cancel();
-                affected += 1;
+            state.queue = kept;
+            for (key, token) in &state.running_tokens {
+                if predicate(key) && !token.is_cancelled() {
+                    token.cancel();
+                    affected += 1;
+                }
             }
+            affected
+        };
+        // Колбэки — вне лока пула: они могут ставить новые задачи.
+        for on_done in completions {
+            on_done(TaskOutcome::Cancelled);
         }
         affected
     }
@@ -311,16 +379,24 @@ impl TaskPool {
 
 impl Drop for TaskPool {
     fn drop(&mut self) {
+        let mut completions: Vec<Completion> = Vec::new();
         if let Ok(mut state) = self.shared.state.lock() {
             state.shutdown = true;
             state.cancelled += state.queue.len() as u64;
-            state.queue.clear();
+            for mut task in state.queue.drain(..) {
+                if let Some(on_done) = task.on_done.take() {
+                    completions.push(on_done);
+                }
+            }
             state.active_keys.clear();
             for token in state.running_tokens.values() {
                 token.cancel();
             }
         }
         self.shared.wake.notify_all();
+        for on_done in completions {
+            on_done(TaskOutcome::Cancelled);
+        }
     }
 }
 
@@ -363,6 +439,8 @@ fn worker_loop(shared: Arc<Shared>) {
         let kind = task.kind;
         let key = task.key.clone();
         let token = task.token.clone();
+        let mut task = task;
+        let on_done = task.on_done.take();
         // Паника задачи не должна убивать воркер и теряться молча:
         // она становится обычной ошибкой в учёте.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (task.job)(&token)));
@@ -380,6 +458,11 @@ fn worker_loop(shared: Arc<Shared>) {
             state.active_keys.remove(key);
             state.running_tokens.remove(key);
         }
+        let completion_outcome = match &outcome {
+            Ok(()) => TaskOutcome::Completed,
+            Err(TaskFailure::Cancelled) => TaskOutcome::Cancelled,
+            Err(TaskFailure::Error(message)) => TaskOutcome::Failed(message.clone()),
+        };
         match outcome {
             Ok(()) => state.completed += 1,
             Err(TaskFailure::Cancelled) => state.cancelled += 1,
@@ -397,6 +480,11 @@ fn worker_loop(shared: Arc<Shared>) {
             }
         }
         drop(state);
+        // Гарантированный колбэк завершения (в т.ч. после паники):
+        // pending-флаги вызывающего сбрасываются всегда.
+        if let Some(on_done) = on_done {
+            on_done(completion_outcome);
+        }
         // Освободился слот лимита — будим остальных воркеров.
         shared.wake.notify_all();
     }
@@ -516,6 +604,75 @@ mod tests {
         assert!(errors.iter().any(|e| e.message.contains("паникой")));
         // Ошибки забираются один раз.
         assert!(pool.take_errors().is_empty());
+    }
+
+    #[test]
+    fn completion_fires_on_panic_cancel_and_shutdown() {
+        // Паника задачи: колбэк всё равно приходит (pending не висит).
+        let pool = TaskPool::new(1);
+        let (done_tx, done_rx) = channel::<TaskOutcome>();
+        assert!(pool.submit_with_completion(
+            TaskKind::Backdrop,
+            Priority::High,
+            Some("backdrop:panic".into()),
+            |_| panic!("бум"),
+            move |outcome| {
+                let _ = done_tx.send(outcome);
+            },
+        ));
+        let outcome = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(outcome, TaskOutcome::Failed(_)), "{outcome:?}");
+
+        // Отмена ещё в очереди: колбэк Cancelled, задача не запускается.
+        let (release_tx, release_rx) = channel::<()>();
+        assert!(pool.submit(TaskKind::Scan, Priority::High, None, move |_| {
+            let _ = release_rx.recv();
+            Ok(())
+        }));
+        let (done_tx, done_rx) = channel::<TaskOutcome>();
+        assert!(pool.submit_with_completion(
+            TaskKind::Backdrop,
+            Priority::Normal,
+            Some("backdrop:queued".into()),
+            |_| Ok(()),
+            move |outcome| {
+                let _ = done_tx.send(outcome);
+            },
+        ));
+        assert_eq!(pool.cancel_prefix("backdrop:"), 1);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            TaskOutcome::Cancelled
+        );
+        let _ = release_tx.send(());
+        assert!(pool.wait_idle(Duration::from_secs(5)));
+
+        // Shutdown пула с задачей в очереди: колбэк тоже приходит.
+        let pool = TaskPool::new(1);
+        let (release_tx, release_rx) = channel::<()>();
+        let (started_tx, started_rx) = channel::<()>();
+        assert!(pool.submit(TaskKind::Scan, Priority::High, None, move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            Ok(())
+        }));
+        started_rx.recv().unwrap();
+        let (done_tx, done_rx) = channel::<TaskOutcome>();
+        assert!(pool.submit_with_completion(
+            TaskKind::Icon,
+            Priority::Low,
+            Some("icon:queued".into()),
+            |_| Ok(()),
+            move |outcome| {
+                let _ = done_tx.send(outcome);
+            },
+        ));
+        drop(pool);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            TaskOutcome::Cancelled
+        );
+        let _ = release_tx.send(());
     }
 
     #[test]
