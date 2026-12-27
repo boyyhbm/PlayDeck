@@ -4,7 +4,7 @@ impl PlayDeck {
     pub(super) fn handle_nav(&mut self, nav: Nav, ctx: &egui::Context) {
         self.last_input = Instant::now();
         // Диалог поверх всего.
-        if let Some(dialog) = self.dialog {
+        if let Some(dialog) = self.dialog.clone() {
             match nav {
                 Nav::Left | Nav::Right => {
                     self.dialog_yes = !self.dialog_yes;
@@ -12,11 +12,27 @@ impl PlayDeck {
                 }
                 Nav::Confirm => {
                     let yes = self.dialog_yes;
+                    // Полное удаление: одиночное нажатие не удаляет,
+                    // нужно удержание (см. update). Здесь только
+                    // отмена; подтверждение обрабатывает hold-логика.
+                    if matches!(dialog, Dialog::Uninstall) && yes {
+                        self.toast(self.t("uninstall_hold"));
+                        self.feedback_error();
+                        return;
+                    }
                     self.dialog = None;
+                    self.start_close_veil();
                     if yes {
                         match dialog {
                             Dialog::Power => self.power_off(ctx),
                             Dialog::Remove => self.remove_selected(),
+                            Dialog::LaunchConfirm { game_id, .. } => {
+                                self.confirm_launch(&game_id);
+                            }
+                            Dialog::SelfUpdate => self.start_self_update(),
+                            Dialog::RestartUpdate => self.restart_after_update(ctx),
+                            Dialog::ProfileDelete(id) => self.delete_profile(&id),
+                            Dialog::Uninstall => {}
                         }
                     } else {
                         self.feedback(UiSound::Back);
@@ -28,6 +44,10 @@ impl PlayDeck {
                 }
                 _ => {}
             }
+            return;
+        }
+        if self.onboarding.is_some() {
+            self.handle_onboarding_nav(nav);
             return;
         }
         if self.keyboard.is_some() {
@@ -48,30 +68,41 @@ impl PlayDeck {
             self.handle_settings_nav(nav, ctx);
             return;
         }
-        if self.library.games.is_empty() {
+        if self.profile_picker.is_some() {
+            self.handle_profile_nav(nav);
+            return;
+        }
+        if self.game_screen.is_some() {
+            self.handle_game_screen_nav(nav);
+            return;
+        }
+        if self.lib.library().games.is_empty() {
             self.handle_empty_nav(nav);
             return;
         }
         match self.focus_zone {
             FocusZone::TopBar => match nav {
-                // 0 — поиск, 1 — настройки, 2 — питание.
+                // 0 — поиск, 1 — профиль, 2 — настройки, 3 — питание.
                 Nav::Left => {
                     self.top_focus = self.top_focus.saturating_sub(1);
                     self.feedback(UiSound::Move);
                 }
                 Nav::Right => {
-                    self.top_focus = (self.top_focus + 1).min(2);
+                    self.top_focus = (self.top_focus + 1).min(3);
                     self.feedback(UiSound::Move);
                 }
                 Nav::Down | Nav::Back => self.focus_zone = FocusZone::Library,
                 Nav::Confirm => match self.top_focus {
                     0 => self.open_search(),
-                    1 => self.open_settings(),
+                    1 => self.open_profile_picker(),
+                    2 => self.open_settings(),
                     _ => self.open_dialog(Dialog::Power),
                 },
                 Nav::Search => self.open_search(),
                 Nav::Menu => self.open_settings(),
                 Nav::Select => self.toggle_fullscreen(ctx),
+                Nav::First => self.top_focus = 0,
+                Nav::Last => self.top_focus = 3,
                 _ => {}
             },
             FocusZone::Library => match nav {
@@ -79,17 +110,23 @@ impl PlayDeck {
                 Nav::Right => self.move_in_row(1),
                 Nav::PageLeft => self.move_in_row(-5),
                 Nav::PageRight => self.move_in_row(5),
+                Nav::First => self.move_in_row(isize::MIN / 2),
+                Nav::Last => self.move_in_row(isize::MAX / 2),
                 Nav::Up => {
                     if self.row_focus > 0 {
                         self.move_row(-1);
                     } else {
                         self.focus_zone = FocusZone::TopBar;
-                        self.top_focus = 2;
+                        self.top_focus = 3;
                         self.feedback(UiSound::Move);
                     }
                 }
                 Nav::Down => self.move_row(1),
-                Nav::Confirm => self.launch_selected(),
+                // Confirm открывает экран игры (играть — там),
+                // как на PS5; двойной клик и кнопка «Играть» в hero
+                // запускают сразу.
+                Nav::Confirm => self.open_game_screen(),
+                Nav::Delete => self.open_dialog(Dialog::Remove),
                 // B/○ не закрывает мгновенно: меню питания с подтверждением.
                 Nav::Back => self.open_dialog(Dialog::Power),
                 Nav::Alt => self.queue_scan(true),
@@ -105,7 +142,7 @@ impl PlayDeck {
         let Some(menu) = &self.context_menu else {
             return;
         };
-        let Some(game) = self.library.games.get(self.selected).cloned() else {
+        let Some(game) = self.lib.library().games.get(self.selected).cloned() else {
             self.context_menu = None;
             return;
         };
@@ -126,6 +163,16 @@ impl PlayDeck {
                     menu.focus = (menu.focus + 1).min(items.len().saturating_sub(1));
                 }
                 self.feedback(UiSound::Move);
+            }
+            Nav::First => {
+                if let Some(menu) = &mut self.context_menu {
+                    menu.focus = 0;
+                }
+            }
+            Nav::Last => {
+                if let Some(menu) = &mut self.context_menu {
+                    menu.focus = items.len().saturating_sub(1);
+                }
             }
             Nav::Confirm => {
                 if let Some(&item) = items.get(menu.focus) {
@@ -168,7 +215,7 @@ impl PlayDeck {
         let layout = self.kb_layout(kb.layout_ru);
         let is_search = kb.mode == KbMode::Search;
         let results = if is_search {
-            search_indices(&self.library.games, &kb.buffer)
+            search_indices(&self.lib.library().games, &kb.buffer)
         } else {
             Vec::new()
         };
@@ -295,6 +342,23 @@ impl PlayDeck {
         match self.settings_mode.clone() {
             SettingsMode::List => {
                 let rows = self.settings_rows();
+                // Фокус на колонке разделов: вверх/вниз — раздел,
+                // вправо/Confirm — в список, Back — закрыть.
+                if self.settings_focus_sections && self.settings_query.is_empty() {
+                    match nav {
+                        Nav::Up => self.switch_settings_section(-1),
+                        Nav::Down => self.switch_settings_section(1),
+                        Nav::Right | Nav::Confirm => {
+                            self.settings_focus_sections = false;
+                            self.feedback(UiSound::Move);
+                        }
+                        Nav::Back | Nav::Menu => self.close_settings(),
+                        Nav::PageLeft => self.switch_settings_section(-1),
+                        Nav::PageRight => self.switch_settings_section(1),
+                        _ => {}
+                    }
+                    return;
+                }
                 match nav {
                     Nav::Up => {
                         let before = self.settings_focus;
@@ -302,6 +366,8 @@ impl PlayDeck {
                         self.settings_scroll_pending = true;
                         if self.settings_focus != before {
                             self.feedback(UiSound::Move);
+                        } else {
+                            self.vibrate_pattern(VibratePattern::RowEdge);
                         }
                     }
                     Nav::Down => {
@@ -311,11 +377,32 @@ impl PlayDeck {
                         self.settings_scroll_pending = true;
                         if self.settings_focus != before {
                             self.feedback(UiSound::Move);
+                        } else {
+                            self.vibrate_pattern(VibratePattern::RowEdge);
                         }
                     }
+                    Nav::First => {
+                        self.settings_focus = 0;
+                        self.settings_scroll_pending = true;
+                    }
+                    Nav::Last => {
+                        self.settings_focus = rows.len().saturating_sub(1);
+                        self.settings_scroll_pending = true;
+                    }
+                    Nav::PageLeft => self.switch_settings_section(-1),
+                    Nav::PageRight => self.switch_settings_section(1),
                     Nav::Left | Nav::Right => {
                         if let Some(&row) = rows.get(self.settings_focus) {
-                            self.adjust_settings_row(row, nav, ctx);
+                            if nav == Nav::Left
+                                && !Self::settings_row_adjustable(row)
+                                && self.settings_query.is_empty()
+                            {
+                                // Влево с нерегулируемого пункта — к разделам.
+                                self.settings_focus_sections = true;
+                                self.feedback(UiSound::Move);
+                            } else {
+                                self.adjust_settings_row(row, nav, ctx);
+                            }
                         }
                     }
                     Nav::Confirm => {
@@ -323,14 +410,27 @@ impl PlayDeck {
                             self.activate_settings_row(row, ctx);
                         }
                     }
-                    Nav::Back | Nav::Menu => self.close_settings(),
+                    Nav::Search => self.open_settings_search(),
+                    Nav::Back | Nav::Menu => {
+                        if !self.settings_query.is_empty() {
+                            self.settings_query.clear();
+                            self.settings_focus = 0;
+                            self.feedback(UiSound::Back);
+                        } else {
+                            self.close_settings();
+                        }
+                    }
                     Nav::Select => self.toggle_fullscreen(ctx),
                     _ => {}
                 }
             }
             // Отдельные режимы: выход только кнопкой «назад» (B/○ / Esc),
             // навигация списка здесь не работает и не перехватывается.
-            SettingsMode::Deadzone | SettingsMode::Tester | SettingsMode::Remap(_) => {
+            SettingsMode::Deadzone
+            | SettingsMode::Tester
+            | SettingsMode::Remap(_)
+            | SettingsMode::Diagnostics
+            | SettingsMode::About => {
                 if nav == Nav::Back {
                     self.settings_mode = SettingsMode::List;
                     self.remap_error = None;
@@ -350,6 +450,8 @@ impl PlayDeck {
             Nav::Down | Nav::Right => {
                 self.empty_focus = (self.empty_focus + 1).min(ACTIONS_COUNT - 1);
             }
+            Nav::First => self.empty_focus = 0,
+            Nav::Last => self.empty_focus = ACTIONS_COUNT - 1,
             Nav::Confirm => match self.empty_focus {
                 0 => self.queue_scan(true),
                 1 => self.add_game_dialog(),
@@ -365,45 +467,19 @@ impl PlayDeck {
 
     // --- Текстуры -------------------------------------------------------
 
-    /// Текстура обложки, если уже декодирована; иначе ставит
-    /// декодирование в фоновую очередь и возвращает None (плейсхолдер).
+    /// Текстура обложки через ArtService: декодирование ставится
+    /// в пул задач, до готовности рисуется плейсхолдер.
     pub(super) fn texture_for(
         &mut self,
         id: &str,
         cover: Option<&PathBuf>,
     ) -> Option<TextureHandle> {
-        if let Some(tex) = self.textures.get(id) {
-            return Some(tex.clone());
-        }
-        if let Some(cover) = cover {
-            if !self.cover_img_pending.contains(id) && !self.cover_img_failed.contains(id) {
-                self.cover_img_pending.insert(id.to_string());
-                self.cover_img_queue
-                    .push_back((id.to_string(), cover.clone()));
-                self.pump_cover_decodes();
-            }
-        }
-        None
-    }
-
-    pub(super) fn pump_cover_decodes(&mut self) {
-        // pending включает и очередь, и активные; активных не больше лимита
-        // за счёт счётчика через размер очереди.
-        while self.cover_img_pending.len() - self.cover_img_queue.len() < MAX_COVER_DECODES {
-            let Some((id, path)) = self.cover_img_queue.pop_front() else {
-                break;
-            };
-            let tx = self.cover_img_tx.clone();
-            std::thread::spawn(move || {
-                let image = decode_downscaled(&path, COVER_MAX.0, COVER_MAX.1);
-                let _ = tx.send((id, image));
-            });
-        }
+        self.art.request_texture(id, cover, &self.tasks)
     }
 
     pub(super) fn current_frame(&self) -> Option<TextureHandle> {
-        let game = self.library.games.get(self.selected)?;
-        let loaded = self.backdrops.get(&game.id)?;
+        let game = self.lib.library().games.get(self.selected)?;
+        let loaded = self.art.backdrop(&game.id)?;
         if loaded.frames.is_empty() {
             return None;
         }
@@ -423,7 +499,7 @@ impl PlayDeck {
         if self.shown_game != selected_id {
             // Доступность: без движения фон меняется мгновенно,
             // без кроссфейда и смены кадров.
-            if self.settings.reduce_motion {
+            if self.lib.settings().reduce_motion {
                 self.fading = None;
                 self.shown_game = selected_id;
                 self.frame_idx = 0;
@@ -442,7 +518,7 @@ impl PlayDeck {
             let old_idx = self
                 .shown_game
                 .as_ref()
-                .and_then(|id| self.library.games.iter().position(|g| &g.id == id));
+                .and_then(|id| self.lib.library().games.iter().position(|g| &g.id == id));
             if let Some(old) = old_idx {
                 if self.selected != old {
                     self.parallax = (if self.selected > old { -1.0 } else { 1.0 }, Instant::now());
@@ -455,10 +531,10 @@ impl PlayDeck {
         }
         let frames = selected_id
             .as_ref()
-            .and_then(|id| self.backdrops.get(id))
+            .and_then(|id| self.art.backdrop(id))
             .map(|b| b.frames.len())
             .unwrap_or(0);
-        if !self.settings.reduce_motion
+        if !self.lib.settings().reduce_motion
             && frames > 1
             && self.frame_since.elapsed().as_secs_f32() > FRAME_SECS
         {
@@ -475,7 +551,7 @@ impl PlayDeck {
     }
 
     pub(super) fn current_frame_for(&self, game_id: Option<&str>) -> Option<TextureHandle> {
-        let loaded = self.backdrops.get(game_id?)?;
+        let loaded = self.art.backdrop(game_id?)?;
         if loaded.frames.is_empty() {
             return None;
         }
