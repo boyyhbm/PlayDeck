@@ -2,6 +2,5 @@
 *.pdb
 .DS_Store
 assets/fonts/Onest-*.ttf
-docs/screenshot.png
-docs/icon.png
+docs/*.png
 assets/icon.ico
