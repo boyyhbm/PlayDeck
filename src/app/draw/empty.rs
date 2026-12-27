@@ -22,14 +22,14 @@ impl PlayDeck {
             Pos2::new(cx, cy - 110.0),
             Align2::CENTER_CENTER,
             "▶",
-            extrabold(64.0),
+            extrabold(type_scale::DISPLAY * 0.85),
             self.theme.ink,
         );
         painter.text(
             Pos2::new(cx, cy),
             Align2::CENTER_CENTER,
             self.t("empty_title"),
-            extrabold(46.0),
+            extrabold(type_scale::TITLE),
             self.theme.ink,
         );
         painter.text(
@@ -40,7 +40,7 @@ impl PlayDeck {
             } else {
                 self.t("empty_subtitle")
             },
-            font(18.5),
+            font(type_scale::BODY),
             self.theme.muted,
         );
         if self.scan.is_pending() {
@@ -117,7 +117,7 @@ impl PlayDeck {
                 btn.center(),
                 Align2::CENTER_CENTER,
                 *label,
-                semibold(18.5),
+                semibold(type_scale::BODY),
                 if focused {
                     self.theme.on_focus
                 } else {
@@ -140,6 +140,9 @@ impl PlayDeck {
             (self.t("state_scan_failed").to_string(), true)
         } else if self.offline {
             (self.t("state_offline_cache").to_string(), true)
+        } else if self.partial_scan {
+            // Частичный скан — тихий статус, не ошибка.
+            (self.t("state_partial_scan").to_string(), true)
         } else {
             return;
         };
@@ -147,12 +150,12 @@ impl PlayDeck {
         let label_w = painter
             .layout_no_wrap(
                 label.clone(),
-                semibold(type_scale::CAPTION + 1.0),
+                semibold(type_scale::BODY_SMALL),
                 self.theme.ink,
             )
             .size()
             .x;
-        let retry_w = if retry { 118.0 } else { 0.0 };
+        let retry_w = if retry { 150.0 } else { 0.0 };
         // Тихий индикатор статуса внизу справа над панелью
         // подсказок, не баннер поверх заголовков/hero. Если тост
         // виден, баннер встаёт над ним стеком.
@@ -162,13 +165,19 @@ impl PlayDeck {
             .map(|(_, at)| at.elapsed().as_secs_f32() < 6.0)
             .unwrap_or(false);
         let pill_w = label_w + retry_w + 56.0;
+        // Внутри колонки контента: на ultrawide не уезжает в поле.
+        let content = content_rect(rect);
         let pill = Rect::from_center_size(
             Pos2::new(
-                rect.right() - 48.0 - pill_w / 2.0,
+                content.right() - pill_w / 2.0,
                 rect.bottom() - 112.0 - if toast_visible { 52.0 } else { 0.0 },
             ),
             Vec2::new(pill_w, 44.0),
         );
+        let banner_focused = self.focus_zone == FocusZone::Banner && retry;
+        if banner_focused {
+            focus_ring(&painter, pill, 22, self.theme);
+        }
         soft_shadow(&painter, pill, pill.height() / 2.0, self.theme, 0.9);
         painter.rect_filled(
             pill,
@@ -201,13 +210,13 @@ impl PlayDeck {
             Pos2::new(pill.left() + 40.0, pill.center().y),
             Align2::LEFT_CENTER,
             label,
-            semibold(type_scale::CAPTION + 1.0),
+            semibold(type_scale::BODY_SMALL),
             self.theme.ink,
         );
         if retry {
             let btn = Rect::from_center_size(
-                Pos2::new(pill.right() - 64.0, pill.center().y),
-                Vec2::new(104.0, 34.0),
+                Pos2::new(pill.right() - 96.0, pill.center().y),
+                Vec2::new(168.0, 34.0),
             );
             let resp = ui.interact(btn, egui::Id::new("state_retry"), Sense::click());
             painter.rect_filled(
@@ -219,22 +228,35 @@ impl PlayDeck {
                     alpha(self.theme.accent, 70)
                 },
             );
+            // Подсказка с глифом: повтор доступен с геймпада
+            // (↓ из последнего ряда → баннер → A).
+            let kind = if self.last_input_kind == InputKind::Keyboard {
+                PadKind::None
+            } else {
+                self.pads.kind
+            };
+            draw_button_badge(
+                &painter,
+                Pos2::new(btn.left() + 20.0, btn.center().y),
+                12.0,
+                kind,
+                bound_button(self.lib.settings(), "confirm"),
+                "Enter",
+                self.theme,
+            );
             painter.text(
-                btn.center(),
-                Align2::CENTER_CENTER,
-                self.t("state_retry"),
-                semibold(type_scale::CAPTION + 1.0),
-                if resp.hovered() {
+                Pos2::new(btn.left() + 56.0, btn.center().y),
+                Align2::LEFT_CENTER,
+                self.t("hint_retry"),
+                semibold(type_scale::CAPTION),
+                if resp.hovered() || banner_focused {
                     self.theme.on_accent
                 } else {
                     self.theme.ink
                 },
             );
             if resp.clicked() {
-                self.offline = false;
-                self.scan_failed = false;
-                self.queue_scan(true);
-                self.queue_update_check(true);
+                self.retry_from_banner();
             }
         }
     }
@@ -275,6 +297,8 @@ impl PlayDeck {
 
         let empty = self.lib.library().games.is_empty();
         // Доступные действия зависят от зоны фокуса и библиотеки.
+        // A — играть, Y — детали, X/RB — избранное, удержание/M —
+        // меню, LB — поиск.
         let hints: Vec<(&str, &str, &str)> = if empty {
             vec![
                 ("confirm", "hint_choose", "Enter"),
@@ -289,12 +313,22 @@ impl PlayDeck {
                 ("search", "hint_search", "/"),
                 ("menu", "hint_settings", "F2"),
             ]
+        } else if self.focus_zone == FocusZone::Banner {
+            vec![
+                ("confirm", "hint_retry", "Enter"),
+                ("back", "hint_back", "Esc"),
+            ]
+        } else if self.focus_zone == FocusZone::Actions {
+            vec![
+                ("confirm", "hint_choose", "Enter"),
+                ("back", "hint_back", "Esc"),
+            ]
         } else {
             vec![
-                ("confirm", "hint_open_game", "Enter"),
-                ("context", "hint_menu", "M"),
+                ("confirm", "hint_play", "Enter"),
+                ("context", "hint_details", "I"),
+                ("alt", "hint_favorite", "F"),
                 ("search", "hint_search", "/"),
-                ("alt", "hint_refresh", "F5"),
                 ("menu", "hint_settings", "F2"),
                 ("back", "hint_power", "Esc"),
             ]
@@ -302,14 +336,13 @@ impl PlayDeck {
         let y = panel.center().y;
         let mut x = panel.left() + 28.0;
         if self.last_input_kind == InputKind::Mouse {
-            // Мышь: подсказки кликов вместо бейджей кнопок.
             let text = if empty {
                 self.t("hint_choose").to_string()
             } else {
                 format!(
                     "{} · {} · {}",
-                    self.t("hint_open_game"),
                     self.t("hint_play"),
+                    self.t("hint_details"),
                     self.t("hint_menu")
                 )
             };
@@ -321,10 +354,6 @@ impl PlayDeck {
                 alpha(self.theme.ink, 215),
             );
         } else {
-            // Геймпад — цветные бейджи, клавиатура — клавиши:
-            // draw_button_badge сам выбирает вид по PadKind::None,
-            // но при клавиатурном вводе с подключённым геймпадом
-            // честно показываем клавиши.
             let kind = if self.last_input_kind == InputKind::Keyboard {
                 PadKind::None
             } else {
@@ -344,51 +373,78 @@ impl PlayDeck {
                     self.theme,
                 );
                 let label_w = painter
-                    .layout_no_wrap(label.to_string(), font(15.0), self.theme.muted)
+                    .layout_no_wrap(
+                        label.to_string(),
+                        font(type_scale::CAPTION),
+                        self.theme.muted,
+                    )
                     .size()
                     .x;
                 painter.text(
                     Pos2::new(x + bw + 10.0, y),
                     Align2::LEFT_CENTER,
                     label,
-                    font(15.0),
+                    font(type_scale::CAPTION),
                     alpha(self.theme.ink, 215),
                 );
-                x += bw + 10.0 + label_w + 30.0;
+                x += bw + 10.0 + label_w + 26.0;
             }
         }
 
-        // Действия мышью справа.
+        // Действия справа: все игры / + игра / + браузерная.
+        // Доступны и с геймпада (↓ из последнего ряда → зона
+        // действий), и мышью.
         let mut rx = panel.right() - 20.0;
-        for (id, label) in [
-            ("add_browser", self.t("add_browser")),
-            ("add_game", self.t("add_game")),
+        for (index, id, label) in [
+            (2usize, "add_browser", self.t("add_browser")),
+            (1usize, "add_game", self.t("add_game")),
+            (0usize, "all_games", self.t("all_games_title")),
         ] {
             let label_w = painter
-                .layout_no_wrap(label.to_string(), semibold(14.5), self.theme.ink)
+                .layout_no_wrap(
+                    label.to_string(),
+                    semibold(type_scale::CAPTION),
+                    self.theme.ink,
+                )
                 .size()
                 .x;
             let w = label_w + 34.0;
             rx -= w;
             let btn = Rect::from_min_size(Pos2::new(rx, y - 19.0), Vec2::new(w, 38.0));
             let resp = ui.interact(btn, egui::Id::new(id), Sense::click());
+            let focused = self.focus_zone == FocusZone::Actions && self.actions_focus == index;
+            if focused {
+                focus_ring(&painter, btn, 19, self.theme);
+            }
             painter.rect_filled(
                 btn,
                 radius::pill(btn.height()),
-                alpha(self.theme.ink, if resp.hovered() { 52 } else { 24 }),
+                if focused {
+                    self.theme.focus_fill
+                } else {
+                    alpha(self.theme.ink, if resp.hovered() { 52 } else { 24 })
+                },
             );
             painter.text(
                 btn.center(),
                 Align2::CENTER_CENTER,
                 label,
-                semibold(14.5),
-                self.theme.ink,
+                semibold(type_scale::CAPTION),
+                if focused {
+                    self.theme.on_focus
+                } else {
+                    self.theme.ink
+                },
             );
+            if resp.hovered() && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+                self.focus_zone = FocusZone::Actions;
+                self.actions_focus = index;
+            }
             if resp.clicked() {
                 match id {
                     "add_browser" => self.show_browser_form = true,
                     "add_game" => self.add_game_dialog(),
-                    _ => {}
+                    _ => self.open_all_games(),
                 }
             }
             rx -= 10.0;
@@ -414,8 +470,9 @@ impl PlayDeck {
         } else {
             255
         };
-        let font = semibold(type_scale::CAPTION + 1.0);
-        let max_text_w = (rect.width() * 0.45).min(520.0) - 64.0;
+        let font = semibold(type_scale::BODY_SMALL);
+        let content = content_rect(rect);
+        let max_text_w = (content.width() * 0.45).min(520.0) - 64.0;
         let mut shown = text.clone();
         while painter
             .layout_no_wrap(shown.clone(), font.clone(), self.theme.ink)
@@ -431,8 +488,9 @@ impl PlayDeck {
             .size()
             .x;
         let pill_w = text_w + 64.0;
+        // Внутри колонки контента (ultrawide: не в поле).
         let pill = Rect::from_center_size(
-            Pos2::new(rect.right() - 48.0 - pill_w / 2.0, rect.bottom() - 112.0),
+            Pos2::new(content.right() - pill_w / 2.0, rect.bottom() - 112.0),
             Vec2::new(pill_w, 42.0),
         );
         soft_shadow(
@@ -460,7 +518,7 @@ impl PlayDeck {
                 dot,
                 Align2::CENTER_CENTER,
                 "!",
-                extrabold(12.0),
+                extrabold(type_scale::MICRO),
                 alpha(Color32::WHITE, a),
             );
         } else {

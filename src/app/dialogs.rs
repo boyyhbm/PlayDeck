@@ -105,12 +105,25 @@ impl PlayDeck {
                     self.t("profile_delete_sub").to_string(),
                 )
             }
+            Dialog::Confirm {
+                title, subtitle, ..
+            } => (title.clone(), subtitle.clone()),
             // Полное удаление рисует draw_uninstall_dialog выше;
             // сюда не попадаем, но и паниковать нечем.
             Dialog::Uninstall => (String::new(), String::new()),
         };
 
-        let danger = matches!(dialog, Dialog::Remove | Dialog::ProfileDelete(_));
+        let danger = matches!(dialog, Dialog::Remove | Dialog::ProfileDelete(_))
+            || matches!(
+                dialog,
+                Dialog::Confirm {
+                    action: ConfirmAction::DeleteCollection(_)
+                        | ConfirmAction::DeleteTag(_)
+                        | ConfirmAction::SteamUninstall(_)
+                        | ConfirmAction::DeleteApp(_),
+                    ..
+                }
+            );
         let progress = self.transition_progress(ScreenKind::Dialog);
         let slide = (1.0 - progress) * 36.0;
         let content_w = 920.0_f32.min(screen.width() - 96.0).max(520.0);
@@ -133,11 +146,11 @@ impl PlayDeck {
             ellipsize(
                 &painter,
                 &title,
-                extrabold(type_scale::TITLE + 6.0),
+                extrabold(type_scale::HERO_SMALL),
                 self.theme.ink,
                 content_w,
             ),
-            extrabold(type_scale::TITLE + 6.0),
+            extrabold(type_scale::HERO_SMALL),
             if danger {
                 self.theme.danger
             } else {
@@ -153,11 +166,9 @@ impl PlayDeck {
         sub_job.halign = egui::Align::Center;
         let galley = painter.fonts(|fonts| fonts.layout_job(sub_job));
         let sub_h = galley.size().y;
-        painter.galley(
-            Pos2::new(cx - galley.size().x / 2.0, y + 76.0),
-            galley,
-            self.theme.muted,
-        );
+        // LayoutJob с halign::Center: позиция galley — центр
+        // области, подзаголовок строго по центру диалога.
+        painter.galley(Pos2::new(cx, y + 76.0), galley, self.theme.muted);
         // Кнопки ниже подзаголовка, с воздухом; подсказка под ними.
         let card = Rect::from_min_size(
             Pos2::new(cx - content_w / 2.0, y + 76.0 + sub_h + 56.0),
@@ -237,7 +248,7 @@ impl PlayDeck {
                 btn.center() + Vec2::new(-14.0, 0.0),
                 Align2::CENTER_CENTER,
                 label,
-                semibold(19.0),
+                semibold(type_scale::BODY),
                 if focused && yes && danger_yes {
                     Color32::WHITE
                 } else if focused {
@@ -316,7 +327,7 @@ impl PlayDeck {
             Pos2::new(cx, top + 30.0),
             Align2::CENTER_CENTER,
             self.t("uninstall_title"),
-            extrabold(type_scale::TITLE + 6.0),
+            extrabold(type_scale::HERO_SMALL),
             self.theme.danger,
         );
         // Панель плана.
@@ -374,11 +385,11 @@ impl PlayDeck {
                     ellipsize(
                         &painter,
                         path,
-                        tabular(type_scale::CAPTION + 1.0),
+                        tabular(type_scale::CAPTION),
                         self.theme.muted,
                         panel.width() - 100.0,
                     ),
-                    tabular(type_scale::CAPTION + 1.0),
+                    tabular(type_scale::CAPTION),
                     self.theme.muted,
                 );
             }
@@ -429,8 +440,12 @@ impl PlayDeck {
             painter.text(
                 Pos2::new(card.center().x, card.top() + 128.0),
                 Align2::CENTER_CENTER,
-                self.t("uninstall_hold"),
-                font(type_scale::CAPTION + 1.0),
+                self.t(match self.lib.settings().hold_mode.as_str() {
+                    "double" => "uninstall_double_hint",
+                    "confirm" => "uninstall_confirm_hint",
+                    _ => "uninstall_hold_hint",
+                }),
+                font(type_scale::CAPTION),
                 self.theme.muted,
             );
         }

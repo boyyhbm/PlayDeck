@@ -70,16 +70,16 @@ impl PlayDeck {
                 a,
             );
         }
-        // Акцентная вуаль по диагонали: розовый акцент заметно
-        // перекрашивает сцену даже поверх чужого арта.
+        // Лёгкая акцентная вуаль по диагонали: намёк, а не
+        // перекрашивание сцены поверх чужого арта.
         gradient_rect(
             painter,
             rect,
             [
                 alpha(self.theme.accent, 0),
-                alpha(self.theme.accent, if self.theme.light { 26 } else { 34 }),
+                alpha(self.theme.accent, if self.theme.light { 10 } else { 14 }),
                 alpha(self.theme.accent, 0),
-                alpha(self.theme.accent, if self.theme.light { 14 } else { 20 }),
+                alpha(self.theme.accent, if self.theme.light { 6 } else { 8 }),
             ],
         );
         let fade_elapsed = self.frame_since.elapsed().as_secs_f32();
