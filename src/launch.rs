@@ -38,11 +38,11 @@ impl LaunchGuard {
     /// Можно ли запускать игру сейчас; если да — помечает запуск.
     pub fn try_acquire(&mut self, game_id: &str, now_ms: u64) -> Result<(), String> {
         if self.running.contains(game_id) {
-            return Err("Игра уже запущена".into());
+            return Err("err_already_running".into());
         }
         if let Some(&last) = self.last_launch_ms.get(game_id) {
             if now_ms.saturating_sub(last) < RELAUNCH_COOLDOWN_MS {
-                return Err("Игра уже запускается".into());
+                return Err("err_already_launching".into());
             }
         }
         self.last_launch_ms.insert(game_id.to_string(), now_ms);
@@ -66,7 +66,7 @@ pub fn validate_web_url(url: &str) -> Result<(), String> {
     if lower.starts_with("https://") || lower.starts_with("http://") {
         Ok(())
     } else {
-        Err("Ссылка должна начинаться с https:// или http://".into())
+        Err("err_url_scheme".into())
     }
 }
 
@@ -108,13 +108,14 @@ pub fn launch(game: &Game) -> Result<Launched, String> {
             let target = game.target.clone().ok_or("У игры нет пути")?;
             let lower = target.to_lowercase();
             if lower.ends_with(".lnk") || lower.ends_with(".url") || lower.ends_with(".bat") {
-                open_path(&target)?;
+                open_path_str(&target)?;
                 Ok(Launched::Detached)
             } else if lower.ends_with(".html") || lower.ends_with(".htm") {
                 open_browser_app(&file_url(&target))?;
                 Ok(Launched::Detached)
             } else {
                 let child = Command::new(&target)
+                    .args(&game.extra.launch_args)
                     .current_dir(
                         std::path::Path::new(&target)
                             .parent()
@@ -132,6 +133,101 @@ pub fn launch(game: &Game) -> Result<Launched, String> {
             Ok(Launched::Detached)
         }
     }
+}
+
+/// Разобрать строку параметров запуска в аргументы, уважая
+/// кавычки: `-windowed -name "My Game"` -> три аргумента.
+pub fn split_args(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_current = false;
+    for ch in text.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_current = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_current {
+                    args.push(std::mem::take(&mut current));
+                    has_current = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_current = true;
+            }
+        }
+    }
+    if has_current {
+        args.push(current);
+    }
+    args
+}
+
+// ---------------------------------------------------------------------------
+// Безопасность запуска: подтверждение первого запуска вручную
+// добавленной игры и вопрос при запуске из временных папок.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchConfirmReason {
+    /// Игра добавлена вручную и ещё ни разу не запускалась:
+    /// покажем полный путь/URL и спросим один раз.
+    FirstLaunch,
+    /// Файл лежит во временной папке: спрашиваем при каждом
+    /// запуске — оттуда часто запускается случайно скачанное.
+    TempFolder,
+}
+
+/// Лежит ли путь во временной папке: компонент temp/tmp в пути
+/// или префикс одной из системных временных папок.
+pub fn is_temp_path(path: &str, temp_dirs: &[String]) -> bool {
+    let normalized = path.replace('\\', "/").to_lowercase();
+    for dir in temp_dirs {
+        let dir = dir.replace('\\', "/").to_lowercase();
+        let dir = dir.trim_end_matches('/');
+        if !dir.is_empty() && (normalized == dir || normalized.starts_with(&format!("{dir}/"))) {
+            return true;
+        }
+    }
+    normalized
+        .split('/')
+        .any(|part| part == "temp" || part == "tmp")
+}
+
+/// Системные временные папки текущей машины.
+pub fn system_temp_dirs() -> Vec<String> {
+    let mut dirs = vec![std::env::temp_dir().display().to_string()];
+    for var in ["TEMP", "TMP", "TMPDIR"] {
+        if let Ok(value) = std::env::var(var) {
+            if !value.trim().is_empty() {
+                dirs.push(value);
+            }
+        }
+    }
+    dirs
+}
+
+/// Нужно ли подтверждение перед запуском этой игры.
+pub fn launch_confirmation(game: &Game, temp_dirs: &[String]) -> Option<LaunchConfirmReason> {
+    // Временная папка — вопрос всегда, даже для импортированных
+    // игр и уже подтверждённых: файл мог подмениться.
+    if let Some(target) = &game.target {
+        let is_url = target.starts_with("http://") || target.starts_with("https://");
+        if !is_url && is_temp_path(target, temp_dirs) {
+            return Some(LaunchConfirmReason::TempFolder);
+        }
+    }
+    // Первый запуск вручную добавленной игры. Уже запускавшиеся
+    // (launch_count > 0, в том числе до появления этой защиты)
+    // повторно не спрашиваем.
+    let manual = matches!(game.source, Source::Local | Source::Browser);
+    if manual && !game.trusted && game.launch_count == 0 {
+        return Some(LaunchConfirmReason::FirstLaunch);
+    }
+    None
 }
 
 /// Открыть папку игры в файловом менеджере. На Windows — Explorer
@@ -191,7 +287,12 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
-fn open_path(path: &str) -> Result<(), String> {
+/// Открыть папку/файл в файловом менеджере ОС.
+pub fn open_path(path: &std::path::Path) -> Result<(), String> {
+    open_path_str(&path.display().to_string())
+}
+
+fn open_path_str(path: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         shell_execute(path)
@@ -304,6 +405,54 @@ mod tests {
         assert_eq!(
             file_url("/home/user/game.html"),
             "file:///home/user/game.html"
+        );
+    }
+
+    #[test]
+    fn split_args_respects_quotes() {
+        assert_eq!(
+            split_args(r#"-windowed -name "My Game" +map de_dust2"#),
+            vec!["-windowed", "-name", "My Game", "+map", "de_dust2"]
+        );
+        assert!(split_args("").is_empty());
+        assert_eq!(split_args("  -a   -b "), vec!["-a", "-b"]);
+    }
+
+    #[test]
+    fn launch_confirmation_rules() {
+        let temp_dirs = vec![r"C:\Users\Bo\AppData\Local\Temp".to_string()];
+        // Вручную добавленная, ещё не запускалась — спросить один раз.
+        let mut game = Game::local(std::path::PathBuf::from(r"C:\Games\cool.exe"));
+        assert_eq!(
+            launch_confirmation(&game, &temp_dirs),
+            Some(LaunchConfirmReason::FirstLaunch)
+        );
+        game.trusted = true;
+        assert_eq!(launch_confirmation(&game, &temp_dirs), None);
+        // Уже запускавшаяся до появления защиты — не спрашиваем.
+        let mut old = Game::local(std::path::PathBuf::from(r"C:\Games\old.exe"));
+        old.launch_count = 3;
+        assert_eq!(launch_confirmation(&old, &temp_dirs), None);
+        // Временная папка — спрашиваем всегда, даже доверенную.
+        let mut temp_game = Game::local(std::path::PathBuf::from(
+            r"C:\Users\Bo\AppData\Local\Temp\x.exe",
+        ));
+        temp_game.trusted = true;
+        temp_game.launch_count = 5;
+        assert_eq!(
+            launch_confirmation(&temp_game, &temp_dirs),
+            Some(LaunchConfirmReason::TempFolder)
+        );
+        assert!(is_temp_path("/tmp/game/run.sh", &[]));
+        assert!(!is_temp_path(r"C:\Games\Temperature\game.exe", &temp_dirs));
+        // Импортированная Steam-игра подтверждения не требует.
+        let steam = Game::steam(570, "Dota 2".into());
+        assert_eq!(launch_confirmation(&steam, &temp_dirs), None);
+        // Браузерная вручную — первый запуск подтверждаем по URL.
+        let browser = Game::browser("https://example.com".into(), None);
+        assert_eq!(
+            launch_confirmation(&browser, &temp_dirs),
+            Some(LaunchConfirmReason::FirstLaunch)
         );
     }
 }
