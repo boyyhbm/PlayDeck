@@ -158,6 +158,30 @@ pub fn game_from_acf(text: &str) -> Option<Game> {
         .get_str("LastPlayed")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|&t| t > 0);
+    // Обновление игры из того же манифеста: сколько осталось
+    // скачать и идёт ли установка/обновление (StateFlags: биты
+    // update required/running/paused/started/downloading/staging).
+    let to_download: u64 = state
+        .get_str("BytesToDownload")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let downloaded: u64 = state
+        .get_str("BytesDownloaded")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if to_download > downloaded {
+        game.extra.update_bytes = Some(to_download - downloaded);
+        game.extra.install_incomplete = true;
+    } else {
+        let flags: u64 = state
+            .get_str("StateFlags")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        const UPDATING: u64 = 2 | 256 | 512 | 1024 | 131072 | 262144 | 524288;
+        if flags & UPDATING != 0 {
+            game.extra.install_incomplete = true;
+        }
+    }
     // Относительная папка установки; скан сделает её абсолютной.
     game.install_dir = state.get_str("installdir").map(PathBuf::from);
     Some(game)
@@ -259,11 +283,22 @@ pub fn scan_installed_games() -> Option<Vec<Game>> {
     // Время в игре и последний запуск — из localconfig всех аккаунтов:
     // Steam знает суммарное время, PlayDeck — только свои запуски.
     let playtime = scan_localconfig_playtime(&steam_dir);
+    let achievements = scan_achievements(&steam_dir);
+    let friends_in_game = scan_friends_in_game(&steam_dir);
     for game in &mut games {
         if let Some(appid) = game.appid {
             if let Some(stats) = playtime.get(&appid) {
                 game.playtime_secs = stats.minutes.saturating_mul(60);
                 game.last_played = game.last_played.max(stats.last_played);
+                game.extra.cloud_last_sync = stats.cloud_last_sync;
+                game.extra.launch_options = stats.launch_options.clone();
+            }
+            if let Some(&(unlocked, total)) = achievements.get(&appid) {
+                game.extra.achievements_unlocked = Some(unlocked);
+                game.extra.achievements_total = Some(total);
+            }
+            if let Some(&count) = friends_in_game.get(&appid) {
+                game.extra.friends_online = Some(count);
             }
         }
     }
@@ -296,7 +331,7 @@ mod tests {
 }
 "#;
 
-    const APPMANIFEST: &str = r#"
+    pub(super) const APPMANIFEST: &str = r#"
 "AppState"
 {
 	"appid"		"1091500"
@@ -382,7 +417,7 @@ pub fn asset_urls(appid: u32) -> Option<(String, String)> {
     let mut resp = match agent.get(&url).call() {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("[playdeck] asset_urls({appid}): {e}");
+            crate::log::warn(format!("Steam asset_urls({appid}): {e}"));
             return None;
         }
     };
@@ -390,7 +425,7 @@ pub fn asset_urls(appid: u32) -> Option<(String, String)> {
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
     let parsed = parse_asset_urls(&json, appid);
     if parsed.is_none() {
-        eprintln!("[playdeck] asset_urls({appid}): нет арта в ответе API");
+        crate::log::warn(format!("Steam asset_urls({appid}): нет арта в ответе API"));
     }
     parsed
 }
@@ -517,10 +552,14 @@ mod art_tests {
 // ---------------------------------------------------------------------------
 
 /// Статистика Steam по одной игре из localconfig.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SteamPlaytime {
     pub minutes: u64,
     pub last_played: Option<i64>,
+    /// Последняя синхронизация облачных сохранений (unix).
+    pub cloud_last_sync: Option<i64>,
+    /// Параметры запуска, заданные в Steam (строкой, для показа).
+    pub launch_options: Option<String>,
 }
 
 /// Разобрать `userdata/<id>/config/localconfig.vdf`:
@@ -551,12 +590,27 @@ pub fn parse_localconfig(text: &str) -> std::collections::HashMap<u32, SteamPlay
                 .get_str("LastPlayed")
                 .and_then(|s| s.parse::<i64>().ok())
                 .filter(|&t| t > 0);
-            if minutes > 0 || last_played.is_some() {
+            let cloud_last_sync = entry
+                .get_str("CloudLastSyncTime")
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&t| t > 0);
+            let launch_options = entry
+                .get_str("LaunchOptions")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if minutes > 0
+                || last_played.is_some()
+                || cloud_last_sync.is_some()
+                || launch_options.is_some()
+            {
                 out.insert(
                     appid,
                     SteamPlaytime {
                         minutes,
                         last_played,
+                        cloud_last_sync,
+                        launch_options,
                     },
                 );
             }
@@ -598,6 +652,10 @@ fn scan_localconfig_playtime(steam_dir: &Path) -> std::collections::HashMap<u32,
                 let slot = merged.entry(appid).or_default();
                 slot.minutes = slot.minutes.max(stats.minutes);
                 slot.last_played = slot.last_played.max(stats.last_played);
+                slot.cloud_last_sync = slot.cloud_last_sync.max(stats.cloud_last_sync);
+                if slot.launch_options.is_none() {
+                    slot.launch_options = stats.launch_options;
+                }
             }
         }
     }
@@ -741,6 +799,18 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<Game> {
         if let Some(appid) = appid {
             game.launch_uri = Some(format!("steam://rungameid/{appid}"));
         }
+        if let Some(options) = entry
+            .get("LaunchOptions")
+            .and_then(BinKv::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            game.extra.launch_options = Some(options.to_string());
+        }
+        game.last_played = entry
+            .get("LastPlayTime")
+            .and_then(BinKv::as_int)
+            .filter(|&t| t > 0);
         // Иконка ярлыка из Steam, если файл на месте.
         if let Some(icon) = entry
             .get("icon")
@@ -774,6 +844,208 @@ pub fn scan_shortcuts() -> Option<Vec<Game>> {
     games.sort_by_key(|a| a.title.to_lowercase());
     games.dedup_by(|a, b| a.id == b.id);
     Some(games)
+}
+
+// ---------------------------------------------------------------------------
+// Достижения и друзья из локальных файлов Steam — осторожно.
+//
+// Форматы недокументированы, поэтому парсеры защитные: данные
+// показываются, только если структура файла совпала с ожидаемой
+// (узел achievements с флагами achieved / друзья с PersonaState и
+// gameid). Не совпала — честный `None`, а не выдуманные цифры.
+// Новости Steam локально в читаемом виде не хранятся, поэтому
+// `extra.news_title` пока всегда `None` (см. model::GameExtra).
+// ---------------------------------------------------------------------------
+
+/// Найти узел с именем `name` в бинарном KeyValues (рекурсивно).
+fn find_bin_node<'a>(node: &'a BinKv, name: &str) -> Option<&'a BinKv> {
+    if let BinKv::Obj(entries) = node {
+        for (key, value) in entries {
+            if key.eq_ignore_ascii_case(name) {
+                return Some(value);
+            }
+            if let Some(found) = find_bin_node(value, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Достижения из `UserGameStats_*.bin`: (открыто, всего) по узлу
+/// achievements, где у каждого достижения есть achieved/unlock_time.
+pub fn parse_user_game_stats(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 0;
+    let root = BinKv::Obj(parse_binary_kv(bytes, &mut pos)?);
+    let achievements = find_bin_node(&root, "achievements")?;
+    let BinKv::Obj(entries) = achievements else {
+        return None;
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let mut unlocked = 0u32;
+    let mut recognized = 0u32;
+    for (_, entry) in entries {
+        let achieved = entry.get("achieved").and_then(BinKv::as_int);
+        let unlock_time = entry.get("unlock_time").and_then(BinKv::as_int);
+        if achieved.is_none() && unlock_time.is_none() {
+            continue;
+        }
+        recognized += 1;
+        if achieved.map(|v| v != 0).unwrap_or(false) || unlock_time.map(|v| v > 0).unwrap_or(false)
+        {
+            unlocked += 1;
+        }
+    }
+    // Структура не похожа на достижения — не показываем ничего.
+    if recognized == 0 {
+        return None;
+    }
+    Some((unlocked, entries.len() as u32))
+}
+
+/// Всего достижений из схемы `UserGameStatsSchema_<appid>.bin`:
+/// закрытые достижения могут отсутствовать в файле статистики,
+/// поэтому общее число берём максимумом из обоих файлов.
+pub fn parse_achievement_schema_total(bytes: &[u8]) -> Option<u32> {
+    let mut pos = 0;
+    let root = BinKv::Obj(parse_binary_kv(bytes, &mut pos)?);
+    let achievements = find_bin_node(&root, "achievements")?;
+    let BinKv::Obj(entries) = achievements else {
+        return None;
+    };
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries.len() as u32)
+    }
+}
+
+/// Достижения по всем аккаунтам: appid -> (открыто, всего).
+fn scan_achievements(steam_dir: &Path) -> std::collections::HashMap<u32, (u32, u32)> {
+    let mut out: std::collections::HashMap<u32, (u32, u32)> = Default::default();
+    let userdata = steam_dir.join("userdata");
+    if let Ok(entries) = std::fs::read_dir(&userdata) {
+        for entry in entries.flatten() {
+            let stats_dir = entry.path().join("stats");
+            let Ok(files) = std::fs::read_dir(&stats_dir) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                // UserGameStats_<steamid>_<appid>.bin
+                let Some(appid) = name
+                    .strip_prefix("UserGameStats_")
+                    .and_then(|rest| rest.strip_suffix(".bin"))
+                    .and_then(|rest| rest.rsplit('_').next())
+                    .and_then(|id| id.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if let Ok(bytes) = std::fs::read(file.path()) {
+                    if let Some((unlocked, total)) = parse_user_game_stats(&bytes) {
+                        let slot = out.entry(appid).or_insert((0, 0));
+                        slot.0 = slot.0.max(unlocked);
+                        slot.1 = slot.1.max(total);
+                    }
+                }
+            }
+        }
+    }
+    // Общее число уточняем схемой из appcache.
+    let schema_dir = steam_dir.join("appcache").join("stats");
+    if let Ok(files) = std::fs::read_dir(&schema_dir) {
+        for file in files.flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            let Some(appid) = name
+                .strip_prefix("UserGameStatsSchema_")
+                .and_then(|rest| rest.strip_suffix(".bin"))
+                .and_then(|id| id.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Some(slot) = out.get_mut(&appid) {
+                if let Ok(bytes) = std::fs::read(file.path()) {
+                    if let Some(total) = parse_achievement_schema_total(&bytes) {
+                        slot.1 = slot.1.max(total);
+                    }
+                }
+            }
+        }
+    }
+    out.retain(|_, (unlocked, total)| *total > 0 && unlocked <= total);
+    out
+}
+
+/// Друзья в играх из localconfig: appid -> сколько друзей сейчас
+/// в этой игре. Только если в файле реально есть узел friends с
+/// PersonaState/gameid; обычно Steam держит это на сервере, и
+/// тогда результат пуст — честно, без выдуманных цифр.
+pub fn parse_friends_in_game(text: &str) -> std::collections::HashMap<u32, u32> {
+    let root = parse_keyvalues(text);
+    let mut out: std::collections::HashMap<u32, u32> = Default::default();
+    fn find_friends(node: &Kv) -> Option<&Kv> {
+        if let Kv::Obj(map) = node {
+            for (key, value) in map {
+                if key.eq_ignore_ascii_case("friends") {
+                    if let Kv::Obj(children) = value {
+                        // Похоже на список друзей: у детей есть
+                        // PersonaState или gameid.
+                        let looks_like_friends = children.values().any(|child| {
+                            child.get("PersonaState").is_some()
+                                || child.get("gameid").is_some()
+                                || child.get("GameID").is_some()
+                        });
+                        if looks_like_friends {
+                            return Some(value);
+                        }
+                    }
+                }
+                if let Some(found) = find_friends(value) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    if let Some(Kv::Obj(friends)) = find_friends(&root) {
+        for friend in friends.values() {
+            let online = friend
+                .get_str("PersonaState")
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|state| state > 0)
+                .unwrap_or(false);
+            let gameid = friend
+                .get_str("gameid")
+                .or_else(|| friend.get_str("GameID"))
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&id| id > 0);
+            if online {
+                if let Some(appid) = gameid {
+                    *out.entry(appid).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn scan_friends_in_game(steam_dir: &Path) -> std::collections::HashMap<u32, u32> {
+    let mut merged: std::collections::HashMap<u32, u32> = Default::default();
+    let userdata = steam_dir.join("userdata");
+    if let Ok(entries) = std::fs::read_dir(&userdata) {
+        for entry in entries.flatten() {
+            let path = entry.path().join("config").join("localconfig.vdf");
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for (appid, count) in parse_friends_in_game(&text) {
+                    let slot = merged.entry(appid).or_insert(0);
+                    *slot = (*slot).max(count);
+                }
+            }
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -815,7 +1087,9 @@ mod playtime_tests {
     #[test]
     fn parses_localconfig_playtime() {
         let stats = parse_localconfig(LOCALCONFIG);
-        assert_eq!(stats.len(), 2);
+        // 440 без времени, но с облаком — тоже попадает.
+        assert_eq!(stats.len(), 3);
+        assert_eq!(stats[&440].cloud_last_sync, Some(1735689600));
         assert_eq!(stats[&570].minutes, 12345);
         assert_eq!(stats[&570].last_played, Some(1735689600));
         // Регистр ключа Playtime не важен.
@@ -871,5 +1145,55 @@ mod playtime_tests {
         );
         assert_eq!(game.target.as_deref(), Some(r"C:\Games\emu.exe"));
         assert!(parse_shortcuts_vdf(b"garbage").is_empty());
+    }
+
+    #[test]
+    fn parses_achievements_and_friends_defensively() {
+        // UserGameStats: узел achievements с флагами.
+        let mut ach = Vec::new();
+        for (name, achieved) in [("ACH_ONE", 1), ("ACH_TWO", 0), ("ACH_THREE", 1)] {
+            let mut entry = Vec::new();
+            bin_int("achieved", achieved, &mut entry);
+            bin_obj(name, &entry, &mut ach);
+        }
+        let mut root = Vec::new();
+        bin_obj("achievements", &ach, &mut root);
+        root.push(0x08);
+        assert_eq!(parse_user_game_stats(&root), Some((2, 3)));
+        assert_eq!(parse_achievement_schema_total(&root), Some(3));
+        // Мусор и чужая структура — честный None.
+        assert_eq!(parse_user_game_stats(b"garbage"), None);
+        let mut other = Vec::new();
+        bin_str("name", "x", &mut other);
+        other.push(0x08);
+        assert_eq!(parse_user_game_stats(&other), None);
+
+        // Друзья: онлайн и в игре считается, офлайн — нет.
+        let text = r#"
+"UserLocalConfigStore" { "friends" {
+    "111" { "PersonaState" "1" "gameid" "570" }
+    "222" { "PersonaState" "0" "gameid" "570" }
+    "333" { "PersonaState" "3" "gameid" "730" }
+    "444" { "PersonaState" "1" }
+} }"#;
+        let friends = parse_friends_in_game(text);
+        assert_eq!(friends.get(&570), Some(&1));
+        assert_eq!(friends.get(&730), Some(&1));
+        assert!(parse_friends_in_game("мусор").is_empty());
+    }
+
+    #[test]
+    fn appmanifest_update_bytes_and_flags() {
+        let acf = super::tests::APPMANIFEST.replace(
+            "\n}\n",
+            "\n\t\"BytesToDownload\"\t\t\"2000000000\"\n\t\"BytesDownloaded\"\t\t\"500000000\"\n}\n",
+        );
+        let game = game_from_acf(&acf).unwrap();
+        assert_eq!(game.extra.update_bytes, Some(1_500_000_000));
+        assert!(game.extra.install_incomplete);
+        // Полностью установленная игра обновления не показывает.
+        let game = game_from_acf(super::tests::APPMANIFEST).unwrap();
+        assert_eq!(game.extra.update_bytes, None);
+        assert!(!game.extra.install_incomplete);
     }
 }
