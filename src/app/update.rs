@@ -1,29 +1,254 @@
 use super::*;
 
+/// Полная клавиатурная навигация: клавиша -> действие.
+/// Чистая функция для сценарных тестов. WASD работает, только
+/// когда экранная клавиатура закрыта (иначе буквы печатают поиск).
+pub(super) fn keyboard_navs(
+    pressed: &HashSet<egui::Key>,
+    keyboard_open: bool,
+    browser_form_open: bool,
+) -> Vec<Nav> {
+    let mut navs = Vec::new();
+    if browser_form_open {
+        if pressed.contains(&egui::Key::Escape) {
+            navs.push(Nav::Back);
+        }
+        return navs;
+    }
+    if pressed.contains(&egui::Key::Enter) {
+        navs.push(Nav::Confirm);
+    }
+    if pressed.contains(&egui::Key::Escape) {
+        navs.push(Nav::Back);
+    }
+    if pressed.contains(&egui::Key::F5) && !keyboard_open {
+        navs.push(Nav::Alt);
+    }
+    if !keyboard_open && pressed.contains(&egui::Key::M) {
+        navs.push(Nav::Context);
+    }
+    if !keyboard_open && pressed.contains(&egui::Key::Delete) {
+        navs.push(Nav::Delete);
+    }
+    if !keyboard_open && (pressed.contains(&egui::Key::Slash) || pressed.contains(&egui::Key::F3)) {
+        navs.push(Nav::Search);
+    }
+    if pressed.contains(&egui::Key::PageDown) {
+        navs.push(Nav::PageRight);
+    }
+    if pressed.contains(&egui::Key::PageUp) {
+        navs.push(Nav::PageLeft);
+    }
+    if pressed.contains(&egui::Key::Home) {
+        navs.push(Nav::First);
+    }
+    if pressed.contains(&egui::Key::End) {
+        navs.push(Nav::Last);
+    }
+    if keyboard_open && pressed.contains(&egui::Key::Backspace) {
+        navs.push(Nav::Alt);
+    }
+    navs
+}
+
+/// Удерживаемое направление с клавиатуры: стрелки и WASD.
+pub(super) fn keyboard_held_direction(
+    keys_down: &HashSet<egui::Key>,
+    keyboard_open: bool,
+) -> Option<Nav> {
+    let wasd = !keyboard_open;
+    if keys_down.contains(&egui::Key::ArrowLeft) || (wasd && keys_down.contains(&egui::Key::A)) {
+        Some(Nav::Left)
+    } else if keys_down.contains(&egui::Key::ArrowRight)
+        || (wasd && keys_down.contains(&egui::Key::D))
+    {
+        Some(Nav::Right)
+    } else if keys_down.contains(&egui::Key::ArrowUp) || (wasd && keys_down.contains(&egui::Key::W))
+    {
+        Some(Nav::Up)
+    } else if keys_down.contains(&egui::Key::ArrowDown)
+        || (wasd && keys_down.contains(&egui::Key::S))
+    {
+        Some(Nav::Down)
+    } else {
+        None
+    }
+}
+
+impl PlayDeck {
+    /// Перепроверка геометрии окна после сна/пробуждения/смены
+    /// монитора/возврата фокуса: окно на исчезнувшем мониторе
+    /// возвращается на видимый, fullscreen по настройкам
+    /// восстанавливается, если ОС его сбросила.
+    pub(super) fn check_window_geometry(&mut self, ctx: &egui::Context, reason: &str) {
+        self.monitors = install::list_monitors();
+        let (outer_rect, viewport_fullscreen, dpi) = ctx.input(|i| {
+            let viewport = i.viewport();
+            (
+                viewport.outer_rect.or(viewport.inner_rect),
+                viewport.fullscreen,
+                viewport.native_pixels_per_point.unwrap_or(1.0).max(0.5),
+            )
+        });
+        let want_fullscreen = self.lib.settings().fullscreen || self.lib.settings().kiosk;
+        if want_fullscreen && viewport_fullscreen == Some(false) && self.fullscreen_forced {
+            crate::log::warn(format!(
+                "окно: fullscreen потерян ({reason}), восстанавливаем"
+            ));
+            if self.lib.settings().monitor_index > 0 {
+                self.apply_monitor(ctx);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            }
+            return;
+        }
+        if want_fullscreen {
+            return; // в fullscreen геометрию держит ОС
+        }
+        let Some(rect) = outer_rect else {
+            return; // Wayland не отдаёт позицию окна — честно пропускаем
+        };
+        // Мониторы install::list_monitors — физические пиксели,
+        // outer_rect — логические точки: приводим к одним единицам.
+        let monitors: Vec<crate::window_guard::RectF> = self
+            .monitors
+            .iter()
+            .map(|&(x, y, w, h)| {
+                crate::window_guard::RectF::new(
+                    x as f32 / dpi,
+                    y as f32 / dpi,
+                    w as f32 / dpi,
+                    h as f32 / dpi,
+                )
+            })
+            .collect();
+        let window =
+            crate::window_guard::RectF::new(rect.min.x, rect.min.y, rect.width(), rect.height());
+        if let Some((x, y)) = crate::window_guard::rescue_position(window, &monitors) {
+            crate::log::warn(format!(
+                "окно: оказалось вне видимых мониторов ({reason}), возвращаем на ({x:.0}, {y:.0})"
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(x, y)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+}
+
 impl eframe::App for PlayDeck {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        sound::set_ambient(false, 0.0);
+        if self.uninstalling {
+            // Удаление уже идёт: сохранение пересоздало бы папку данных.
+            return;
+        }
         self.save_settings_now();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.screen_rect = ctx.screen_rect();
+        // Тема кадра: режим/акцент/авто по времени применяются сразу.
+        let theme_before = self.theme;
+        self.refresh_theme();
+        if self.theme != theme_before {
+            let mut visuals = if self.theme.light {
+                egui::Visuals::light()
+            } else {
+                egui::Visuals::dark()
+            };
+            visuals.window_fill = self.theme.surface;
+            visuals.panel_fill = self.theme.bg;
+            visuals.override_text_color = Some(self.theme.ink);
+            for widget in [
+                &mut visuals.widgets.noninteractive,
+                &mut visuals.widgets.inactive,
+                &mut visuals.widgets.hovered,
+                &mut visuals.widgets.active,
+            ] {
+                widget.corner_radius = egui::CornerRadius::same(12);
+            }
+            ctx.set_visuals(visuals);
+        }
+        // Очередь шагов вибрации и амбиент меню.
+        {
+            let now = Instant::now();
+            let mut due = Vec::new();
+            self.pending_vibrations.retain(|(at, magnitude, ms)| {
+                if *at <= now {
+                    due.push((*magnitude, *ms));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (magnitude, ms) in due {
+                self.pads.vibrate_step(magnitude, ms);
+            }
+        }
+        self.ensure_ambient();
+        // Быстрый старт: замер до первого кадра/интерактива в лог,
+        // тяжёлая инициализация — после первого кадра.
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            crate::log::info(format!(
+                "старт: первый кадр через {} мс от запуска процесса, интерфейс интерактивен (ряды из кэша)",
+                crate::process_elapsed_ms()
+            ));
+        } else if !self.deferred_done {
+            self.deferred_init();
+        }
+        // Сон/пробуждение: большой разрыв между кадрами при живом
+        // процессе — повод перепроверить мониторы и геометрию.
+        let frame_gap = self.last_frame_at.elapsed();
+        self.last_frame_at = Instant::now();
+        if frame_gap > Duration::from_secs(10) && self.fullscreen_forced {
+            crate::log::info(format!(
+                "окно: пауза кадра {} с (сон/пробуждение?), перепроверяем геометрию",
+                frame_gap.as_secs()
+            ));
+            self.check_window_geometry(ctx, "пробуждение");
+            self.queue_scan(false);
+        }
+        // Запрос фокуса от второго запуска (один экземпляр):
+        // поднимаем своё окно сами — на Wayland иначе нельзя.
+        if self.last_window_check.elapsed() > Duration::from_millis(500) {
+            self.last_window_check = Instant::now();
+            let focus_requested = self
+                .instance_guard
+                .as_mut()
+                .map(|guard| guard.focus_watcher.poll())
+                .unwrap_or(false);
+            if focus_requested {
+                crate::log::info("окно: второй запуск передал фокус, поднимаем окно");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.check_window_geometry(ctx, "запрос фокуса");
+            }
+        }
         // Масштаб UI от высоты экрана: дизайн-холст ~1080 логических
         // пикселей по высоте на любом экране (768p, 4K, ultrawide),
         // поверх — пользовательский множитель из настроек.
         {
             let logical_height = ctx.screen_rect().height() * ctx.zoom_factor();
-            let desired = auto_ui_scale(logical_height, self.settings.ui_scale);
+            let desired = auto_ui_scale(logical_height, self.lib.settings().ui_scale);
             if (desired - ctx.zoom_factor()).abs() > 0.005 {
                 ctx.set_zoom_factor(desired);
             }
         }
         if !self.fullscreen_forced {
             self.fullscreen_forced = true;
-            if self.settings.monitor_index > 0 && (self.settings.fullscreen || self.settings.kiosk)
+            if self.lib.settings().monitor_index > 0
+                && (self.lib.settings().fullscreen || self.lib.settings().kiosk)
             {
                 self.apply_monitor(ctx);
-            } else if self.settings.fullscreen || self.settings.kiosk {
+            } else if self.lib.settings().fullscreen || self.lib.settings().kiosk {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             }
+        }
+        // Fullscreen нового профиля после переключения.
+        if let Some(fullscreen) = self.pending_fullscreen.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!fullscreen));
         }
         // Отложенный вход в fullscreen после переезда на монитор.
         if let Some(frames) = self.pending_monitor_frames {
@@ -35,8 +260,10 @@ impl eframe::App for PlayDeck {
                 self.pending_monitor_frames = Some(frames - 1);
             }
         }
-        // Режим «приставка»: курсор прячется, пока мышь не двигается.
-        if self.settings.kiosk && self.last_mouse_move.elapsed() > Duration::from_secs(3) {
+        // Курсор исчезает после бездействия всегда (не только в
+        // киоске): приставке курсор на экране не нужен. Движение
+        // мыши возвращает его мгновенно.
+        if self.last_mouse_move.elapsed() > Duration::from_millis(3500) {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
@@ -56,129 +283,165 @@ impl eframe::App for PlayDeck {
         }
         if self.mouse_moved {
             self.last_mouse_move = Instant::now();
+            self.last_input_kind = InputKind::Mouse;
+        }
+        if ctx.input(|i| i.pointer.any_click()) {
+            self.last_input_kind = InputKind::Mouse;
+            self.last_mouse_move = Instant::now();
         }
         if self.mouse_moved || ctx.input(|i| i.pointer.any_click()) {
             self.last_input = Instant::now();
         }
 
-        // Возврат фокуса окну — повод тихо пересканировать Steam.
-        if focused && !self.was_focused && self.last_scan.elapsed() > Duration::from_secs(60) {
-            self.queue_scan(false);
+        // Возврат фокуса окну — повод тихо пересканировать Steam
+        // и перепроверить геометрию (монитор мог смениться, пока
+        // окно было не в фокусе / машина спала).
+        if focused && !self.was_focused {
+            if self.scan.last_scan().elapsed() > Duration::from_secs(60) {
+                self.queue_scan(false);
+            }
+            if self.fullscreen_forced {
+                self.check_window_geometry(ctx, "возврат фокуса");
+            }
         }
         self.was_focused = focused;
-        if self.last_scan.elapsed() > Duration::from_secs(STEAM_RESCAN_SECS) {
+        if self.scan.last_scan().elapsed() > Duration::from_secs(STEAM_RESCAN_SECS) {
             self.queue_scan(false);
         }
 
-        // --- Результаты фоновых задач
-        while let Ok((game_id, path)) = self.cover_dl_rx.try_recv() {
-            self.cover_dl_active = self.cover_dl_active.saturating_sub(1);
-            self.cover_dl_queued.remove(&game_id);
-            if let Some(path) = path {
-                if let Some(game) = self.library.games.iter_mut().find(|g| g.id == game_id) {
-                    game.cover = Some(path);
-                }
-                self.cover_img_failed.remove(&game_id);
-                self.library.save();
-            }
-        }
-        self.pump_cover_downloads();
-        while let Ok((game_id, image)) = self.cover_img_rx.try_recv() {
-            self.cover_img_pending.remove(&game_id);
-            match image {
-                Some(image) => {
-                    let tex = ctx.load_texture(&game_id, image, TextureOptions::LINEAR);
-                    self.textures.insert(game_id, tex);
-                }
-                None => {
-                    self.cover_img_failed.insert(game_id);
-                }
-            }
-        }
-        self.pump_cover_decodes();
-        while let Ok((game_id, data)) = self.backdrop_rx.try_recv() {
-            self.backdrop_active = self.backdrop_active.saturating_sub(1);
-            self.backdrop_pending.remove(&game_id);
-            let frames = data
-                .frames
-                .into_iter()
-                .enumerate()
-                .map(|(i, image)| {
-                    ctx.load_texture(format!("bg:{game_id}:{i}"), image, TextureOptions::LINEAR)
-                })
-                .collect();
-            let is_shown = self.shown_game.as_deref() == Some(game_id.as_str());
-            self.backdrops.insert(
-                game_id,
-                LoadedBackdrop {
-                    frames,
-                    description: data.description,
-                    genres: data.genres,
-                },
+        // --- Результаты фоновых задач: сервисы отдают события,
+        // приложение применяет их к UI. Ошибки пула — в лог.
+        for error in self.tasks.take_errors() {
+            let message = format!(
+                "{} ({}): {}",
+                error.kind.label(),
+                error.key.as_deref().unwrap_or("-"),
+                error.message
             );
-            self.hero_cache = None;
-            if is_shown {
-                self.frame_idx = 0;
-                self.frame_since = Instant::now();
+            // Сетевые ошибки арта/обновлений: баннер «нет сети —
+            // показываю кэш» с кнопкой повторить.
+            if matches!(
+                error.kind,
+                crate::tasks::TaskKind::UpdateCheck
+                    | crate::tasks::TaskKind::CoverDownload
+                    | crate::tasks::TaskKind::Backdrop
+            ) {
+                self.offline = true;
             }
-            self.evict_pending = true;
+            // Недоступность обновлений — не авария, а предупреждение.
+            if error.kind == crate::tasks::TaskKind::UpdateCheck {
+                crate::log::warn(message);
+            } else {
+                crate::log::error(message);
+            }
         }
-        self.pump_backdrops();
-        while let Ok((bundle, manual)) = self.scan_rx.try_recv() {
+        for event in self.art.poll() {
+            match event {
+                ArtEvent::CoverDownloaded { game_id, path } => {
+                    if let Some(path) = path {
+                        if self.lib.set_cover_path(&game_id, path, false) {
+                            self.art.clear_decode_failed(&game_id);
+                        }
+                    }
+                }
+                ArtEvent::CoverDecoded { game_id, image } => {
+                    if let Some(image) = image {
+                        let tex = ctx.load_texture(&game_id, image, TextureOptions::LINEAR);
+                        self.art.insert_texture(game_id, tex);
+                    }
+                }
+                ArtEvent::BackdropLoaded { game_id, data } => {
+                    let mut frames = Vec::new();
+                    let mut blurred = Vec::new();
+                    let mut brightness = Vec::new();
+                    for (i, frame) in data.frames.into_iter().enumerate() {
+                        frames.push(ctx.load_texture(
+                            format!("bg:{game_id}:{i}"),
+                            frame.image,
+                            TextureOptions::LINEAR,
+                        ));
+                        blurred.push(ctx.load_texture(
+                            format!("bg-blur:{game_id}:{i}"),
+                            frame.blurred,
+                            TextureOptions::LINEAR,
+                        ));
+                        brightness.push(frame.brightness);
+                    }
+                    let is_shown = self.shown_game.as_deref() == Some(game_id.as_str());
+                    self.art.insert_backdrop(
+                        game_id,
+                        LoadedBackdrop {
+                            frames,
+                            blurred,
+                            brightness,
+                            description: data.description,
+                            genres: data.genres,
+                        },
+                    );
+                    self.hero_cache = None;
+                    if is_shown {
+                        self.frame_idx = 0;
+                        self.frame_since = Instant::now();
+                    }
+                    self.evict_pending = true;
+                }
+                ArtEvent::IconReady { game_id, path } => {
+                    if let Some(path) = path {
+                        if self.lib.set_cover_path(&game_id, path, true) {
+                            self.art.clear_decode_failed(&game_id);
+                        }
+                    }
+                }
+            }
+        }
+        for (bundle, manual) in self.scan.poll() {
             self.apply_scan(bundle, manual);
         }
-        while let Ok((game_id, icon)) = self.icon_rx.try_recv() {
-            self.icon_pending.remove(&game_id);
-            if let Some(icon) = icon {
-                if let Some(game) = self.library.games.iter_mut().find(|g| g.id == game_id) {
-                    if game.cover.is_none() && !game.custom_cover {
-                        game.cover = Some(icon);
-                        self.cover_img_failed.remove(&game_id);
-                        self.library.save();
+        for (info, manual) in self.updates.poll() {
+            match info {
+                Some(info) => {
+                    self.offline = false;
+                    if info.is_newer {
+                        self.toast(self.tf(
+                            "toast_update_available",
+                            &[
+                                ("latest", &info.latest),
+                                ("current", env!("CARGO_PKG_VERSION")),
+                            ],
+                        ));
+                    } else if manual {
+                        self.toast(self.tf("toast_latest", &[("v", env!("CARGO_PKG_VERSION"))]));
+                    }
+                }
+                None => {
+                    self.offline = true;
+                    if manual {
+                        self.toast(self.t("toast_update_failed"));
+                        self.feedback_error();
                     }
                 }
             }
         }
-        while let Ok((info, manual)) = self.update_rx.try_recv() {
-            self.update_checking = false;
-            match info {
-                Some(info) => {
-                    if info.is_newer {
-                        self.toast(match self.lang() {
-                            Lang::Ru => format!(
-                                "Доступно обновление PlayDeck {} (у тебя {}) — детали в настройках",
-                                info.latest,
-                                env!("CARGO_PKG_VERSION")
-                            ),
-                            Lang::En => format!(
-                                "PlayDeck {} is available (you have {}) — see Settings",
-                                info.latest,
-                                env!("CARGO_PKG_VERSION")
-                            ),
-                        });
-                    } else if manual {
-                        self.toast(match self.lang() {
-                            Lang::Ru => format!(
-                                "У тебя последняя версия PlayDeck {}",
-                                env!("CARGO_PKG_VERSION")
-                            ),
-                            Lang::En => format!(
-                                "You have the latest PlayDeck {}",
-                                env!("CARGO_PKG_VERSION")
-                            ),
-                        });
-                    }
-                    self.update_info = Some(info);
+
+        // Итог самообновления: тост и предложение перезапуска.
+        if let Some(result) = self.updates.poll_self_update() {
+            match result {
+                Ok(outcome) => {
+                    let hash = self.t(if outcome.hash_verified {
+                        "toast_hash_verified"
+                    } else {
+                        "toast_hash_missing"
+                    });
+                    self.toast(self.tf(
+                        "toast_installed",
+                        &[("v", &outcome.version), ("hash", hash)],
+                    ));
+                    self.dialog = Some(Dialog::RestartUpdate);
+                    self.dialog_yes = false;
                 }
-                None => {
-                    if manual {
-                        self.toast(match self.lang() {
-                            Lang::Ru => {
-                                "Не удалось проверить обновления (нет сети или GitHub недоступен)"
-                            }
-                            Lang::En => "Update check failed (offline or GitHub unavailable)",
-                        });
-                    }
+                Err(e) => {
+                    crate::log::error(format!("самообновление: {e}"));
+                    self.toast(e);
                 }
             }
         }
@@ -210,7 +473,7 @@ impl eframe::App for PlayDeck {
             let priority = *game_idx == self.selected;
             let _ = pos;
             {
-                if let Some(game) = self.library.games.get(*game_idx) {
+                if let Some(game) = self.lib.library().games.get(*game_idx) {
                     if game.source == Source::Steam {
                         if let Some(appid) = game.appid {
                             let id = game.id.clone();
@@ -226,16 +489,14 @@ impl eframe::App for PlayDeck {
             self.evict_far_textures();
         }
 
-        // Время игры для локальных игр.
+        // Время игры: локальный процесс и игра из лаунчера.
+        self.poll_detached_watch();
         if let Some((game_id, child, started)) = &mut self.running {
             if let Ok(Some(_)) = child.try_wait() {
                 let secs = started.elapsed().as_secs();
                 let game_id = game_id.clone();
-                if let Some(g) = self.library.games.iter_mut().find(|g| g.id == game_id) {
-                    g.playtime_secs += secs;
-                }
+                self.lib.add_playtime(&game_id, secs);
                 self.launch_guard.mark_finished(&game_id);
-                self.library.save();
                 self.hero_cache = None;
                 self.running = None;
                 self.last_input = Instant::now();
@@ -267,10 +528,25 @@ impl eframe::App for PlayDeck {
         } else {
             Capture::Normal
         };
-        let mut navs = self.pads.poll(dt, &self.settings, capture);
+        let mut navs = self.pads.poll(dt, self.lib.settings(), capture);
+        // Геймпад подключили/отключили на ходу: тост, а подсказки
+        // уже следуют за последним активным (pads.kind/name).
+        for event in self.pads.take_events() {
+            match event {
+                PadEvent::Connected { name, .. } => {
+                    self.toast(self.tf("toast_pad_connected", &[("name", &name)]));
+                    self.feedback(UiSound::Confirm);
+                }
+                PadEvent::Disconnected { name, .. } => {
+                    self.toast(self.tf("toast_pad_disconnected", &[("name", &name)]));
+                    self.feedback(UiSound::Back);
+                }
+            }
+        }
         if !navs.is_empty() {
             self.last_pad_nav = Instant::now();
             self.last_input = Instant::now();
+            self.last_input_kind = InputKind::Pad;
         }
 
         // Переназначение: захватываем нажатую кнопку (кроме B/○ —
@@ -279,15 +555,13 @@ impl eframe::App for PlayDeck {
             if let SettingsMode::Remap(action) = self.settings_mode.clone() {
                 if let Some(button) = self.pads.last_pressed.take() {
                     if button != Button::East {
-                        match apply_remap(&mut self.settings, &action, button) {
+                        match apply_remap(self.lib.settings_mut(), &action, button) {
                             Ok(()) => {
                                 self.save_settings_now();
                                 self.settings_mode = SettingsMode::List;
                                 self.remap_error = None;
-                                self.toast(format!(
-                                    "Кнопка назначена: {}",
-                                    button_label(self.pads.kind, button)
-                                ));
+                                let label = button_label(self.pads.kind, button);
+                                self.toast(self.tf("toast_button_assigned", &[("button", label)]));
                             }
                             Err(e) => self.remap_error = Some(e),
                         }
@@ -315,6 +589,7 @@ impl eframe::App for PlayDeck {
         // действий (запуск, удаление, выход не срабатывают пачками);
         // направления идут через тот же повторитель, что и геймпад:
         // начальная задержка + умеренный повтор при удержании.
+        let keyboard_open = self.keyboard.is_some();
         let (pressed, held_dir) = ctx.input(|i| {
             let mut pressed = HashSet::new();
             for event in &i.events {
@@ -328,22 +603,17 @@ impl eframe::App for PlayDeck {
                     pressed.insert(*key);
                 }
             }
-            let held = if i.keys_down.contains(&egui::Key::ArrowLeft) {
-                Some(Nav::Left)
-            } else if i.keys_down.contains(&egui::Key::ArrowRight) {
-                Some(Nav::Right)
-            } else if i.keys_down.contains(&egui::Key::ArrowUp) {
-                Some(Nav::Up)
-            } else if i.keys_down.contains(&egui::Key::ArrowDown) {
-                Some(Nav::Down)
-            } else {
-                None
-            };
+            let held = keyboard_held_direction(&i.keys_down, keyboard_open);
             (pressed, held)
         });
         let mut key_navs: Vec<Nav> = Vec::new();
         if !self.show_browser_form {
-            if let Some(dir) = self.keyboard_repeater.update(held_dir, dt) {
+            let repeat_delay = self.lib.settings().repeat_delay_ms as f32 / 1000.0;
+            let repeat_interval = self.lib.settings().repeat_interval_ms as f32 / 1000.0;
+            if let Some(dir) =
+                self.keyboard_repeater
+                    .update_with(held_dir, dt, repeat_delay, repeat_interval)
+            {
                 // В режиме мёртвой зоны стрелки регулируют слайдер.
                 if self.show_settings && self.settings_mode == SettingsMode::Deadzone {
                     if dir == Nav::Left || dir == Nav::Right {
@@ -353,43 +623,22 @@ impl eframe::App for PlayDeck {
                     key_navs.push(dir);
                 }
             }
-            if pressed.contains(&egui::Key::Enter) {
-                key_navs.push(Nav::Confirm);
-            }
-            if pressed.contains(&egui::Key::Escape) {
-                key_navs.push(Nav::Back);
-            }
-            if pressed.contains(&egui::Key::F5) && self.keyboard.is_none() {
-                key_navs.push(Nav::Alt);
-            }
-            if self.keyboard.is_none()
-                && (pressed.contains(&egui::Key::Delete) || pressed.contains(&egui::Key::M))
-            {
-                // Delete/M открывают меню игры; удаление — только через него.
-                key_navs.push(Nav::Context);
-            }
-            if self.keyboard.is_none()
-                && (pressed.contains(&egui::Key::Slash) || pressed.contains(&egui::Key::F3))
-            {
-                key_navs.push(Nav::Search);
-            }
-            if pressed.contains(&egui::Key::PageDown) {
-                key_navs.push(Nav::PageRight);
-            }
-            if pressed.contains(&egui::Key::PageUp) {
-                key_navs.push(Nav::PageLeft);
-            }
-            if self.keyboard.is_some() && pressed.contains(&egui::Key::Backspace) {
-                key_navs.push(Nav::Alt);
-            }
+            key_navs.extend(keyboard_navs(&pressed, keyboard_open, false));
         } else {
             self.keyboard_repeater.reset();
-            if pressed.contains(&egui::Key::Escape) {
-                key_navs.push(Nav::Back);
-            }
+            key_navs.extend(keyboard_navs(&pressed, keyboard_open, true));
         }
         if !pressed.is_empty() {
             self.last_input = Instant::now();
+            self.last_input_kind = InputKind::Keyboard;
+        }
+        // Tab листает разделы настроек с клавиатуры.
+        if self.show_settings
+            && self.settings_mode == SettingsMode::List
+            && pressed.contains(&egui::Key::Tab)
+        {
+            let shift = ctx.input(|i| i.modifiers.shift);
+            self.switch_settings_section(if shift { -1 } else { 1 });
         }
         // Физическая клавиатура тоже печатает в поиск/переименование.
         if self.keyboard.is_some() {
@@ -440,12 +689,42 @@ impl eframe::App for PlayDeck {
             }
         }
 
+        // Удержание подтверждения полного удаления: Enter или
+        // кнопка confirm геймпада удерживается 1.2 с на кнопке
+        // «Удалить всё» (по умолчанию фокус на «Отмена»).
+        if matches!(self.dialog, Some(Dialog::Uninstall)) && self.dialog_yes {
+            let confirm_button = bound_button(self.lib.settings(), "confirm");
+            let held = ctx.input(|i| i.key_down(egui::Key::Enter))
+                || confirm_button
+                    .map(|button| self.pads.pressed.contains(&button))
+                    .unwrap_or(false)
+                || ctx.input(|i| i.pointer.primary_down());
+            if held {
+                let since = *self.uninstall_hold_since.get_or_insert(Instant::now());
+                if since.elapsed() > Duration::from_millis(1200) {
+                    self.uninstall_hold_since = None;
+                    self.execute_uninstall(ctx);
+                }
+                ctx.request_repaint();
+            } else {
+                self.uninstall_hold_since = None;
+            }
+        } else {
+            self.uninstall_hold_since = None;
+        }
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(self.theme.bg))
             .show(ctx, |ui| {
                 self.draw(ui, ctx, dt);
             });
 
+        if self.game_screen.is_some() {
+            self.draw_game_screen(ctx);
+        }
+        if self.profile_picker.is_some() {
+            self.draw_profile_picker(ctx);
+        }
         if self.show_browser_form {
             self.draw_browser_form(ctx);
         }
@@ -458,9 +737,13 @@ impl eframe::App for PlayDeck {
         if self.keyboard.is_some() {
             self.draw_keyboard(ctx);
         }
-        if let Some(dialog) = self.dialog {
+        if self.onboarding.is_some() {
+            self.draw_onboarding(ctx);
+        }
+        if let Some(dialog) = self.dialog.clone() {
             self.draw_dialog(ctx, dialog);
         }
+        self.draw_close_veil(ctx);
         if self.boot_active() {
             self.draw_boot(ctx);
         }
