@@ -21,9 +21,7 @@ pub(super) fn keyboard_navs(
     if pressed.contains(&egui::Key::Escape) {
         navs.push(Nav::Back);
     }
-    if pressed.contains(&egui::Key::F5) && !keyboard_open {
-        navs.push(Nav::Alt);
-    }
+    // F5 — рескан напрямую в update (Alt теперь избранное).
     if !keyboard_open && pressed.contains(&egui::Key::M) {
         navs.push(Nav::Context);
     }
@@ -135,6 +133,62 @@ impl PlayDeck {
     }
 }
 
+/// Действия, которые app синтезирует из edge нажатий геймпада/
+/// клавиатуры поверх backend Nav: детали (Y/I), меню игры
+/// (удержание Confirm/M/двойное нажатие), избранное (RB/F).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectAction {
+    Details,
+    Menu,
+    Favorite,
+}
+
+impl PlayDeck {
+    fn execute_direct(&mut self, action: DirectAction) {
+        match action {
+            DirectAction::Details => {
+                if self.all_games.is_some() {
+                    self.handle_all_games_nav(Nav::Context);
+                } else {
+                    self.open_game_screen();
+                }
+            }
+            DirectAction::Menu => {
+                if self.all_games.is_some() {
+                    // В «Всех играх» меню-кнопка листает фильтр
+                    // источника (Y занята деталями).
+                    self.cycle_all_games_filter();
+                } else {
+                    self.open_context();
+                }
+            }
+            DirectAction::Favorite => {
+                if self.all_games.is_some() {
+                    self.sync_all_games_selection();
+                }
+                self.toggle_favorite_selected();
+            }
+        }
+    }
+
+    /// Контекст, где Y означает детали, а удержание/M — меню.
+    fn game_action_context(&self) -> bool {
+        self.dialog.is_none()
+            && self.onboarding.is_none()
+            && self.keyboard.is_none()
+            && self.context_menu.is_none()
+            && !self.show_browser_form
+            && self.hub.is_none()
+            && self.power_menu.is_none()
+            && self.collection_picker.is_none()
+            && !self.show_settings
+            && self.profile_picker.is_none()
+            && (self.all_games.is_some()
+                || self.game_screen.is_some()
+                || (!self.lib.library().games.is_empty() && self.focus_zone == FocusZone::Library))
+    }
+}
+
 impl eframe::App for PlayDeck {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         sound::set_ambient(false, 0.0);
@@ -143,6 +197,8 @@ impl eframe::App for PlayDeck {
             return;
         }
         self.save_settings_now();
+        // Выход — save_sync: debounce-очередь может не успеть.
+        let _ = self.lib.save_sync();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -345,44 +401,51 @@ impl eframe::App for PlayDeck {
                 }
                 ArtEvent::CoverDecoded { game_id, image } => {
                     if let Some(image) = image {
-                        let tex = ctx.load_texture(&game_id, image, TextureOptions::LINEAR);
-                        self.art.insert_texture(game_id, tex);
+                        self.texture_queue
+                            .push_back(PendingTexture::Cover { game_id, image });
                     }
                 }
                 ArtEvent::BackdropLoaded { game_id, data } => {
-                    let mut frames = Vec::new();
-                    let mut blurred = Vec::new();
-                    let mut brightness = Vec::new();
-                    for (i, frame) in data.frames.into_iter().enumerate() {
-                        frames.push(ctx.load_texture(
-                            format!("bg:{game_id}:{i}"),
-                            frame.image,
-                            TextureOptions::LINEAR,
-                        ));
-                        blurred.push(ctx.load_texture(
-                            format!("bg-blur:{game_id}:{i}"),
-                            frame.blurred,
-                            TextureOptions::LINEAR,
-                        ));
-                        brightness.push(frame.brightness);
+                    // Жанры/категории из appdetails — в библиотеку:
+                    // умные ряды и co-op строятся по ним офлайн.
+                    if !data.genres.is_empty() || !data.categories.is_empty() {
+                        let mut changed = false;
+                        if let Some(game) = self
+                            .lib
+                            .library_mut()
+                            .games
+                            .iter_mut()
+                            .find(|g| g.id == game_id)
+                        {
+                            if !data.genres.is_empty() && game.extra.genres != data.genres {
+                                game.extra.genres = data.genres.clone();
+                                changed = true;
+                            }
+                            if !data.categories.is_empty()
+                                && game.extra.categories != data.categories
+                            {
+                                game.extra.categories = data.categories.clone();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let _ = self.lib.save();
+                            self.rebuild_rows();
+                        }
                     }
-                    let is_shown = self.shown_game.as_deref() == Some(game_id.as_str());
-                    self.art.insert_backdrop(
-                        game_id,
-                        LoadedBackdrop {
-                            frames,
-                            blurred,
-                            brightness,
+                    // Пустой фон не кэшируем (art-сервис его и не
+                    // шлёт, но защита на месте вставки — здесь).
+                    if !data.is_empty() {
+                        self.texture_queue.push_back(PendingTexture::Backdrop {
+                            game_id,
+                            frames: data.frames.into(),
+                            loaded_frames: Vec::new(),
+                            loaded_blurred: Vec::new(),
+                            brightness: Vec::new(),
                             description: data.description,
                             genres: data.genres,
-                        },
-                    );
-                    self.hero_cache = None;
-                    if is_shown {
-                        self.frame_idx = 0;
-                        self.frame_since = Instant::now();
+                        });
                     }
-                    self.evict_pending = true;
                 }
                 ArtEvent::IconReady { game_id, path } => {
                     if let Some(path) = path {
@@ -393,14 +456,165 @@ impl eframe::App for PlayDeck {
                 }
             }
         }
+        // Бюджет загрузки текстур на кадр: пачка готовых обложек
+        // и фонов не роняет кадр; остальное подождёт следующие.
+        {
+            const TEXTURE_BUDGET_PER_FRAME: usize = 4;
+            let mut budget = TEXTURE_BUDGET_PER_FRAME;
+            while budget > 0 {
+                let Some(mut pending) = self.texture_queue.pop_front() else {
+                    break;
+                };
+                match &mut pending {
+                    PendingTexture::Cover { game_id, image } => {
+                        let tex = ctx.load_texture(
+                            game_id.clone(),
+                            std::mem::replace(
+                                image,
+                                egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]),
+                            ),
+                            TextureOptions::LINEAR,
+                        );
+                        self.art.insert_texture(game_id.clone(), tex);
+                        budget -= 1;
+                    }
+                    PendingTexture::Backdrop {
+                        game_id,
+                        frames,
+                        loaded_frames,
+                        loaded_blurred,
+                        brightness,
+                        ..
+                    } => {
+                        // Один кадр фона = 2 загрузки (кадр + блюр).
+                        if let Some(frame) = frames.pop_front() {
+                            let index = loaded_frames.len();
+                            loaded_frames.push(ctx.load_texture(
+                                format!("bg:{game_id}:{index}"),
+                                frame.image,
+                                TextureOptions::LINEAR,
+                            ));
+                            loaded_blurred.push(ctx.load_texture(
+                                format!("bg-blur:{game_id}:{index}"),
+                                frame.blurred,
+                                TextureOptions::LINEAR,
+                            ));
+                            brightness.push(frame.brightness);
+                            budget = budget.saturating_sub(2);
+                        }
+                        if !frames.is_empty() {
+                            self.texture_queue.push_front(pending);
+                            continue;
+                        }
+                        if let PendingTexture::Backdrop {
+                            game_id,
+                            loaded_frames,
+                            loaded_blurred,
+                            brightness,
+                            description,
+                            genres,
+                            ..
+                        } = pending
+                        {
+                            let is_shown = self.shown_game.as_deref() == Some(game_id.as_str());
+                            self.art.insert_backdrop(
+                                game_id,
+                                LoadedBackdrop {
+                                    frames: loaded_frames,
+                                    blurred: loaded_blurred,
+                                    brightness,
+                                    description,
+                                    genres,
+                                },
+                            );
+                            self.hero_cache = None;
+                            if is_shown {
+                                self.frame_idx = 0;
+                                self.frame_since = Instant::now();
+                            }
+                            self.evict_pending = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        // Очистка кэша арта завершилась: применить к библиотеке,
+        // сбросить текстуры/фоны и перекачать арт.
+        if let Some(rx) = &self.cache_clear_rx {
+            if let Ok(report) = rx.try_recv() {
+                self.cache_clear_rx = None;
+                self.cache_epoch_seen = crate::cache::cache_epoch();
+                self.lib.apply_cache_clear();
+                self.art.clear_all_textures();
+                self.texture_queue.clear();
+                self.hero_cache = None;
+                self.cache_size_bytes = crate::cache::art_cache_size();
+                self.queue_missing_covers();
+                self.queue_missing_icons();
+                self.toast(self.tf(
+                    "toast_cache_cleared",
+                    &[(
+                        "size",
+                        &format_size_or_empty(self.lang(), report.freed_bytes),
+                    )],
+                ));
+                crate::log::info(format!(
+                    "кэш арта очищен вручную: единиц {}, освобождено {}",
+                    report.removed_units,
+                    format_size_or_empty(self.lang(), report.freed_bytes)
+                ));
+            }
+        }
+        // Поколение кэша изменилось без нас (LRU-прунинг в фоне):
+        // пути обложек, файлов которых больше нет, сбрасываем,
+        // текстуры отсутствующих файлов не показываем.
+        {
+            let epoch = crate::cache::cache_epoch();
+            if epoch != self.cache_epoch_seen {
+                self.cache_epoch_seen = epoch;
+                let cleared = self.lib.apply_cache_clear();
+                if cleared > 0 {
+                    self.art.clear_all_textures();
+                    self.texture_queue.clear();
+                    self.hero_cache = None;
+                    self.queue_missing_covers();
+                    self.queue_missing_icons();
+                }
+            }
+        }
+        // Ошибки фонового сохранения и само-установки — тостом,
+        // а не только в лог.
+        for error in crate::profiles::take_save_errors() {
+            crate::log::error(format!("сохранение профилей: {error}"));
+            let text = localize_error(self.lang(), &error, "toast_generic_error");
+            self.toast_error(self.tf("toast_save_failed", &[("error", &text)]));
+        }
+        if let Some(message) = install::take_self_install_message() {
+            crate::log::info(format!("само-установка: {message}"));
+            let text = localize_error(self.lang(), &message, "toast_self_install_done");
+            self.toast(text);
+        }
         for (bundle, manual) in self.scan.poll() {
-            self.apply_scan(bundle, manual);
+            match bundle {
+                Some(bundle) => self.apply_scan(bundle, manual),
+                None => self.apply_scan_failure(manual),
+            }
         }
         for (info, manual) in self.updates.poll() {
             match info {
                 Some(info) => {
                     self.offline = false;
                     if info.is_newer {
+                        let title = self.tf("notif_update", &[("v", &info.latest)]);
+                        crate::product::push_notification(
+                            self.lib.library_mut(),
+                            &format!("update:{}", info.latest),
+                            "update",
+                            title,
+                            String::new(),
+                        );
+                        let _ = self.lib.save();
                         self.toast(self.tf(
                             "toast_update_available",
                             &[
@@ -441,7 +655,7 @@ impl eframe::App for PlayDeck {
                 }
                 Err(e) => {
                     crate::log::error(format!("самообновление: {e}"));
-                    self.toast_error(e);
+                    self.toast_backend_error(&e);
                     self.feedback_error();
                 }
             }
@@ -489,18 +703,39 @@ impl eframe::App for PlayDeck {
             self.evict_far_textures();
         }
 
-        // Время игры: локальный процесс и игра из лаунчера.
-        self.poll_detached_watch();
-        if let Some((game_id, child, started)) = &mut self.running {
-            if let Ok(Some(_)) = child.try_wait() {
-                let secs = started.elapsed().as_secs();
-                let game_id = game_id.clone();
-                self.lib.add_playtime(&game_id, secs);
-                self.launch_guard.mark_finished(&game_id);
-                self.hero_cache = None;
-                self.running = None;
-                self.last_input = Instant::now();
+        // Время игры: наблюдатели запущенных игр (несколько
+        // одновременно, время — профилю запустившего).
+        self.poll_watchers();
+        self.poll_store();
+        self.poll_remote(ctx);
+        // Родительский лимит сессии: предупреждение за 5 минут,
+        // затем запуск игр закрыт до PIN (launch_selected).
+        {
+            let session_secs = self.session_started.elapsed().as_secs();
+            if crate::product::session_limit_warning(self.lib.settings(), session_secs)
+                && !self.session_warned
+            {
+                self.session_warned = true;
+                self.toast(self.t("session_limit_warn"));
             }
+            if crate::product::session_limit_reached(self.lib.settings(), session_secs)
+                && !self.session_blocked_notified
+            {
+                self.session_blocked_notified = true;
+                self.toast_error(self.t("session_limit_reached"));
+            }
+        }
+        // Режим покоя при простое (не во время игры и не на буте).
+        if !self.screensaver_active
+            && self.lib.settings().screensaver_minutes > 0
+            && !self.boot_active()
+            && !self.any_game_running()
+            && self.dialog.is_none()
+            && self.last_input.elapsed().as_secs()
+                >= self.lib.settings().screensaver_minutes as u64 * 60
+        {
+            self.screensaver_active = true;
+            self.screensaver_since = Some(Instant::now());
         }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -547,6 +782,86 @@ impl eframe::App for PlayDeck {
             self.last_pad_nav = Instant::now();
             self.last_input = Instant::now();
             self.last_input_kind = InputKind::Pad;
+        }
+        // --- Confirm по нажатию, Y — детали, RB — избранное.
+        // Backend эмитит Confirm при отпускании, а удержание
+        // 0.55 с — Nav::Context. App синтезирует Confirm по
+        // edge нажатия (без задержки подтверждения), backend-
+        // Confirm при отпускании подавляет (удержание не
+        // дублирует действие), а Context от удержания трактует
+        // как меню игры. Y-edge подавляет свой backend-Context
+        // и становится деталями.
+        let mut direct_actions: Vec<DirectAction> = Vec::new();
+        {
+            let pressed_now = self.pads.pressed.clone();
+            let confirm_button = bound_button(self.lib.settings(), "confirm");
+            let context_button = bound_button(self.lib.settings(), "context");
+            let edge = |button: Option<Button>| {
+                button
+                    .map(|b| pressed_now.contains(&b) && !self.prev_pad_pressed.contains(&b))
+                    .unwrap_or(false)
+            };
+            let confirm_edge = edge(confirm_button);
+            let context_edge = edge(context_button);
+            let rb_edge = pressed_now.contains(&Button::RightTrigger)
+                && !self.prev_pad_pressed.contains(&Button::RightTrigger);
+            self.prev_pad_pressed = pressed_now;
+            if confirm_edge || context_edge || rb_edge {
+                self.last_pad_nav = Instant::now();
+                self.last_input = Instant::now();
+                self.last_input_kind = InputKind::Pad;
+            }
+            let hold_mode = self.lib.settings().hold_mode.clone();
+            let mut transformed = Vec::with_capacity(navs.len() + 1);
+            for nav in navs.into_iter() {
+                match nav {
+                    // Backend-Confirm при отпускании: действие уже
+                    // выполнено по нажатию, дубль не нужен.
+                    Nav::Confirm => {}
+                    // Context от Y: детали синтезируем ниже.
+                    Nav::Context if context_edge => {}
+                    // Context от удержания Confirm: меню игры,
+                    // если режим удержаний включён.
+                    Nav::Context => {
+                        if hold_mode == "hold" && self.game_action_context() {
+                            direct_actions.push(DirectAction::Menu);
+                        } else if hold_mode == "hold" {
+                            transformed.push(Nav::Context);
+                        }
+                        // double/confirm: удержание меню не открывает.
+                    }
+                    other => transformed.push(other),
+                }
+            }
+            navs = transformed;
+            if confirm_edge {
+                let double_press = hold_mode == "double"
+                    && self.game_action_context()
+                    && self
+                        .last_confirm_press
+                        .map(|at| at.elapsed() < Duration::from_millis(450))
+                        .unwrap_or(false);
+                if double_press {
+                    // Второе нажатие — меню вместо повторного Confirm.
+                    self.last_confirm_press = None;
+                    direct_actions.push(DirectAction::Menu);
+                } else {
+                    self.last_confirm_press = Some(Instant::now());
+                    navs.insert(0, Nav::Confirm);
+                }
+            }
+            if context_edge {
+                if self.game_action_context() && self.game_screen.is_none() {
+                    direct_actions.push(DirectAction::Details);
+                } else {
+                    // Клавиатура (пробел), профили (переименование),
+                    // экран игры (меню), контекстное меню (закрыть).
+                    navs.push(Nav::Context);
+                }
+            }
+            if rb_edge && self.game_action_context() {
+                direct_actions.push(DirectAction::Favorite);
+            }
         }
 
         // Переназначение: захватываем нажатую кнопку (кроме B/○ —
@@ -640,6 +955,26 @@ impl eframe::App for PlayDeck {
             let shift = ctx.input(|i| i.modifiers.shift);
             self.switch_settings_section(if shift { -1 } else { 1 });
         }
+        // Клавиатурные эквиваленты: I — детали, F — избранное,
+        // F5 — рескан, M — меню (в «Всех играх» — фильтр).
+        if self.keyboard.is_none() && !self.show_browser_form {
+            if pressed.contains(&egui::Key::I)
+                && self.game_action_context()
+                && self.game_screen.is_none()
+            {
+                direct_actions.push(DirectAction::Details);
+            }
+            if pressed.contains(&egui::Key::F) && self.game_action_context() {
+                direct_actions.push(DirectAction::Favorite);
+            }
+            if pressed.contains(&egui::Key::F5) && self.dialog.is_none() {
+                self.queue_scan(true);
+            }
+            if pressed.contains(&egui::Key::M) && self.game_action_context() {
+                key_navs.retain(|nav| *nav != Nav::Context);
+                direct_actions.push(DirectAction::Menu);
+            }
+        }
         // Физическая клавиатура тоже печатает в поиск/переименование.
         if self.keyboard.is_some() {
             let typed: String = ctx.input(|i| {
@@ -652,6 +987,15 @@ impl eframe::App for PlayDeck {
                     .collect()
             });
             if !typed.is_empty() {
+                // Раскладка следующего поиска — по скрипту ввода.
+                if typed
+                    .chars()
+                    .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+                {
+                    self.last_search_layout_ru = Some(true);
+                } else if typed.chars().any(|c| c.is_ascii_alphabetic()) {
+                    self.last_search_layout_ru = Some(false);
+                }
                 if let Some(kb) = &mut self.keyboard {
                     for ch in typed.chars().filter(|c| !c.is_control()) {
                         kb.buffer.push(ch);
@@ -661,6 +1005,18 @@ impl eframe::App for PlayDeck {
             }
         }
 
+        // Режим покоя выходит любой кнопкой, и это нажатие не
+        // должно заодно запустить игру / открыть диалог.
+        if self.screensaver_active
+            && (!navs.is_empty() || !pressed.is_empty() || ctx.input(|i| i.pointer.any_click()))
+        {
+            self.screensaver_active = false;
+            self.screensaver_since = None;
+            self.last_input = Instant::now();
+            navs.clear();
+            key_navs.clear();
+            direct_actions.clear();
+        }
         // Анимация запуска пропускается любой кнопкой, и это нажатие
         // не должно заодно запустить игру / открыть диалог.
         if self.boot_active()
@@ -669,6 +1025,7 @@ impl eframe::App for PlayDeck {
             self.boot_done = true;
             navs.clear();
             key_navs.clear();
+            direct_actions.clear();
         } else {
             if pressed.contains(&egui::Key::F11) && self.dialog.is_none() {
                 self.toggle_fullscreen(ctx);
@@ -687,12 +1044,18 @@ impl eframe::App for PlayDeck {
             for nav in navs.into_iter().chain(key_navs) {
                 self.handle_nav(nav, ctx);
             }
+            for action in direct_actions {
+                self.execute_direct(action);
+            }
         }
 
         // Удержание подтверждения полного удаления: Enter или
         // кнопка confirm геймпада удерживается 1.2 с на кнопке
         // «Удалить всё» (по умолчанию фокус на «Отмена»).
-        if matches!(self.dialog, Some(Dialog::Uninstall)) && self.dialog_yes {
+        if matches!(self.dialog, Some(Dialog::Uninstall))
+            && self.dialog_yes
+            && self.lib.settings().hold_mode == "hold"
+        {
             let confirm_button = bound_button(self.lib.settings(), "confirm");
             let held = ctx.input(|i| i.key_down(egui::Key::Enter))
                 || confirm_button
@@ -713,12 +1076,36 @@ impl eframe::App for PlayDeck {
             self.uninstall_hold_since = None;
         }
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(self.theme.bg))
-            .show(ctx, |ui| {
-                self.draw(ui, ctx, dt);
-            });
+        // Сцену библиотеки не рисуем под непрозрачными оверлеями:
+        // у них свой фон (градиент/блюр), а ряды под ними — лишняя
+        // работа кадра. Контекстное меню и форма — полупрозрачные,
+        // сцена под ними нужна.
+        let opaque_overlay = self.hub.is_some()
+            || self.game_screen.is_some()
+            || self.all_games.is_some()
+            || self.profile_picker.is_some()
+            || self.show_settings
+            || self.keyboard.is_some()
+            || self.onboarding.is_some()
+            || self.boot_active();
+        if !opaque_overlay {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(self.theme.bg))
+                .show(ctx, |ui| {
+                    self.draw(ui, ctx, dt);
+                });
+        } else {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(self.theme.bg))
+                .show(ctx, |_ui| {});
+        }
 
+        if self.hub.is_some() {
+            self.draw_hub(ctx);
+        }
+        if self.all_games.is_some() && self.game_screen.is_none() && self.hub.is_none() {
+            self.draw_all_games(ctx, dt);
+        }
         if self.game_screen.is_some() {
             self.draw_game_screen(ctx);
         }
@@ -733,6 +1120,12 @@ impl eframe::App for PlayDeck {
         }
         if self.context_menu.is_some() {
             self.draw_context_menu(ctx);
+        }
+        if self.collection_picker.is_some() {
+            self.draw_collection_picker(ctx);
+        }
+        if self.power_menu.is_some() {
+            self.draw_power_menu(ctx);
         }
         if self.keyboard.is_some() {
             self.draw_keyboard(ctx);
@@ -751,6 +1144,9 @@ impl eframe::App for PlayDeck {
         }
         if let Some(dialog) = self.dialog.clone() {
             self.draw_dialog(ctx, dialog);
+        }
+        if self.screensaver_active {
+            self.draw_screensaver(ctx);
         }
         self.draw_close_veil(ctx);
         if self.boot_active() {
