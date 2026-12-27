@@ -2,9 +2,8 @@
 //! store screenshots, downloaded in the background and cached on disk
 //! under the config dir (`backdrops/<appid>/`).
 
-use crate::images::{decode_downscaled, BACKDROP_MAX};
+use crate::images::{decode_backdrop_frame, ProcessedFrame};
 use crate::model::Library;
-use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -26,7 +25,7 @@ pub const ART_VERSION: u32 = 2;
 /// сделаны в фоновом потоке, UI-поток только создаёт текстуры.
 #[derive(Default)]
 pub struct BackdropData {
-    pub frames: Vec<ColorImage>,
+    pub frames: Vec<ProcessedFrame>,
     pub description: Option<String>,
     pub genres: Vec<String>,
 }
@@ -105,6 +104,12 @@ fn strip_html(s: &str) -> String {
         .to_string()
 }
 
+/// Жанры игры из локального кэша арта (без сети): для статистики
+/// профиля. Пустой вектор, если арт этой игры ещё не загружался.
+pub fn cached_genres(appid: u32) -> Vec<String> {
+    load_meta(appid).map(|meta| meta.genres).unwrap_or_default()
+}
+
 fn load_meta(appid: u32) -> Option<BackdropMeta> {
     let text = std::fs::read_to_string(cache_dir(appid).join("meta.json")).ok()?;
     serde_json::from_str(&text).ok()
@@ -117,7 +122,7 @@ fn data_from_meta(appid: u32, meta: &BackdropMeta) -> BackdropData {
         frames: meta
             .frames
             .iter()
-            .filter_map(|name| decode_downscaled(&dir.join(name), BACKDROP_MAX.0, BACKDROP_MAX.1))
+            .filter_map(|name| decode_backdrop_frame(&dir.join(name)))
             .collect(),
         description: meta.description.clone(),
         genres: meta.genres.clone(),
