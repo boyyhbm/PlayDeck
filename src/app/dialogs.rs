@@ -1,52 +1,121 @@
 use super::*;
 
 impl PlayDeck {
-    /// Диалог подтверждения (питание / удаление) как на приставке:
-    /// Да/Нет, навигация геймпадом и клавиатурой, по умолчанию «Нет».
+    /// Диалог подтверждения как на приставке: по умолчанию
+    /// «Нет»/«Отмена», навигация геймпадом, клавиатурой и мышью.
+    /// Полное удаление — отдельный диалог с планом и удержанием.
     pub(super) fn draw_dialog(&mut self, ctx: &egui::Context, dialog: Dialog) {
+        if dialog == Dialog::Uninstall {
+            self.draw_uninstall_dialog(ctx);
+            return;
+        }
         let screen = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("dialog"),
         ));
-        painter.rect_filled(screen, CornerRadius::ZERO, alpha(Color32::BLACK, 178));
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Dialog, 185);
 
-        let lang = self.lang();
-        let (title, subtitle) = match dialog {
+        let (title, subtitle) = match &dialog {
             Dialog::Power => (
-                tr(lang, "power_title").to_string(),
-                tr(lang, "power_subtitle").to_string(),
+                self.t("power_title").to_string(),
+                self.t("power_subtitle").to_string(),
             ),
-            Dialog::Remove => {
-                let game = self.library.games.get(self.selected);
-                let title = game
-                    .map(|g| match lang {
-                        Lang::Ru => format!("Убрать «{}»?", g.title),
-                        Lang::En => format!("Remove \u{201c}{}\u{201d}?", g.title),
+            Dialog::LaunchConfirm { game_id, reason } => {
+                let game = self.lib.library().games.iter().find(|g| &g.id == game_id);
+                let (name, target) = game
+                    .map(|g| {
+                        (
+                            g.title.clone(),
+                            g.target
+                                .clone()
+                                .or_else(|| g.launch_uri.clone())
+                                .unwrap_or_default(),
+                        )
                     })
-                    .unwrap_or_else(|| match lang {
-                        Lang::Ru => "Убрать игру?".into(),
-                        Lang::En => "Remove game?".into(),
-                    });
+                    .unwrap_or_default();
+                let (title_key, sub_key) = match reason {
+                    LaunchConfirmReason::FirstLaunch => {
+                        ("dlg_launch_first", "dlg_launch_first_sub")
+                    }
+                    LaunchConfirmReason::TempFolder => ("dlg_launch_temp", "dlg_launch_temp_sub"),
+                };
+                (
+                    self.tf(title_key, &[("name", &name)]),
+                    self.tf(sub_key, &[("target", &target)]),
+                )
+            }
+            Dialog::SelfUpdate => {
+                let info = self.updates.info().cloned();
+                let (version, hash_note, has_exe) = match &info {
+                    Some(info) => (
+                        info.latest.clone(),
+                        info.hash_will_be_verified(),
+                        info.exe_asset().is_some(),
+                    ),
+                    None => (String::new(), false, false),
+                };
+                (
+                    self.tf("dlg_update_title", &[("v", &version)]),
+                    self.t(if !has_exe {
+                        "dlg_update_no_exe"
+                    } else if hash_note {
+                        "dlg_update_hash"
+                    } else {
+                        "dlg_update_no_hash"
+                    })
+                    .to_string(),
+                )
+            }
+            Dialog::RestartUpdate => {
+                let version = match self.updates.self_update_state() {
+                    SelfUpdateState::Installed { version, .. } => version,
+                    _ => String::new(),
+                };
+                (
+                    self.tf("dlg_restart_title", &[("v", &version)]),
+                    self.t("dlg_restart_sub").to_string(),
+                )
+            }
+            Dialog::Remove => {
+                let game = self.lib.library().games.get(self.selected);
+                let title = game
+                    .map(|g| self.tf("dlg_remove_title", &[("name", &g.title)]))
+                    .unwrap_or_else(|| self.t("dlg_remove_game").to_string());
                 let subtitle = match game.map(|g| g.source.is_imported()) {
-                    Some(true) => match lang {
-                        Lang::Ru => "Игра скроется из PlayDeck и не вернётся при обновлении источника. Вернуть можно в настройках".to_string(),
-                        Lang::En => "The game will be hidden and won't come back on refresh. You can restore it in Settings".to_string(),
-                    },
-                    _ => match lang {
-                        Lang::Ru => "Игра будет удалена из библиотеки PlayDeck".to_string(),
-                        Lang::En => "The game will be removed from your PlayDeck library".to_string(),
-                    },
+                    Some(true) => self.t("dlg_remove_imported").to_string(),
+                    _ => self.t("dlg_remove_local").to_string(),
                 };
                 (title, subtitle)
             }
+            Dialog::ProfileDelete(id) => {
+                let name = self
+                    .lib
+                    .profiles()
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                (
+                    self.tf("profile_delete_title", &[("name", &name)]),
+                    self.t("profile_delete_sub").to_string(),
+                )
+            }
+            Dialog::Uninstall => unreachable!("отдельный диалог выше"),
         };
 
-        let card = Rect::from_center_size(
-            screen.center(),
-            Vec2::new(
-                640.0_f32.min(screen.width() - 48.0),
-                380.0_f32.min(screen.height() - 48.0),
+        let card_h: f32 = match dialog {
+            Dialog::Power | Dialog::Remove => 380.0,
+            _ => 440.0,
+        };
+        let card = self.transition_rect(
+            ScreenKind::Dialog,
+            Rect::from_center_size(
+                screen.center(),
+                Vec2::new(
+                    680.0_f32.min(screen.width() - 48.0),
+                    card_h.min(screen.height() - 48.0),
+                ),
             ),
         );
         painter.rect_filled(
@@ -54,23 +123,23 @@ impl PlayDeck {
             CornerRadius::same(28),
             alpha(Color32::BLACK, 150),
         );
-        painter.rect_filled(card, CornerRadius::same(28), Color32::from_rgb(15, 19, 31));
+        painter.rect_filled(card, CornerRadius::same(28), self.theme.surface);
         painter.rect_stroke(
             card,
             CornerRadius::same(28),
-            Stroke::new(1.0_f32, alpha(INK, 52)),
+            Stroke::new(1.0_f32, alpha(self.theme.ink, 44)),
             egui::StrokeKind::Inside,
         );
 
         if dialog == Dialog::Power {
             let center = Pos2::new(card.center().x, card.top() + 78.0);
-            painter.circle_filled(center, 38.0, alpha(Color32::from_rgb(226, 54, 54), 36));
+            painter.circle_filled(center, 38.0, alpha(self.theme.danger, 36));
             painter.circle_stroke(
                 center,
                 38.0,
-                Stroke::new(1.5_f32, alpha(Color32::from_rgb(255, 110, 110), 160)),
+                Stroke::new(1.5_f32, alpha(self.theme.danger, 170)),
             );
-            draw_power_glyph(&painter, center, 17.0, Color32::from_rgb(255, 130, 130));
+            draw_power_glyph(&painter, center, 17.0, self.theme.danger);
         }
         painter.text(
             Pos2::new(
@@ -78,13 +147,22 @@ impl PlayDeck {
                 card.top() + if dialog == Dialog::Power { 152.0 } else { 84.0 },
             ),
             Align2::CENTER_CENTER,
-            &title,
-            extrabold(32.0),
-            INK,
+            ellipsize(
+                &painter,
+                &title,
+                extrabold(type_scale::HEADING + 4.0),
+                self.theme.ink,
+                card.width() - 80.0,
+            ),
+            extrabold(type_scale::HEADING + 4.0),
+            self.theme.ink,
         );
-        // Подзаголовок с переносом по ширине карточки.
-        let galley = painter.layout(subtitle, font(16.5), MUTED, card.width() - 110.0);
-        let galley_h = galley.size().y;
+        let galley = painter.layout(
+            subtitle,
+            font(type_scale::BODY_SMALL + 1.0),
+            self.theme.muted,
+            card.width() - 110.0,
+        );
         painter.galley(
             Pos2::new(
                 card.center().x - galley.size().x / 2.0,
@@ -96,74 +174,10 @@ impl PlayDeck {
                     },
             ),
             galley,
-            MUTED,
+            self.theme.muted,
         );
-        let _ = galley_h;
 
-        // Кнопки Да / Нет.
-        let btn_y = card.bottom() - 86.0;
-        for (yes, label, cx) in [
-            (true, self.t("yes"), card.center().x - 128.0),
-            (false, self.t("no"), card.center().x + 128.0),
-        ] {
-            let btn = Rect::from_center_size(Pos2::new(cx, btn_y), Vec2::new(220.0, 60.0));
-            let focused = self.dialog_yes == yes;
-            // Мышь: ховер двигает фокус, клик подтверждает выбор.
-            let (hovered, clicked) = ctx.input(|i| {
-                let hovered = i
-                    .pointer
-                    .latest_pos()
-                    .map(|pos| btn.contains(pos))
-                    .unwrap_or(false);
-                (hovered, hovered && i.pointer.primary_clicked())
-            });
-            if hovered && self.mouse_moved {
-                self.dialog_yes = yes;
-            }
-            if focused {
-                painter.rect_stroke(
-                    btn.expand(3.5),
-                    CornerRadius::same(33),
-                    Stroke::new(2.5_f32, INK),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            painter.rect_filled(
-                btn,
-                CornerRadius::same(30),
-                if focused {
-                    Color32::WHITE
-                } else {
-                    alpha(INK, 30)
-                },
-            );
-            painter.text(
-                btn.center() + Vec2::new(-14.0, 0.0),
-                Align2::CENTER_CENTER,
-                label,
-                semibold(19.0),
-                if focused {
-                    Color32::from_rgb(8, 11, 18)
-                } else {
-                    INK
-                },
-            );
-            if focused {
-                draw_button_badge_styled(
-                    &painter,
-                    Pos2::new(btn.right() - 38.0, btn.center().y),
-                    14.0,
-                    self.pads.kind,
-                    bound_button(&self.settings, "confirm"),
-                    "Enter",
-                    true,
-                );
-            }
-            if clicked {
-                self.dialog_yes = yes;
-                self.handle_nav(Nav::Confirm, ctx);
-            }
-        }
+        self.draw_dialog_buttons(ctx, &painter, card, self.t("yes"), self.t("no"));
 
         // Подсказка внизу карточки.
         let hint_y = card.bottom() - 32.0;
@@ -172,23 +186,226 @@ impl PlayDeck {
             Pos2::new(card.center().x - 118.0, hint_y),
             11.0,
             self.pads.kind,
-            bound_button(&self.settings, "back"),
+            bound_button(self.lib.settings(), "back"),
             "Esc",
+            self.theme,
         );
         painter.text(
             Pos2::new(card.center().x - 98.0, hint_y),
             Align2::LEFT_CENTER,
             self.t("cancel_hint"),
-            font(14.0),
-            MUTED,
+            font(type_scale::CAPTION),
+            self.theme.muted,
         );
+    }
+
+    /// Кнопки Да/Нет (или Удалить/Отмена): фокус, мышь, бейдж.
+    fn draw_dialog_buttons(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        card: Rect,
+        yes_label: &str,
+        no_label: &str,
+    ) {
+        let btn_y = card.bottom() - 86.0;
+        for (yes, label, cx) in [
+            (true, yes_label, card.center().x - 140.0),
+            (false, no_label, card.center().x + 140.0),
+        ] {
+            let btn = Rect::from_center_size(Pos2::new(cx, btn_y), Vec2::new(244.0, 60.0));
+            let focused = self.dialog_yes == yes;
+            let (hovered, clicked) = ctx.input(|i| {
+                let hovered = i
+                    .pointer
+                    .latest_pos()
+                    .map(|pos| btn.contains(pos))
+                    .unwrap_or(false);
+                (hovered, hovered && i.pointer.primary_clicked())
+            });
+            if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+                self.dialog_yes = yes;
+            }
+            if focused {
+                painter.rect_stroke(
+                    btn.expand(3.5),
+                    CornerRadius::same(33),
+                    Stroke::new(2.5_f32, self.theme.accent),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            painter.rect_filled(
+                btn,
+                CornerRadius::same(30),
+                if focused {
+                    self.theme.focus_fill
+                } else {
+                    alpha(self.theme.ink, 26)
+                },
+            );
+            painter.text(
+                btn.center() + Vec2::new(-14.0, 0.0),
+                Align2::CENTER_CENTER,
+                label,
+                semibold(19.0),
+                if focused {
+                    self.theme.on_focus
+                } else {
+                    self.theme.ink
+                },
+            );
+            if focused {
+                draw_button_badge_styled(
+                    painter,
+                    Pos2::new(btn.right() - 38.0, btn.center().y),
+                    14.0,
+                    self.pads.kind,
+                    bound_button(self.lib.settings(), "confirm"),
+                    "Enter",
+                    true,
+                    self.theme,
+                );
+            }
+            if clicked {
+                self.dialog_yes = yes;
+                self.handle_nav(Nav::Confirm, ctx);
+            }
+        }
+    }
+
+    /// Полное удаление: явный список удаляемого из плана, по
+    /// умолчанию «Отмена», подтверждение удержанием 1.2 с с
+    /// прогрессом — случайное нажатие ничего не удаляет.
+    fn draw_uninstall_dialog(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("uninstall_dialog"),
+        ));
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Dialog, 200);
+        let items: Vec<String> = self
+            .uninstall_plan
+            .as_ref()
+            .map(|plan| {
+                plan.items
+                    .iter()
+                    .map(|item| {
+                        let key = match item.kind {
+                            crate::uninstall::PlanKind::DataDir => "uninstall_data",
+                            crate::uninstall::PlanKind::InstallDir => "uninstall_install",
+                            crate::uninstall::PlanKind::InstallerDir => "uninstall_installer",
+                            crate::uninstall::PlanKind::Shortcut => "uninstall_shortcut",
+                            crate::uninstall::PlanKind::AutostartFile => "uninstall_autostart",
+                            crate::uninstall::PlanKind::Registry => "uninstall_registry",
+                            crate::uninstall::PlanKind::CurrentExe => "uninstall_exe",
+                        };
+                        self.tf(key, &[("path", &item.target)])
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let card_h = (430.0 + items.len() as f32 * 30.0).min(screen.height() - 48.0);
+        let card = self.transition_rect(
+            ScreenKind::Dialog,
+            Rect::from_center_size(
+                screen.center(),
+                Vec2::new(860.0_f32.min(screen.width() - 48.0), card_h),
+            ),
+        );
+        painter.rect_filled(
+            card.translate(Vec2::new(0.0, 14.0)),
+            CornerRadius::same(28),
+            alpha(Color32::BLACK, 160),
+        );
+        painter.rect_filled(card, CornerRadius::same(28), self.theme.surface);
+        painter.rect_stroke(
+            card,
+            CornerRadius::same(28),
+            Stroke::new(1.5_f32, alpha(self.theme.danger, 160)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            Pos2::new(card.center().x, card.top() + 56.0),
+            Align2::CENTER_CENTER,
+            self.t("uninstall_title"),
+            extrabold(type_scale::HEADING + 4.0),
+            self.theme.danger,
+        );
+        painter.text(
+            Pos2::new(card.left() + 44.0, card.top() + 104.0),
+            Align2::LEFT_CENTER,
+            self.t("uninstall_intro"),
+            semibold(type_scale::BODY),
+            self.theme.ink,
+        );
+        let mut y = card.top() + 140.0;
+        for item in &items {
+            painter.circle_filled(Pos2::new(card.left() + 54.0, y), 3.5, self.theme.danger);
+            painter.text(
+                Pos2::new(card.left() + 70.0, y),
+                Align2::LEFT_CENTER,
+                ellipsize(
+                    &painter,
+                    item,
+                    font(type_scale::BODY_SMALL),
+                    self.theme.muted,
+                    card.width() - 114.0,
+                ),
+                font(type_scale::BODY_SMALL),
+                self.theme.muted,
+            );
+            y += 30.0;
+        }
+        let note = painter.layout(
+            self.t("uninstall_deferred").to_string(),
+            font(type_scale::CAPTION + 1.0),
+            self.theme.muted,
+            card.width() - 88.0,
+        );
+        painter.galley(
+            Pos2::new(card.left() + 44.0, y + 8.0),
+            note,
+            self.theme.muted,
+        );
+
+        // Кнопки: «Удалить всё» слева, «Отмена» справа и по умолчанию.
+        self.draw_dialog_buttons(
+            ctx,
+            &painter,
+            card,
+            self.t("uninstall_confirm"),
+            self.t("form_cancel"),
+        );
+        // Прогресс удержания под кнопкой удаления.
+        if self.dialog_yes {
+            let held = self
+                .uninstall_hold_since
+                .map(|since| (since.elapsed().as_secs_f32() / 1.2).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let bar = Rect::from_center_size(
+                Pos2::new(card.center().x - 140.0, card.bottom() - 44.0),
+                Vec2::new(244.0, 8.0),
+            );
+            painter.rect_filled(bar, CornerRadius::same(4), alpha(self.theme.ink, 36));
+            painter.rect_filled(
+                Rect::from_min_size(bar.min, Vec2::new(bar.width() * held, 8.0)),
+                CornerRadius::same(4),
+                self.theme.danger,
+            );
+            painter.text(
+                Pos2::new(card.center().x + 140.0, card.bottom() - 44.0),
+                Align2::CENTER_CENTER,
+                self.t("uninstall_hold"),
+                font(type_scale::CAPTION),
+                self.theme.muted,
+            );
+        }
     }
 }
 
 /// Значок питания: дуга с разрывом сверху и вертикальная черта.
 pub(super) fn draw_power_glyph(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
     let stroke = Stroke::new((radius * 0.22).max(2.0), color);
-    // Дуга от -50° до 230° (разрыв сверху).
     let steps = 28;
     let mut prev: Option<Pos2> = None;
     for i in 0..=steps {
