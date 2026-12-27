@@ -3,4 +3,5 @@
 .DS_Store
 assets/fonts/Onest-*.ttf
 docs/*.png
+!docs/favicon.png
 assets/icon.ico
