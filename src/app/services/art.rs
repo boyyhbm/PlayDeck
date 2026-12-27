@@ -16,11 +16,12 @@ use crate::model::Library;
 #[cfg(windows)]
 use crate::model::Source;
 use crate::steam;
-use crate::tasks::{CancellationToken, Priority, TaskFailure, TaskKind, TaskPool};
+use crate::tasks::{Priority, TaskFailure, TaskKind, TaskPool};
 use eframe::egui::{self, TextureHandle};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 /// Загруженный фон одной игры: кадры-текстуры + описание и жанры.
 pub(crate) struct LoadedBackdrop {
@@ -31,6 +32,48 @@ pub(crate) struct LoadedBackdrop {
     pub brightness: Vec<f32>,
     pub description: Option<String>,
     pub genres: Vec<String>,
+}
+
+/// Pending-набор с токенами: completion-колбэк задачи снимает
+/// только свою запись. Без токена старый колбэк (отмена +
+/// повторная постановка той же игры) снёс бы pending новой
+/// задачи, и UI решил бы, что арт уже не грузится.
+type PendingSet = Arc<Mutex<HashMap<String, u64>>>;
+
+fn pending_contains(set: &PendingSet, game_id: &str) -> bool {
+    set.lock().map(|m| m.contains_key(game_id)).unwrap_or(false)
+}
+
+fn pending_insert(set: &PendingSet, game_id: &str, token: u64) {
+    if let Ok(mut map) = set.lock() {
+        map.insert(game_id.to_string(), token);
+    }
+}
+
+fn pending_remove_token(set: &PendingSet, game_id: &str, token: u64) {
+    if let Ok(mut map) = set.lock() {
+        if map.get(game_id) == Some(&token) {
+            map.remove(game_id);
+        }
+    }
+}
+
+fn pending_ids(set: &PendingSet) -> Vec<String> {
+    set.lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn pending_remove(set: &PendingSet, game_id: &str) {
+    if let Ok(mut map) = set.lock() {
+        map.remove(game_id);
+    }
+}
+
+fn pending_clear(set: &PendingSet) {
+    if let Ok(mut map) = set.lock() {
+        map.clear();
+    }
 }
 
 /// Результат фоновой арт-задачи для приложения.
@@ -60,10 +103,13 @@ pub(crate) struct ArtService {
     backdrops: HashMap<String, LoadedBackdrop>,
     decode_failed: HashSet<String>,
     /// Игры, для которых задача уже в очереди/работе (по видам).
-    download_pending: HashSet<String>,
-    decode_pending: HashSet<String>,
-    backdrop_pending: HashSet<String>,
-    icon_pending: HashSet<String>,
+    /// Сбрасываются в completion-колбэках пула (паника/отмена/
+    /// shutdown тоже), а не по событиям poll.
+    download_pending: PendingSet,
+    decode_pending: PendingSet,
+    backdrop_pending: PendingSet,
+    icon_pending: PendingSet,
+    next_pending_token: u64,
     generation: u64,
     tx: Sender<(u64, ArtEvent)>,
     rx: Receiver<(u64, ArtEvent)>,
@@ -76,10 +122,11 @@ impl ArtService {
             textures: HashMap::new(),
             backdrops: HashMap::new(),
             decode_failed: HashSet::new(),
-            download_pending: HashSet::new(),
-            decode_pending: HashSet::new(),
-            backdrop_pending: HashSet::new(),
-            icon_pending: HashSet::new(),
+            download_pending: Arc::new(Mutex::new(HashMap::new())),
+            decode_pending: Arc::new(Mutex::new(HashMap::new())),
+            backdrop_pending: Arc::new(Mutex::new(HashMap::new())),
+            icon_pending: Arc::new(Mutex::new(HashMap::new())),
+            next_pending_token: 1,
             generation: 0,
             tx,
             rx,
@@ -117,7 +164,22 @@ impl ArtService {
     /// Обложка ещё скачивается/декодируется — карточка показывает
     /// скелетон, а не заглушку «нет обложки».
     pub(crate) fn is_cover_pending(&self, game_id: &str) -> bool {
-        self.download_pending.contains(game_id) || self.decode_pending.contains(game_id)
+        pending_contains(&self.download_pending, game_id)
+            || pending_contains(&self.decode_pending, game_id)
+    }
+
+    /// Полный сброс текстур/фонов (очистка кэша арта): файлы
+    /// удалены с диска, держать их в VRAM и показывать нельзя.
+    pub(crate) fn clear_all_textures(&mut self) {
+        self.textures.clear();
+        self.backdrops.clear();
+        self.decode_failed.clear();
+    }
+
+    fn fresh_token(&mut self) -> u64 {
+        let token = self.next_pending_token;
+        self.next_pending_token = self.next_pending_token.wrapping_add(1).max(1);
+        token
     }
 
     pub(crate) fn clear_decode_failed(&mut self, game_id: &str) {
@@ -137,14 +199,17 @@ impl ArtService {
             return Some(tex);
         }
         let cover = cover?;
-        if self.decode_pending.contains(game_id) || self.decode_failed.contains(game_id) {
+        if pending_contains(&self.decode_pending, game_id) || self.decode_failed.contains(game_id) {
             return None;
         }
         let tx = self.tx.clone();
         let generation = self.generation;
         let id = game_id.to_string();
+        let done_id = id.clone();
         let path = cover.clone();
-        let submitted = tasks.submit(
+        let pending = self.decode_pending.clone();
+        let token_id = self.fresh_token();
+        let submitted = tasks.submit_with_completion(
             TaskKind::CoverDecode,
             Priority::High,
             Some(format!("cover-decode:{id}")),
@@ -161,9 +226,10 @@ impl ArtService {
                     Ok(())
                 }
             },
+            move |_outcome| pending_remove_token(&pending, &done_id, token_id),
         );
         if submitted {
-            self.decode_pending.insert(game_id.to_string());
+            pending_insert(&self.decode_pending, game_id, token_id);
         }
         None
     }
@@ -183,7 +249,7 @@ impl ArtService {
                 continue;
             }
             let Some(appid) = game.appid else { continue };
-            if self.download_pending.contains(&game.id) {
+            if pending_contains(&self.download_pending, &game.id) {
                 continue;
             }
             let priority = if priority_game == Some(game.id.as_str()) {
@@ -194,28 +260,48 @@ impl ArtService {
             let tx = self.tx.clone();
             let generation = self.generation;
             let id = game.id.clone();
-            let submitted = tasks.submit(
+            let done_id = id.clone();
+            let pending = self.download_pending.clone();
+            let token_id = self.fresh_token();
+            let submitted = tasks.submit_with_completion(
                 TaskKind::CoverDownload,
                 priority,
                 Some(format!("cover-dl:{id}")),
                 move |token| {
-                    let result = download_cover(appid, token);
-                    let (path, failure) = match result {
-                        Ok(path) => (Some(path), None),
-                        Err(failure) => (None, Some(failure)),
-                    };
-                    if !matches!(failure, Some(TaskFailure::Cancelled)) {
-                        let _ =
-                            tx.send((generation, ArtEvent::CoverDownloaded { game_id: id, path }));
-                    }
-                    match failure {
-                        None => Ok(()),
-                        Some(failure) => Err(failure),
+                    // Скачивание — backend steam::download_cover
+                    // (валидация appid/URL/байтов, атомарная запись);
+                    // локальной копии логики в app больше нет.
+                    let cancelled = || token.is_cancelled();
+                    match steam::download_cover(appid, &cancelled) {
+                        Ok(path) => {
+                            let _ = tx.send((
+                                generation,
+                                ArtEvent::CoverDownloaded {
+                                    game_id: id,
+                                    path: Some(path),
+                                },
+                            ));
+                            Ok(())
+                        }
+                        Err(message) => {
+                            if token.is_cancelled() {
+                                return Err(TaskFailure::Cancelled);
+                            }
+                            let _ = tx.send((
+                                generation,
+                                ArtEvent::CoverDownloaded {
+                                    game_id: id,
+                                    path: None,
+                                },
+                            ));
+                            Err(TaskFailure::Error(message))
+                        }
                     }
                 },
+                move |_outcome| pending_remove_token(&pending, &done_id, token_id),
             );
             if submitted {
-                self.download_pending.insert(game.id.clone());
+                pending_insert(&self.download_pending, &game.id, token_id);
             }
         }
     }
@@ -243,14 +329,17 @@ impl ArtService {
                 if !target.to_lowercase().ends_with(".exe") {
                     continue;
                 }
-                if self.icon_pending.contains(&game.id) {
+                if pending_contains(&self.icon_pending, &game.id) {
                     continue;
                 }
                 let tx = self.tx.clone();
                 let generation = self.generation;
                 let id = game.id.clone();
+                let done_id = id.clone();
                 let exe = PathBuf::from(target);
-                let submitted = tasks.submit(
+                let pending = self.icon_pending.clone();
+                let token_id = self.fresh_token();
+                let submitted = tasks.submit_with_completion(
                     TaskKind::Icon,
                     Priority::Low,
                     Some(format!("icon:{id}")),
@@ -269,9 +358,10 @@ impl ArtService {
                         // Отсутствие иконки в exe — обычное дело, не ошибка.
                         Ok(())
                     },
+                    move |_outcome| pending_remove_token(&pending, &done_id, token_id),
                 );
                 if submitted {
-                    self.icon_pending.insert(game.id.clone());
+                    pending_insert(&self.icon_pending, &game.id, token_id);
                 }
             }
         }
@@ -290,13 +380,17 @@ impl ArtService {
         priority: bool,
         tasks: &TaskPool,
     ) {
-        if self.backdrops.contains_key(game_id) || self.backdrop_pending.contains(game_id) {
+        if self.backdrops.contains_key(game_id) || pending_contains(&self.backdrop_pending, game_id)
+        {
             return;
         }
         let tx = self.tx.clone();
         let generation = self.generation;
         let id = game_id.to_string();
-        let submitted = tasks.submit(
+        let done_id = id.clone();
+        let pending = self.backdrop_pending.clone();
+        let token_id = self.fresh_token();
+        let submitted = tasks.submit_with_completion(
             TaskKind::Backdrop,
             if priority {
                 Priority::High
@@ -308,19 +402,24 @@ impl ArtService {
                 if token.is_cancelled() {
                     return Err(TaskFailure::Cancelled);
                 }
-                let data = backdrop::fetch(appid);
-                let empty =
-                    data.frames.is_empty() && data.description.is_none() && data.genres.is_empty();
-                let _ = tx.send((generation, ArtEvent::BackdropLoaded { game_id: id, data }));
-                if empty {
-                    Err(format!("Steam не отдал арт фона для appid {appid}").into())
-                } else {
-                    Ok(())
+                let cancelled = || token.is_cancelled();
+                let data = backdrop::fetch_cancellable(appid, &cancelled);
+                if token.is_cancelled() {
+                    return Err(TaskFailure::Cancelled);
                 }
+                // Пустой результат не кэшируем и не шлём событием:
+                // иначе «нет арта» закрепилось бы до смены профиля,
+                // а повторная попытка никогда не случилась бы.
+                if data.is_empty() {
+                    return Err(format!("Steam не отдал арт фона для appid {appid}").into());
+                }
+                let _ = tx.send((generation, ArtEvent::BackdropLoaded { game_id: id, data }));
+                Ok(())
             },
+            move |_outcome| pending_remove_token(&pending, &done_id, token_id),
         );
         if submitted {
-            self.backdrop_pending.insert(game_id.to_string());
+            pending_insert(&self.backdrop_pending, game_id, token_id);
         }
     }
 
@@ -335,23 +434,19 @@ impl ArtService {
         keep_covers: &HashSet<String>,
         tasks: &TaskPool,
     ) {
-        let stale_backdrops: Vec<String> = self
-            .backdrop_pending
-            .iter()
-            .filter(|id| !keep_backdrops.contains(*id))
-            .cloned()
+        let stale_backdrops: Vec<String> = pending_ids(&self.backdrop_pending)
+            .into_iter()
+            .filter(|id| !keep_backdrops.contains(id))
             .collect();
         for id in &stale_backdrops {
-            self.backdrop_pending.remove(id);
+            pending_remove(&self.backdrop_pending, id);
         }
-        let stale_decodes: Vec<String> = self
-            .decode_pending
-            .iter()
-            .filter(|id| !keep_covers.contains(*id))
-            .cloned()
+        let stale_decodes: Vec<String> = pending_ids(&self.decode_pending)
+            .into_iter()
+            .filter(|id| !keep_covers.contains(id))
             .collect();
         for id in &stale_decodes {
-            self.decode_pending.remove(id);
+            pending_remove(&self.decode_pending, id);
         }
         if !stale_backdrops.is_empty() || !stale_decodes.is_empty() {
             tasks.cancel_where(|key| {
@@ -380,10 +475,10 @@ impl ArtService {
         self.textures.clear();
         self.backdrops.clear();
         self.decode_failed.clear();
-        self.download_pending.clear();
-        self.decode_pending.clear();
-        self.backdrop_pending.clear();
-        self.icon_pending.clear();
+        pending_clear(&self.download_pending);
+        pending_clear(&self.decode_pending);
+        pending_clear(&self.backdrop_pending);
+        pending_clear(&self.icon_pending);
     }
 
     /// LRU-выгрузка: в VRAM остаются фоны и обложки из окон keep_*.
@@ -444,62 +539,15 @@ impl ArtService {
             if generation != self.generation {
                 continue;
             }
-            match &event {
-                ArtEvent::CoverDownloaded { game_id, .. } => {
-                    self.download_pending.remove(game_id);
-                }
-                ArtEvent::CoverDecoded { game_id, image } => {
-                    self.decode_pending.remove(game_id);
-                    if image.is_none() {
-                        self.decode_failed.insert(game_id.clone());
-                    }
-                }
-                ArtEvent::BackdropLoaded { game_id, .. } => {
-                    self.backdrop_pending.remove(game_id);
-                }
-                ArtEvent::IconReady { game_id, .. } => {
-                    self.icon_pending.remove(game_id);
+            // Pending снимают completion-колбэки задач; здесь
+            // только учёт неудачных декодирований.
+            if let ArtEvent::CoverDecoded { game_id, image } = &event {
+                if image.is_none() {
+                    self.decode_failed.insert(game_id.clone());
                 }
             }
             events.push(event);
         }
         events
     }
-}
-
-/// Скачать обложку Steam-игры в кэш. Только современный hashed-URL
-/// после проверки appid в пути (гарантия правильных обложек).
-fn download_cover(appid: u32, token: &CancellationToken) -> Result<PathBuf, TaskFailure> {
-    let dir = Library::covers_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let dest = dir.join(steam::cover_cache_name(appid));
-    if dest.exists() && steam::validate_own_cache_path(&dest, appid) {
-        return Ok(dest);
-    }
-    if token.is_cancelled() {
-        return Err(TaskFailure::Cancelled);
-    }
-    let (cover_url, _) = steam::asset_urls(appid)
-        .ok_or_else(|| TaskFailure::from(format!("Steam API не отдал арт для appid {appid}")))?;
-    if !steam::validate_art_url(&cover_url, appid) {
-        return Err(format!("URL арта не соответствует appid {appid}: {cover_url}").into());
-    }
-    if token.is_cancelled() {
-        return Err(TaskFailure::Cancelled);
-    }
-    let agent = crate::net::agent();
-    let mut resp = agent
-        .get(&cover_url)
-        .call()
-        .map_err(|e| TaskFailure::from(format!("скачивание обложки appid {appid}: {e}")))?;
-    let bytes = resp
-        .body_mut()
-        .read_to_vec()
-        .map_err(|e| TaskFailure::from(format!("чтение обложки appid {appid}: {e}")))?;
-    if bytes.len() <= 1024 {
-        return Err(format!("обложка appid {appid} подозрительно мала").into());
-    }
-    std::fs::write(&dest, &bytes)
-        .map_err(|e| TaskFailure::from(format!("запись обложки {}: {e}", dest.display())))?;
-    Ok(dest)
 }

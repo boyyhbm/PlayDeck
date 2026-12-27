@@ -18,6 +18,10 @@ pub(crate) struct ScanReport {
     pub changed: bool,
     /// Нашёлся хотя бы один источник игр на компьютере.
     pub any_source: bool,
+    /// Хотя бы один источник сканировался частично (диск/папка
+    /// недоступны): удаления не делались, UI показывает тихий
+    /// статус вместо ошибки.
+    pub partial: bool,
 }
 
 pub(crate) struct LibraryService {
@@ -80,6 +84,30 @@ impl LibraryService {
         self.profiles.save()
     }
 
+    /// Немедленная запись профилей: выход, удаление, перезапуск
+    /// после обновления — там, где debounce-очередь может не
+    /// успеть до завершения процесса.
+    pub(crate) fn save_sync(&mut self) -> Result<(), String> {
+        self.refresh_counts();
+        self.profiles.save_sync()
+    }
+
+    /// Клон библиотеки активного профиля (фоновая очистка кэша
+    /// арта работает со снимком, не блокируя UI).
+    pub(crate) fn library_clone(&self) -> Library {
+        self.library().clone()
+    }
+
+    /// После очистки кэша арта: сбросить пути обложек, файлов
+    /// которых больше нет (свои обложки сохраняются), и сохранить.
+    pub(crate) fn apply_cache_clear(&mut self) -> usize {
+        let cleared = crate::cache::apply_cache_clear(self.library_mut());
+        if cleared > 0 {
+            let _ = self.save();
+        }
+        cleared
+    }
+
     pub(crate) fn stats_for(&self, profile: &Profile) -> ProfileStats {
         profile_stats(&profile.library, |game| {
             game.appid.map(backdrop::cached_genres).unwrap_or_default()
@@ -130,7 +158,9 @@ impl LibraryService {
 
     pub(crate) fn delete_profile(&mut self, id: &str) -> bool {
         if self.profiles.delete(id) {
-            let _ = self.save(); // ошибка сохранения уже залогирована
+            // Удаление — save_sync: профиль не должен воскреснуть
+            // из debounce-очереди при быстром выходе.
+            let _ = self.save_sync();
             true
         } else {
             false
@@ -139,25 +169,29 @@ impl LibraryService {
 
     // --- Мутации библиотеки ---------------------------------------------
 
-    /// Применить результат скана источников: новые игры добавляются,
-    /// удалённые из источника убираются, скрытые не воскресают.
+    /// Применить результат скана источников через
+    /// `Library::reconcile_scan`: полный скан сверяет удаления,
+    /// частичный только добавляет/обновляет найденное и ничего
+    /// не удаляет, отсутствующий источник не трогается.
     /// Сохраняет, только если что-то изменилось.
     pub(crate) fn apply_scan(&mut self, bundle: ScanBundle) -> ScanReport {
-        let mut report = ScanReport::default();
-        for (sources, found) in [
+        let mut report = ScanReport {
+            any_source: bundle.any_found(),
+            partial: bundle.any_partial(),
+            ..ScanReport::default()
+        };
+        for (sources, outcome) in [
             (&[Source::Steam][..], bundle.steam),
             (&[Source::SteamShortcut][..], bundle.shortcuts),
             (&[Source::Epic][..], bundle.epic),
             (&[Source::Gog][..], bundle.gog),
             (&[Source::Xbox][..], bundle.xbox),
         ] {
-            if let Some(found) = found {
-                report.any_source = true;
-                let result = self.library_mut().reconcile_imported(sources, found);
-                report.added += result.added;
-                report.removed += result.removed;
-                report.changed |= result.changed;
-            }
+            let result = self.library_mut().reconcile_scan(sources, outcome);
+            report.added += result.added;
+            report.removed += result.removed;
+            report.changed |= result.changed;
+            report.partial |= result.partial;
         }
         if !report.any_source {
             return report;
@@ -235,7 +269,8 @@ impl LibraryService {
         } else {
             self.library_mut().games.retain(|g| g.id != id);
         }
-        let _ = self.save(); // ошибка сохранения уже залогирована
+        // Удаление — save_sync, как и удаление профиля.
+        let _ = self.save_sync();
         Some(imported)
     }
 
@@ -308,13 +343,33 @@ impl LibraryService {
         let _ = self.save(); // ошибка сохранения уже залогирована
     }
 
-    /// Добавить время игры локального процесса после его завершения.
-    pub(crate) fn add_playtime(&mut self, id: &str, secs: u64) {
-        if let Some(game) = self.library_mut().games.iter_mut().find(|g| g.id == id) {
-            game.playtime_secs += secs;
-            game.record_session(now_unix(), secs);
+    /// Засчитать время игры профилю, который её запустил (игра
+    /// могла завершиться уже после смены активного профиля).
+    pub(crate) fn add_playtime_to_profile(
+        &mut self,
+        profile_id: &str,
+        game_id: &str,
+        secs: u64,
+    ) -> bool {
+        let credited = self
+            .profiles
+            .add_playtime_to_profile(profile_id, game_id, secs, now_unix());
+        if credited {
+            let _ = self.save();
         }
-        let _ = self.save(); // ошибка сохранения уже залогирована
+        credited
+    }
+
+    /// Заменить активный профиль импортом из файла (подтверждение
+    /// уже получено в UI). Сохранение немедленное.
+    pub(crate) fn replace_active_profile(&mut self, export: crate::product::ProfileExport) {
+        let profile = self.profiles.active_mut();
+        profile.name = export.name;
+        profile.color_index = export.color_index;
+        profile.library = export.library;
+        profile.settings = export.settings;
+        profile.settings.migrate_and_sanitize();
+        let _ = self.save_sync();
     }
 
     /// Вернуть все скрытые игры (подтянутся при следующем скане).

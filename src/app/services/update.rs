@@ -4,8 +4,9 @@
 //! через единый учёт ошибок пула.
 
 use crate::self_update::{perform_self_update, SelfUpdateOutcome};
-use crate::tasks::{Priority, TaskKind, TaskPool};
+use crate::tasks::{Priority, TaskKind, TaskOutcome, TaskPool};
 use crate::updates::{check_for_update, UpdateInfo};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -27,7 +28,7 @@ pub(crate) enum SelfUpdateState {
 
 pub(crate) struct UpdateService {
     info: Option<UpdateInfo>,
-    checking: bool,
+    checking: Arc<AtomicBool>,
     tx: Sender<(Option<UpdateInfo>, bool)>,
     rx: Receiver<(Option<UpdateInfo>, bool)>,
     self_update: Arc<Mutex<SelfUpdateState>>,
@@ -41,7 +42,7 @@ impl UpdateService {
         let (self_tx, self_rx) = channel();
         Self {
             info: None,
-            checking: false,
+            checking: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
             self_update: Arc::new(Mutex::new(SelfUpdateState::Idle)),
@@ -70,14 +71,18 @@ impl UpdateService {
             return false;
         }
         let state = self.self_update.clone();
+        let done_state = self.self_update.clone();
         let tx = self.self_tx.clone();
+        let done_tx = self.self_tx.clone();
+        let sent = Arc::new(AtomicBool::new(false));
+        let sent_in_job = sent.clone();
         if let Ok(mut slot) = state.lock() {
             *slot = SelfUpdateState::Downloading {
                 done: 0,
                 total: info.exe_asset().map(|a| a.size).filter(|&s| s > 0),
             };
         }
-        tasks.submit(
+        tasks.submit_with_completion(
             TaskKind::SelfUpdate,
             Priority::High,
             Some("self-update".to_string()),
@@ -92,8 +97,19 @@ impl UpdateService {
                     Ok(_) => Ok(()),
                     Err(e) => Err(crate::tasks::TaskFailure::Error(e.clone())),
                 };
+                sent_in_job.store(true, Ordering::Relaxed);
                 let _ = tx.send(result);
                 task_result
+            },
+            move |outcome| {
+                // Паника/отмена: кнопка обновления не должна
+                // навсегда остаться в «скачивается».
+                if outcome != TaskOutcome::Completed && !sent.load(Ordering::Relaxed) {
+                    if let Ok(mut slot) = done_state.lock() {
+                        *slot = SelfUpdateState::Failed("задача обновления прервана".to_string());
+                    }
+                    let _ = done_tx.send(Err("задача обновления прервана".to_string()));
+                }
             },
         )
     }
@@ -118,16 +134,20 @@ impl UpdateService {
     }
 
     pub(crate) fn is_checking(&self) -> bool {
-        self.checking
+        self.checking.load(Ordering::Relaxed)
     }
 
     /// Поставить проверку в пул. `false`, если проверка уже идёт.
     pub(crate) fn queue(&mut self, manual: bool, tasks: &TaskPool) -> bool {
-        if self.checking {
+        if self.is_checking() {
             return false;
         }
         let tx = self.tx.clone();
-        let submitted = tasks.submit(
+        let done_tx = self.tx.clone();
+        let checking = self.checking.clone();
+        let sent = Arc::new(AtomicBool::new(false));
+        let sent_in_job = sent.clone();
+        let submitted = tasks.submit_with_completion(
             TaskKind::UpdateCheck,
             if manual {
                 Priority::Normal
@@ -138,6 +158,7 @@ impl UpdateService {
             move |_token| {
                 let info = check_for_update();
                 let failed = info.is_none();
+                sent_in_job.store(true, Ordering::Relaxed);
                 let _ = tx.send((info, manual));
                 if failed {
                     Err("проверка обновлений недоступна (сеть или GitHub)".into())
@@ -145,9 +166,15 @@ impl UpdateService {
                     Ok(())
                 }
             },
+            move |outcome| {
+                checking.store(false, Ordering::Relaxed);
+                if outcome != TaskOutcome::Completed && !sent.load(Ordering::Relaxed) {
+                    let _ = done_tx.send((None, manual));
+                }
+            },
         );
         if submitted {
-            self.checking = true;
+            self.checking.store(true, Ordering::Relaxed);
         }
         submitted
     }
@@ -157,7 +184,6 @@ impl UpdateService {
     pub(crate) fn poll(&mut self) -> Vec<(Option<UpdateInfo>, bool)> {
         let mut results = Vec::new();
         while let Ok((info, manual)) = self.rx.try_recv() {
-            self.checking = false;
             if let Some(info) = &info {
                 self.info = Some(info.clone());
             }
