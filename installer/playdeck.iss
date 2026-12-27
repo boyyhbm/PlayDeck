@@ -1,11 +1,13 @@
 ; PlayDeck — установщик Inno Setup 6.
 ; Собирается вручную (workflow GitHub Actions менять нельзя, поэтому
 ; CI отдаёт только exe; exe при первом запуске сам создаёт ярлыки).
-; Сборка: cargo build --release, затем открыть этот файл в Inno Setup
+; Сборка: cargo build --release, затем python3 tools/make_icon.py --ico
+; (генерирует assets\icon.ico из того же знака, что в exe; .ico в
+; репозиторий не коммитится), затем открыть этот файл в Inno Setup
 ; и нажать Compile — получится Output\PlayDeck-Setup.exe.
 
 #define MyAppName "PlayDeck"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.4.0"
 #define MyAppExeName "playdeck.exe"
 
 [Setup]
@@ -20,6 +22,10 @@ OutputBaseFilename=PlayDeck-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; Единый знак PlayDeck: иконка установщика из того же генератора,
+; что иконка exe/окна/ярлыков (src/icon.rs, tools/make_icon.py).
+SetupIconFile=..\assets\icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 PrivilegesRequired=lowest
 ArchitecturesInstallIn64BitMode=x64compatible
 
