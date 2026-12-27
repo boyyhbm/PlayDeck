@@ -36,12 +36,36 @@ pub(super) fn format_playtime(lang: Lang, secs: u64) -> String {
 }
 
 pub(super) fn format_last_played(lang: Lang, last: i64) -> String {
-    let days = (now_unix() - last).max(0) / 86_400;
-    match days {
-        0 => tr(lang, "today").into(),
-        1 => tr(lang, "yesterday").into(),
-        d if d < 30 => format!("{d} {}", tr(lang, "days_ago")),
-        d => format!("{} {}", d / 30, tr(lang, "months_ago")),
+    format_last_played_at(lang, last, now_unix())
+}
+
+/// «Последний раз играли» по-человечески: только что, минуты,
+/// часы, сегодня/вчера, дни с правильным склонением, недели, месяцы.
+pub(super) fn format_last_played_at(lang: Lang, last: i64, now: i64) -> String {
+    let secs = (now - last).max(0);
+    let minutes = secs / 60;
+    let hours = secs / 3600;
+    let days = secs / 86_400;
+    match (minutes, hours, days) {
+        (0, _, _) => tr(lang, "just_now").into(),
+        (m, 0, _) => trf(lang, "minutes_ago", &[("n", &m.to_string())]),
+        (_, h, 0) if h < 12 => trf(lang, "hours_ago", &[("n", &h.to_string())]),
+        (_, _, 0) => tr(lang, "today").into(),
+        (_, _, 1) => tr(lang, "yesterday").into(),
+        (_, _, d) if d < 7 => {
+            // Склонение: 2 дня, 5 дней (RU), days (EN).
+            if lang == Lang::Ru {
+                let word = match d {
+                    2..=4 => "дня назад",
+                    _ => "дней назад",
+                };
+                format!("{d} {word}")
+            } else {
+                format!("{d} {}", tr(lang, "days_ago"))
+            }
+        }
+        (_, _, d) if d < 30 => trf(lang, "weeks_ago", &[("n", &(d / 7).to_string())]),
+        (_, _, d) => format!("{} {}", d / 30, tr(lang, "months_ago")),
     }
 }
 
@@ -56,44 +80,58 @@ pub(super) fn source_label(lang: Lang, source: &Source) -> &'static str {
 }
 
 /// Круг-визуализатор стика: кольцо мёртвой зоны и точка положения.
-pub(super) fn stick_visualizer(ui: &mut egui::Ui, title: &str, value: (f32, f32), deadzone: f32) {
+pub(super) fn stick_visualizer(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: (f32, f32),
+    deadzone: f32,
+    theme: Theme,
+) {
     ui.vertical(|ui| {
-        ui.label(egui::RichText::new(title).size(15.5).color(MUTED));
+        ui.label(egui::RichText::new(title).size(15.5).color(theme.muted));
         let size = 190.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
         let painter = ui.painter();
         let center = rect.center();
         let radius = size / 2.0 - 6.0;
-        painter.circle_filled(center, radius, alpha(INK, 16));
-        painter.circle_stroke(center, radius, Stroke::new(1.2_f32, alpha(INK, 70)));
+        painter.circle_filled(center, radius, alpha(theme.ink, 16));
+        painter.circle_stroke(center, radius, Stroke::new(1.2_f32, alpha(theme.ink, 70)));
         painter.circle_stroke(
             center,
             radius * deadzone.clamp(0.0, 1.0),
-            Stroke::new(1.5_f32, alpha(ACCENT, 210)),
+            Stroke::new(1.5_f32, alpha(theme.accent, 210)),
         );
         painter.line_segment(
             [
                 Pos2::new(center.x - 7.0, center.y),
                 Pos2::new(center.x + 7.0, center.y),
             ],
-            Stroke::new(1.0_f32, alpha(INK, 90)),
+            Stroke::new(1.0_f32, alpha(theme.ink, 90)),
         );
         painter.line_segment(
             [
                 Pos2::new(center.x, center.y - 7.0),
                 Pos2::new(center.x, center.y + 7.0),
             ],
-            Stroke::new(1.0_f32, alpha(INK, 90)),
+            Stroke::new(1.0_f32, alpha(theme.ink, 90)),
         );
         let dot = Pos2::new(
             center.x + value.0.clamp(-1.0, 1.0) * radius,
             center.y - value.1.clamp(-1.0, 1.0) * radius,
         );
         let outside = (value.0 * value.0 + value.1 * value.1).sqrt() > deadzone;
-        painter.circle_filled(dot, 11.0, if outside { ACCENT } else { alpha(INK, 200) });
+        painter.circle_filled(
+            dot,
+            11.0,
+            if outside {
+                theme.accent
+            } else {
+                alpha(theme.ink, 200)
+            },
+        );
         ui.label(
             egui::RichText::new(format!("X {:+.2} · Y {:+.2}", value.0, value.1))
-                .color(MUTED)
+                .color(theme.muted)
                 .size(14.5),
         );
     });
