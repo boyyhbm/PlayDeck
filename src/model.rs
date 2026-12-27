@@ -730,11 +730,11 @@ pub struct Settings {
 }
 
 fn default_repeat_delay_ms() -> u32 {
-    450
+    350
 }
 
 fn default_repeat_interval_ms() -> u32 {
-    160
+    120
 }
 
 fn default_art_cache_limit_mb() -> u64 {
@@ -753,7 +753,7 @@ fn default_volume() -> f32 {
     0.8
 }
 
-pub const SETTINGS_VERSION: u32 = 2;
+pub const SETTINGS_VERSION: u32 = 3;
 
 fn default_deadzone() -> f32 {
     0.18
@@ -814,6 +814,15 @@ impl Settings {
         if self.version < SETTINGS_VERSION {
             if (self.deadzone - 0.35).abs() < f32::EPSILON {
                 self.deadzone = default_deadzone();
+            }
+            // Миграция v2 -> v3 (v0.5): старый дефолт повтора
+            // навигации 450/160 ощущался вязко против PS5; если
+            // пара ровно старая (пользователь не настраивал),
+            // заменяем на новый темп 350/120. Свои значения не
+            // трогаем.
+            if self.repeat_delay_ms == 450 && self.repeat_interval_ms == 160 {
+                self.repeat_delay_ms = default_repeat_delay_ms();
+                self.repeat_interval_ms = default_repeat_interval_ms();
             }
             self.version = SETTINGS_VERSION;
         }
@@ -1039,6 +1048,24 @@ mod tests {
     }
 
     #[test]
+    fn settings_migration_speeds_up_untouched_old_repeat() {
+        // v2 с нетронутым старым дефолтом повтора 450/160 — новый темп.
+        let mut old: Settings =
+            serde_json::from_str(r#"{"version":2,"repeat_delay_ms":450,"repeat_interval_ms":160}"#)
+                .unwrap();
+        old.migrate_and_sanitize();
+        assert_eq!(old.repeat_delay_ms, 350);
+        assert_eq!(old.repeat_interval_ms, 120);
+        // Своя пара на старой схеме сохраняется.
+        let mut custom: Settings =
+            serde_json::from_str(r#"{"version":2,"repeat_delay_ms":450,"repeat_interval_ms":200}"#)
+                .unwrap();
+        custom.migrate_and_sanitize();
+        assert_eq!(custom.repeat_delay_ms, 450);
+        assert_eq!(custom.repeat_interval_ms, 200);
+    }
+
+    #[test]
     fn settings_sanitize_clamps_ranges_and_language() {
         let mut settings = Settings {
             deadzone: 5.0,
@@ -1106,8 +1133,8 @@ mod tests {
     fn settings_accessibility_defaults_and_clamps() {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
         settings.migrate_and_sanitize();
-        assert_eq!(settings.repeat_delay_ms, 450);
-        assert_eq!(settings.repeat_interval_ms, 160);
+        assert_eq!(settings.repeat_delay_ms, 350);
+        assert_eq!(settings.repeat_interval_ms, 120);
         assert!(!settings.invert_stick_x && !settings.invert_stick_y);
         assert_eq!(settings.art_cache_limit_mb, 1024);
         settings.repeat_delay_ms = 5;
