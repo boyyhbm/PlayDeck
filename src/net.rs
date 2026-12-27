@@ -3,8 +3,21 @@
 
 use std::time::Duration;
 
+/// rustls без провайдера по умолчанию (ureq rustls-no-provider):
+/// ставим ring один раз на процесс до первого запроса.
+fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // ring без post-quantum: осознанный обмен против aws-lc
+        // (кросс-сборка windows-gnu), для GitHub/Steam API достаточно.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// Агент с жёсткими таймаутами: соединение 5 с, весь запрос 15 с.
 pub fn agent() -> ureq::Agent {
+    ensure_crypto_provider();
     ureq::Agent::config_builder()
         .proxy(ureq::Proxy::try_from_env())
         .user_agent(concat!("PlayDeck/", env!("CARGO_PKG_VERSION")))
@@ -18,6 +31,7 @@ pub fn agent() -> ureq::Agent {
 /// Агент для больших скачиваний (самообновление): общий таймаут
 /// 5 минут, но зависание чтения всё равно ловится per-read.
 pub fn agent_long() -> ureq::Agent {
+    ensure_crypto_provider();
     ureq::Agent::config_builder()
         .proxy(ureq::Proxy::try_from_env())
         .user_agent(concat!("PlayDeck/", env!("CARGO_PKG_VERSION")))
