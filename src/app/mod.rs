@@ -1,43 +1,41 @@
-use crate::backdrop::{self, BackdropData};
 use crate::exe_icon;
 use crate::gamepad::{
-    apply_remap, bound_button, button_color, button_label, sanitize_bindings, Capture,
-    DirectionRepeater, Gamepads, Nav, PadKind, ACTIONS, TEST_BUTTONS,
+    apply_remap, bound_button, button_color, button_label, pattern_steps, sanitize_bindings,
+    Capture, DirectionRepeater, Gamepads, Nav, PadEvent, PadKind, VibratePattern, ACTIONS,
+    TEST_BUTTONS,
 };
-use crate::i18n::{tr, Lang};
-use crate::images::{decode_downscaled, COVER_MAX};
-use crate::importers;
+use crate::i18n::{tr, trf, Lang};
 use crate::install;
-use crate::launch::{launch, open_folder, validate_web_url, LaunchGuard, Launched};
-use crate::model::{now_unix, Counts, Game, Library, Settings, Source};
+use crate::launch::{
+    launch, launch_confirmation, open_folder, system_temp_dirs, validate_web_url,
+    LaunchConfirmReason, LaunchGuard, Launched,
+};
+use crate::model::{now_unix, Game, Source};
+use crate::profiles::{avatar_color, initials};
 use crate::rows::{build_rows, moved_col, remembered_col, search_indices, Row, RowKind};
 use crate::sound::{self, UiSound};
-use crate::steam;
-use crate::updates::UpdateInfo;
+use crate::tasks::TaskPool;
 use chrono::{Datelike, Timelike};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Shape, Stroke,
     TextureHandle, TextureOptions, Vec2,
 };
 use gilrs::Button;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-const BG: Color32 = Color32::from_rgb(7, 9, 15);
-const INK: Color32 = Color32::from_rgb(246, 248, 253);
-const MUTED: Color32 = Color32::from_rgb(196, 204, 222);
-const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
+// Цвета интерфейса — только из темы (src/theme.rs): тёмная,
+// светлая и авто по времени + акцент пользователя. Констант
+// цветов в UI больше нет, тема обновляется каждый кадр.
+use crate::theme::{type_scale, Theme, ThemeMode};
 
 /// Сколько секунд держится один кадр фона, прежде чем смениться.
 const FRAME_SECS: f32 = 6.5;
 /// Длительность кроссфейда между кадрами / играми.
 const FADE_SECS: f32 = 1.0;
-/// Лимиты параллельных фоновых задач (сеть + декодирование).
-const MAX_COVER_DOWNLOADS: usize = 3;
-const MAX_BACKDROP_FETCHES: usize = 2;
-const MAX_COVER_DECODES: usize = 4;
+/// Воркеров в пуле фоновых задач; лимиты по видам задач — в tasks.rs.
+const TASK_WORKERS: usize = 6;
 /// Автообновление Steam: периодически и при возврате фокуса.
 const STEAM_RESCAN_SECS: u64 = 300;
 
@@ -49,6 +47,11 @@ fn semibold(size: f32) -> FontId {
 }
 fn extrabold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("extrabold".into()))
+}
+/// Табличные цифры для часов и статистики: моноширинное семейство
+/// (Onest первым в нём, см. main::install_fonts) — цифры не прыгают.
+fn tabular(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
 }
 
 /// Кинематографичные палитры для генеративного фона игр без арта:
@@ -164,13 +167,6 @@ fn parallax_offset(impulse: f32, elapsed_secs: f32) -> f32 {
     impulse.clamp(-1.0, 1.0) * (-elapsed_secs.max(0.0) * 2.2).exp() * 0.014
 }
 
-/// Загруженный фон одной игры: кадры-текстуры + описание и жанры.
-struct LoadedBackdrop {
-    frames: Vec<TextureHandle>,
-    description: Option<String>,
-    genres: Vec<String>,
-}
-
 /// Уходящий кадр при кроссфейде.
 struct FadingFrame {
     tex: TextureHandle,
@@ -191,14 +187,45 @@ struct HeroCache {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FocusZone {
     Library,
-    /// Верхняя панель: 0 — настройки (шестерёнка), 1 — питание.
+    /// Верхняя панель: 0 — поиск, 1 — профиль, 2 — настройки, 3 — питание.
     TopBar,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Dialog {
     Power,
     Remove,
+    /// Подтверждение запуска игры (первый запуск вручную
+    /// добавленной / запуск из временной папки).
+    LaunchConfirm {
+        game_id: String,
+        reason: LaunchConfirmReason,
+    },
+    /// Подтверждение самообновления до известной новой версии.
+    SelfUpdate,
+    /// Новая версия установлена: перезапустить сейчас?
+    RestartUpdate,
+    /// Удаление профиля по id (подтверждение, по умолчанию «Нет»).
+    ProfileDelete(String),
+    /// Полное удаление PlayDeck и всех данных: план показан в
+    /// диалоге, подтверждение — удержанием (защита от случайного).
+    Uninstall,
+}
+
+/// Наблюдение за игрой, запущенной через лаунчер источника
+/// (Epic/Steam/ярлык): ищем её процесс по exe и считаем время
+/// в игре так же, как для локальных игр (см. proc_watch).
+struct DetachedWatch {
+    game_id: String,
+    title: String,
+    target: String,
+    launched_at: Instant,
+    /// Pid найденного процесса игры и момент его обнаружения.
+    pid: Option<u32>,
+    found_at: Option<Instant>,
+    /// Pid, уже существовавшие до запуска (чужая копия игры).
+    preexisting_pids: Vec<u32>,
+    last_poll: Instant,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -207,10 +234,52 @@ enum SettingsMode {
     Deadzone,
     Tester,
     Remap(String),
+    Diagnostics,
+    About,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Разделы настроек слева: Общие, Геймпад, Внешний вид,
+/// Библиотеки, Диагностика, О программе.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSection {
+    General,
+    Gamepad,
+    Appearance,
+    Libraries,
+    Diagnostics,
+    About,
+}
+
+impl SettingsSection {
+    const ALL: [SettingsSection; 6] = [
+        SettingsSection::General,
+        SettingsSection::Gamepad,
+        SettingsSection::Appearance,
+        SettingsSection::Libraries,
+        SettingsSection::Diagnostics,
+        SettingsSection::About,
+    ];
+
+    fn title_key(self) -> &'static str {
+        match self {
+            SettingsSection::General => "section_general",
+            SettingsSection::Gamepad => "section_gamepad",
+            SettingsSection::Appearance => "section_appearance",
+            SettingsSection::Libraries => "section_libraries",
+            SettingsSection::Diagnostics => "section_diagnostics",
+            SettingsSection::About => "section_about",
+        }
+    }
+
+    fn shifted(self, delta: isize) -> SettingsSection {
+        let index = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(index as isize + delta).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsRow {
+    Profile,
     Fullscreen,
     Monitor,
     Autostart,
@@ -228,10 +297,28 @@ enum SettingsRow {
     Deadzone,
     Tester,
     Vibrate,
+    RepeatSpeed,
+    InvertStickX,
+    InvertStickY,
+    CacheLimit,
+    ClearCache,
     UpdateCheck,
+    SelfUpdate,
+    Diagnostics,
     Version,
     Power,
     Close,
+    Theme,
+    Accent,
+    Volume,
+    Ambient,
+    Onboarding,
+    Rescan,
+    AddGame,
+    AddBrowser,
+    OpenData,
+    About,
+    Uninstall,
 }
 
 /// Пункты контекстного меню игры.
@@ -254,6 +341,12 @@ struct ContextMenu {
 enum KbMode {
     Search,
     Rename(String),
+    /// Имя нового профиля (создаётся при завершении ввода).
+    NewProfile,
+    /// Переименование профиля по его id.
+    ProfileRename(String),
+    /// Поиск по настройкам.
+    SettingsSearch,
 }
 
 /// Экранная клавиатура: поиск и переименование с геймпада.
@@ -268,56 +361,71 @@ struct KeyboardState {
     result_focus: usize,
 }
 
-/// Итог фонового скана всех источников. `None` по источнику —
-/// источник не найден, его игры в библиотеке не трогаем.
-#[derive(Default)]
-struct ScanBundle {
-    steam: Option<Vec<Game>>,
-    shortcuts: Option<Vec<Game>>,
-    epic: Option<Vec<Game>>,
-    gog: Option<Vec<Game>>,
-    xbox: Option<Vec<Game>>,
+/// Экран «кто играет?»: фокус на карточке профиля или на карточке
+/// «новый профиль» (индекс == числу профилей).
+struct ProfilePicker {
+    focus: usize,
+    /// Статистика профилей, посчитанная при открытии экрана
+    /// (жанры читаются из кэша арта — не каждый кадр).
+    stats: Vec<crate::profiles::ProfileStats>,
 }
 
+/// Последний использованный ввод: подсказки и приоритет фокуса
+/// следуют за ним явно — мышь не перехватывает фокус геймпада
+/// незаметно, а геймпад не прячет курсор из-под мыши без причины.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Pad,
+    Keyboard,
+    Mouse,
+}
+
+/// Экраны с переходами открытия (слайд/фейд/масштаб от точки вызова).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScreenKind {
+    Settings,
+    Search,
+    Menu,
+    Game,
+    Profiles,
+    Onboarding,
+    Dialog,
+}
+
+/// Переход открытия экрана: прогресс 0..1 за ~260 мс, панель
+/// масштабируется и сдвигается от точки вызова (кнопка/карточка).
+/// При reduce_motion переход мгновенный.
+struct Transition {
+    kind: ScreenKind,
+    started: Instant,
+    origin: Pos2,
+}
+
+/// Онбординг первого запуска: шаг и фокус кнопок шага.
+struct Onboarding {
+    step: usize,
+    focus: usize,
+}
+
+/// Экран игры: действия Play / избранное / меню / назад.
+struct GameScreen {
+    game_id: String,
+    focus: usize,
+}
+
+/// Приложение: UI-состояние и оркестрация сервисов.
+/// Данные и фоновая работа живут в сервисах (см. services/mod.rs),
+/// здесь — только то, что относится к экрану: фокус, ряды, диалоги,
+/// анимации и ввод.
 pub struct PlayDeck {
-    library: Library,
+    // Сервисы и пул фоновых задач.
+    lib: LibraryService,
+    art: ArtService,
+    scan: ScanService,
+    updates: UpdateService,
+    tasks: TaskPool,
     selected: usize,
     pads: Gamepads,
-    // Текстуры обложек: декодируются в фоне, дальние выгружаются (LRU).
-    textures: HashMap<String, TextureHandle>,
-    cover_img_pending: HashSet<String>,
-    cover_img_failed: HashSet<String>,
-    cover_img_queue: VecDeque<(String, PathBuf)>,
-    cover_img_rx: Receiver<(String, Option<egui::ColorImage>)>,
-    cover_img_tx: Sender<(String, Option<egui::ColorImage>)>,
-    // Скачивание обложек: очередь с лимитом потоков.
-    cover_dl_queue: VecDeque<(String, u32)>,
-    cover_dl_queued: HashSet<String>,
-    cover_dl_active: usize,
-    cover_dl_rx: Receiver<(String, Option<PathBuf>)>,
-    cover_dl_tx: Sender<(String, Option<PathBuf>)>,
-    // Фоны: очередь с лимитом, в VRAM только выбранная игра и соседи.
-    backdrops: HashMap<String, LoadedBackdrop>,
-    backdrop_queue: VecDeque<(String, u32)>,
-    backdrop_pending: HashSet<String>,
-    backdrop_active: usize,
-    backdrop_rx: Receiver<(String, BackdropData)>,
-    backdrop_tx: Sender<(String, BackdropData)>,
-    // Фоновый скан Steam.
-    scan_pending: bool,
-    scan_rx: Receiver<(ScanBundle, bool)>,
-    scan_tx: Sender<(ScanBundle, bool)>,
-    // Извлечение иконок из exe в фоне (Windows).
-    icon_rx: Receiver<(String, Option<PathBuf>)>,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    icon_tx: Sender<(String, Option<PathBuf>)>,
-    icon_pending: HashSet<String>,
-    // Проверка обновлений в фоне: (результат, ручная ли проверка).
-    update_rx: Receiver<(Option<UpdateInfo>, bool)>,
-    update_tx: Sender<(Option<UpdateInfo>, bool)>,
-    update_info: Option<UpdateInfo>,
-    update_checking: bool,
-    last_scan: Instant,
     was_focused: bool,
     shown_game: Option<String>,
     frame_idx: usize,
@@ -334,8 +442,9 @@ pub struct PlayDeck {
     card_anim: HashMap<String, f32>,
     context_menu: Option<ContextMenu>,
     keyboard: Option<KeyboardState>,
+    /// Открыт экран выбора профиля «кто играет?».
+    profile_picker: Option<ProfilePicker>,
     toast: Option<(String, Instant)>,
-    settings: Settings,
     settings_dirty_since: Option<Instant>,
     show_settings: bool,
     settings_mode: SettingsMode,
@@ -348,6 +457,8 @@ pub struct PlayDeck {
     top_focus: usize,
     empty_focus: usize,
     boot_icon: Option<TextureHandle>,
+    /// Монохромный знак для топбара (белый, красится tint-ом).
+    mono_logo: Option<TextureHandle>,
     fullscreen_forced: bool,
     boot_done: bool,
     show_browser_form: bool,
@@ -363,7 +474,6 @@ pub struct PlayDeck {
     mouse_moved: bool,
     keyboard_repeater: DirectionRepeater,
     deadzone_repeater: DirectionRepeater,
-    counts: Counts,
     monitors: Vec<install::MonitorRect>,
     pending_monitor_frames: Option<u8>,
     last_sound: Instant,
@@ -372,23 +482,87 @@ pub struct PlayDeck {
     hero_cache: Option<HeroCache>,
     clock_cache: Option<(i64, String, String)>,
     evict_pending: bool,
+    /// Применить fullscreen нового профиля в следующем кадре.
+    pending_fullscreen: Option<bool>,
+    /// Кэш строк экрана диагностики (обновление раз в секунду:
+    /// статистика читает жанры из файлового кэша арта).
+    diagnostics_cache: Option<(Instant, Vec<String>)>,
+    /// Guard единственного экземпляра; `None` в тестах. Дропается
+    /// перед перезапуском после самообновления.
+    instance_guard: Option<crate::single_instance::Guard>,
+    /// Тяжёлая инициализация после первого кадра уже выполнена.
+    deferred_done: bool,
+    /// Первый кадр уже отрисован и замер старта записан в лог.
+    first_frame_logged: bool,
+    /// Момент прошлого кадра (стенные часы): большой разрыв =
+    /// сон/пробуждение, повод перепроверить геометрию окна.
+    last_frame_at: Instant,
+    /// Последняя проверка запроса фокуса/геометрии.
+    last_window_check: Instant,
+    /// Игра, запущенная через лаунчер, за процессом которой следим.
+    detached_watch: Option<DetachedWatch>,
+    /// Размер кэша арта для настроек (считается при открытии).
+    cache_size_bytes: u64,
+    /// Тема текущего кадра (обновляется в update).
+    theme: Theme,
+    /// Переход открытия экрана и вуаль закрытия.
+    transition: Option<Transition>,
+    close_veil: Option<Instant>,
+    /// Онбординг первого запуска / повторный показ из настроек.
+    onboarding: Option<Onboarding>,
+    /// Экран игры поверх библиотеки.
+    game_screen: Option<GameScreen>,
+    /// Раздел настроек и фокус на колонке разделов.
+    settings_section: SettingsSection,
+    settings_focus_sections: bool,
+    /// Поиск по настройкам: непустой запрос фильтрует все разделы.
+    settings_query: String,
+    /// Последний ввод (подсказки и приоритет фокуса).
+    last_input_kind: InputKind,
+    /// Очередь шагов вибрации: (когда, сила, длительность мс).
+    pending_vibrations: Vec<(Instant, u16, u32)>,
+    /// Перезапуск амбиента после UI-звука (Windows: один канал).
+    ambient_restart_at: Option<Instant>,
+    /// Громкость, с которой амбиент сейчас играет.
+    ambient_volume_applied: Option<f32>,
+    /// Состояния сети/скана для баннера с кнопкой «повторить».
+    offline: bool,
+    scan_failed: bool,
+    /// План полного удаления, показанный в диалоге.
+    uninstall_plan: Option<crate::uninstall::UninstallPlan>,
+    /// Удержание подтверждения удаления (защита от случайного).
+    uninstall_hold_since: Option<Instant>,
+    /// Идёт удаление: on_exit не должен пересоздавать папку данных.
+    uninstalling: bool,
+    /// Последний размер экрана (точки вызова переходов).
+    screen_rect: Rect,
 }
 
 mod boot;
 mod core;
 mod dialogs;
 mod draw;
+mod game_screen;
 mod library;
 mod nav;
+mod onboarding;
+mod profiles_ui;
+#[cfg(test)]
+mod scenario_tests;
 mod search;
+mod services;
 mod settings;
 mod settings_ui;
+mod transitions;
 mod update;
 mod util;
 
 use dialogs::draw_power_glyph;
-use draw::*;
-use library::spawn_cover_download;
+use draw::widgets::*;
+use services::{
+    ArtEvent, ArtService, LibraryService, LoadedBackdrop, ScanService, SelfUpdateState,
+    UpdateService,
+};
 use util::*;
 #[cfg(test)]
 mod scale_tests {
