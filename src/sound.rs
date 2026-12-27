@@ -186,6 +186,29 @@ pub fn synth_ambient_wav(volume: f32) -> Vec<u8> {
     wav_from_pcm(&synth_ambient_pcm(volume))
 }
 
+/// Кэш WAV амбиента по округлённой громкости: синтез 16 секунд
+/// синусов — не работа для UI-потока на каждое включение.
+/// Вызывающие всё равно синтезируют в фоне (см. set_ambient).
+pub fn ambient_wav_cached(volume: f32) -> Vec<u8> {
+    use std::sync::Mutex;
+    type AmbientCache = Mutex<Option<(i32, Vec<u8>)>>;
+    static CACHE: std::sync::OnceLock<AmbientCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let bucket = (volume.clamp(0.0, 1.0) * 20.0).round() as i32;
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_bucket, wav)) = guard.as_ref() {
+            if *cached_bucket == bucket {
+                return wav.clone();
+            }
+        }
+    }
+    let wav = synth_ambient_wav(bucket as f32 / 20.0);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((bucket, wav.clone()));
+    }
+    wav
+}
+
 use std::sync::atomic::{AtomicBool, Ordering};
 static AMBIENT_ON: AtomicBool = AtomicBool::new(false);
 
@@ -199,7 +222,14 @@ pub fn set_ambient(enabled: bool, volume: f32) {
     #[cfg(windows)]
     {
         if enabled {
-            windows::play_ambient(volume);
+            // Синтез амбиента вне UI-потока; если за время синтеза
+            // амбиент выключили — не запускаем.
+            std::thread::spawn(move || {
+                let wav = ambient_wav_cached(volume);
+                if ambient_on() {
+                    windows::play_ambient_wav(wav);
+                }
+            });
         } else {
             windows::stop();
         }
@@ -222,7 +252,7 @@ pub fn ambient_on() -> bool {
 
 #[cfg(windows)]
 mod windows {
-    use super::{synth_ambient_wav, synth_wav_volume, UiSound};
+    use super::{synth_wav_volume, UiSound};
     use std::sync::Mutex;
 
     // PlaySound с SND_MEMORY читает буфер асинхронно: держим последний
@@ -234,12 +264,24 @@ mod windows {
         fn PlaySoundW(sound: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
     }
 
+    /// Остановить текущий звук. Обязательно перед заменой буфера:
+    /// PlaySound с SND_MEMORY читает память асинхронно, и замена
+    /// Vec под играющим звуком — use-after-free.
+    fn stop_locked() {
+        unsafe {
+            PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+        }
+    }
+
     pub fn play(sound: UiSound, volume: f32) {
         const SND_ASYNC: u32 = 0x0001;
         const SND_MEMORY: u32 = 0x0004;
         const SND_NODEFAULT: u32 = 0x0002;
+        // Синтез до лока и до остановки предыдущего звука.
+        let wav = synth_wav_volume(sound, volume);
         if let Ok(mut current) = CURRENT.lock() {
-            *current = synth_wav_volume(sound, volume);
+            stop_locked();
+            *current = wav;
             unsafe {
                 PlaySoundW(
                     current.as_ptr(),
@@ -251,13 +293,15 @@ mod windows {
     }
 
     /// Амбиент зациклен (SND_LOOP); буфер живёт в CURRENT.
-    pub fn play_ambient(volume: f32) {
+    /// WAV синтезируется вызывающим в фоне (ambient_wav_cached).
+    pub fn play_ambient_wav(wav: Vec<u8>) {
         const SND_ASYNC: u32 = 0x0001;
         const SND_MEMORY: u32 = 0x0004;
         const SND_NODEFAULT: u32 = 0x0002;
         const SND_LOOP: u32 = 0x0008;
         if let Ok(mut current) = CURRENT.lock() {
-            *current = synth_ambient_wav(volume);
+            stop_locked();
+            *current = wav;
             unsafe {
                 PlaySoundW(
                     current.as_ptr(),
@@ -269,15 +313,15 @@ mod windows {
     }
 
     pub fn stop() {
-        unsafe {
-            PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+        if let Ok(_guard) = CURRENT.lock() {
+            stop_locked();
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{ambient_on, synth_ambient_wav, synth_wav_volume, UiSound};
+    use super::{ambient_on, ambient_wav_cached, synth_wav_volume, UiSound};
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -353,7 +397,7 @@ mod linux {
             return;
         };
         std::thread::spawn(move || {
-            let wav = synth_ambient_wav(volume);
+            let wav = ambient_wav_cached(volume);
             while ambient_on() {
                 let child = Command::new(player)
                     .args(if player == "aplay" {
