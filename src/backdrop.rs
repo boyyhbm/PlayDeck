@@ -2,7 +2,9 @@
 //! store screenshots, downloaded in the background and cached on disk
 //! under the config dir (`backdrops/<appid>/`).
 
+use crate::images::{decode_downscaled, BACKDROP_MAX};
 use crate::model::Library;
+use eframe::egui::ColorImage;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -20,9 +22,11 @@ pub struct BackdropMeta {
 
 pub const ART_VERSION: u32 = 2;
 
-#[derive(Clone, Debug, Default)]
+/// Готовые к загрузке в VRAM кадры: декодирование и даунскейл уже
+/// сделаны в фоновом потоке, UI-поток только создаёт текстуры.
+#[derive(Default)]
 pub struct BackdropData {
-    pub frames: Vec<PathBuf>,
+    pub frames: Vec<ColorImage>,
     pub description: Option<String>,
     pub genres: Vec<String>,
 }
@@ -35,11 +39,7 @@ fn cache_dir(appid: u32) -> PathBuf {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .proxy(ureq::Proxy::try_from_env())
-        .user_agent("PlayDeck/0.2")
-        .build()
-        .into()
+    crate::net::agent()
 }
 
 fn download(agent: &ureq::Agent, url: &str, dest: &PathBuf) -> bool {
@@ -73,7 +73,7 @@ pub fn parse_appdetails(
         .unwrap_or_default();
     let description = data["short_description"]
         .as_str()
-        .map(|s| strip_html(s))
+        .map(strip_html)
         .filter(|s| !s.is_empty());
     let genres = data["genres"]
         .as_array()
@@ -113,11 +113,11 @@ fn load_meta(appid: u32) -> Option<BackdropMeta> {
 fn data_from_meta(appid: u32, meta: &BackdropMeta) -> BackdropData {
     let dir = cache_dir(appid);
     BackdropData {
+        // Декодируем и ужимаем здесь, в фоновом потоке.
         frames: meta
             .frames
             .iter()
-            .map(|name| dir.join(name))
-            .filter(|p| p.exists())
+            .filter_map(|name| decode_downscaled(&dir.join(name), BACKDROP_MAX.0, BACKDROP_MAX.1))
             .collect(),
         description: meta.description.clone(),
         genres: meta.genres.clone(),
@@ -146,9 +146,7 @@ pub fn fetch(appid: u32) -> BackdropData {
     let hero = dir.join("hero.jpg");
     let _ = std::fs::remove_file(&hero);
     if let Some((_, hero_url)) = crate::steam::asset_urls(appid) {
-        if crate::steam::validate_art_url(&hero_url, appid)
-            && download(&agent, &hero_url, &hero)
-        {
+        if crate::steam::validate_art_url(&hero_url, appid) && download(&agent, &hero_url, &hero) {
             frames.push("hero.jpg".into());
         }
     }
@@ -195,9 +193,7 @@ pub fn fetch(appid: u32) -> BackdropData {
         fetched_at: crate::model::now_unix(),
         version: ART_VERSION,
     };
-    if let Ok(text) = serde_json::to_string_pretty(&meta) {
-        let _ = std::fs::write(dir.join("meta.json"), text);
-    }
+    let _ = crate::model::save_json_atomic(&dir.join("meta.json"), &meta);
     data_from_meta(appid, &meta)
 }
 
