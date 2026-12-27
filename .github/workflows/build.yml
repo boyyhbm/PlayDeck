@@ -1,0 +1,33 @@
+name: Build PlayDeck
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows (tests + release exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Upload PlayDeck.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: PlayDeck-windows
+          path: target/release/playdeck.exe
+          if-no-files-found: error
