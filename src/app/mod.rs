@@ -2,7 +2,6 @@ use crate::exe_icon;
 use crate::gamepad::{
     apply_remap, bound_button, button_color, button_label, pattern_steps, sanitize_bindings,
     Capture, DirectionRepeater, Gamepads, Nav, PadEvent, PadKind, VibratePattern, ACTIONS,
-    TEST_BUTTONS,
 };
 use crate::i18n::{tr, trf, Lang};
 use crate::install;
@@ -359,6 +358,9 @@ struct KeyboardState {
     /// Фокус на результатах поиска (ниже клавиатуры).
     in_results: bool,
     result_focus: usize,
+    /// Колонок в сетке результатов (ставит отрисовка поиска):
+    /// вниз/вверх в результатах прыгают на ряд, как в сетке.
+    result_cols: usize,
 }
 
 /// Экран «кто играет?»: фокус на карточке профиля или на карточке
@@ -368,6 +370,16 @@ struct ProfilePicker {
     /// Статистика профилей, посчитанная при открытии экрана
     /// (жанры читаются из кэша арта — не каждый кадр).
     stats: Vec<crate::profiles::ProfileStats>,
+}
+
+/// Вид тоста-статуса. Рендер (draw/empty.rs::draw_toast) — тихая
+/// компактная пилюля внизу справа над панелью подсказок, не баннер
+/// поверх заголовков/контента/диалогов; Error — с иконкой ошибки
+/// (theme.warning/danger) и более долгим показом, Info — нейтрально.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToastKind {
+    Info,
+    Error,
 }
 
 /// Последний использованный ввод: подсказки и приоритет фокуса
@@ -445,6 +457,9 @@ pub struct PlayDeck {
     /// Открыт экран выбора профиля «кто играет?».
     profile_picker: Option<ProfilePicker>,
     toast: Option<(String, Instant)>,
+    /// Вид текущего тоста (см. ToastKind); сбрасывается в Info
+    /// каждым обычным toast(), ошибка — только через toast_error().
+    toast_kind: ToastKind,
     settings_dirty_since: Option<Instant>,
     show_settings: bool,
     settings_mode: SettingsMode,
@@ -472,6 +487,10 @@ pub struct PlayDeck {
     last_pad_nav: Instant,
     last_mouse_pos: Option<Pos2>,
     mouse_moved: bool,
+    /// Мышь уже реально двигалась/кликала в этом запуске: до этого
+    /// курсор скрыт (при старте он висит по центру экрана и не
+    /// должен показываться, пока пользователь не тронул мышь).
+    mouse_seen: bool,
     keyboard_repeater: DirectionRepeater,
     deadzone_repeater: DirectionRepeater,
     monitors: Vec<install::MonitorRect>,

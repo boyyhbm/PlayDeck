@@ -115,7 +115,7 @@ impl PlayDeck {
     fn launch_game(&mut self, game: &Game) {
         let now_ms = self.started.elapsed().as_millis() as u64;
         if let Err(msg) = self.launch_guard.try_acquire(&game.id, now_ms) {
-            self.toast(format!("{}: {msg}", game.title));
+            self.toast_error(format!("{}: {msg}", game.title));
             return;
         }
         // Pid уже существующих копий exe: наблюдатель за процессом
@@ -181,7 +181,7 @@ impl PlayDeck {
             Err(e) => {
                 self.launch_guard.mark_finished(&game.id);
                 crate::log::error(format!("запуск игры {}: {e}", game.title));
-                self.toast(self.t(&e).to_string());
+                self.toast_error(self.t(&e).to_string());
             }
         }
     }
@@ -344,10 +344,11 @@ impl PlayDeck {
                     mode: KbMode::Rename(game.id.clone()),
                     buffer: game.title.clone(),
                     layout_ru: self.lang() == Lang::Ru,
-                    focus_row: 0,
+                    focus_row: 1,
                     focus_col: 0,
                     in_results: false,
                     result_focus: 0,
+                    result_cols: 7,
                 });
             }
             ContextItem::Cover => {
@@ -358,7 +359,7 @@ impl PlayDeck {
                 self.context_menu = None;
                 if let Err(e) = open_folder(&game) {
                     crate::log::warn(format!("открытие папки игры {}: {e}", game.title));
-                    self.toast(self.t(&e).to_string());
+                    self.toast_error(self.t(&e).to_string());
                 }
             }
             ContextItem::Remove => {
@@ -386,7 +387,7 @@ impl PlayDeck {
             }
             Err(e) => {
                 crate::log::error(format!("своя обложка игры {game_id}: {e}"));
-                self.toast(self.t(&e).to_string());
+                self.toast_error(self.t(&e).to_string());
             }
         }
     }
@@ -400,10 +401,11 @@ impl PlayDeck {
             mode: KbMode::Search,
             buffer: String::new(),
             layout_ru: self.lang() == Lang::Ru,
-            focus_row: 0,
+            focus_row: 1,
             focus_col: 0,
             in_results: false,
             result_focus: 0,
+            result_cols: 7,
         });
         self.feedback(UiSound::Enter);
     }
@@ -435,7 +437,7 @@ impl PlayDeck {
             KbMode::Rename(game_id) => {
                 let title = kb.buffer.trim().to_string();
                 if title.is_empty() {
-                    self.toast(self.t("title_empty"));
+                    self.toast_error(self.t("title_empty"));
                     return;
                 }
                 self.lib.rename_game(&game_id, title.clone());
