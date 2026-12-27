@@ -1,5 +1,22 @@
 use super::*;
 
+/// Env-хуки скриншотов/отладки существуют только в debug-сборке
+/// или с фичей dev-hooks: релизный exe не должен открывать
+/// экраны по переменным окружения.
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+pub(super) fn dev_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+#[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+pub(super) fn dev_env(_name: &str) -> Option<String> {
+    None
+}
+
+pub(super) fn dev_env_present(name: &str) -> bool {
+    dev_env(name).is_some()
+}
+
 impl PlayDeck {
     pub fn new(instance_guard: Option<crate::single_instance::Guard>) -> Self {
         let (lib, warning) = LibraryService::load();
@@ -12,7 +29,7 @@ impl PlayDeck {
     pub fn for_test(games: Vec<Game>) -> Self {
         let mut library = crate::model::Library {
             games,
-            hidden_ids: Vec::new(),
+            ..Default::default()
         };
         library.sort_console();
         let profiles = crate::profiles::ProfilesFile::in_memory(
@@ -43,7 +60,7 @@ impl PlayDeck {
             .and_then(|id| lib.library().games.iter().position(|g| &g.id == id))
             .unwrap_or(0);
         let settings_mode = match if interactive_hooks {
-            std::env::var("PLAYDECK_SETTINGS_MODE").ok()
+            dev_env("PLAYDECK_SETTINGS_MODE")
         } else {
             None
         }
@@ -59,7 +76,7 @@ impl PlayDeck {
         // при старте (после анимации запуска); с одним профилем
         // поведение как в v0.3 — сразу библиотека.
         let profile_picker = if lib.profiles().len() > 1
-            || (interactive_hooks && std::env::var_os("PLAYDECK_OPEN_PROFILES").is_some())
+            || (interactive_hooks && dev_env_present("PLAYDECK_OPEN_PROFILES"))
         {
             Some(ProfilePicker::new(&lib))
         } else {
@@ -91,21 +108,20 @@ impl PlayDeck {
             toast: None,
             toast_kind: ToastKind::Info,
             settings_dirty_since: None,
-            show_settings: (interactive_hooks
-                && std::env::var_os("PLAYDECK_OPEN_SETTINGS").is_some())
+            show_settings: (interactive_hooks && dev_env_present("PLAYDECK_OPEN_SETTINGS"))
                 || settings_mode != SettingsMode::List,
             settings_mode,
             settings_focus: 0,
             settings_scroll_pending: false,
             remap_error: None,
-            dialog: if interactive_hooks && std::env::var_os("PLAYDECK_OPEN_POWER").is_some() {
+            dialog: if interactive_hooks && dev_env_present("PLAYDECK_OPEN_POWER") {
                 Some(Dialog::Power)
             } else {
                 None
             },
             dialog_yes: false,
             focus_zone: FocusZone::Library,
-            top_focus: 2,
+            top_focus: 3,
             empty_focus: 0,
             boot_icon: None,
             mono_logo: None,
@@ -115,7 +131,8 @@ impl PlayDeck {
             form_title: String::new(),
             form_url: String::new(),
             last_click: None,
-            running: None,
+            child_watcher: crate::proc_watch::ChildWatcher::new(),
+            detached_watcher: crate::proc_watch::DetachedWatcher::new(),
             launch_guard: LaunchGuard::new(),
             started: Instant::now(),
             last_input: Instant::now(),
@@ -144,7 +161,6 @@ impl PlayDeck {
             first_frame_logged: false,
             last_frame_at: Instant::now(),
             last_window_check: Instant::now(),
-            detached_watch: None,
             cache_size_bytes: 0,
             theme: Theme::resolve(ThemeMode::Dark, "blue", 0),
             transition: None,
@@ -164,12 +180,40 @@ impl PlayDeck {
             uninstall_hold_since: None,
             uninstalling: false,
             screen_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)),
+            all_games: None,
+            actions_focus: 0,
+            edge_bump: None,
+            prev_pad_pressed: HashSet::new(),
+            last_confirm_press: None,
+            uninstall_confirm_armed: None,
+            library_revision: 0,
+            search_cache: None,
+            last_search_layout_ru: None,
+            theme_cache_key: None,
+            system_light_cache: None,
+            cache_clear_rx: None,
+            cache_epoch_seen: crate::cache::cache_epoch(),
+            texture_queue: VecDeque::new(),
+            partial_scan: false,
+            hub: None,
+            power_menu: None,
+            collection_picker: None,
+            screensaver_active: false,
+            screensaver_since: None,
+            parental_unlocked: false,
+            session_started: Instant::now(),
+            session_warned: false,
+            session_blocked_notified: false,
+            remote_server: None,
+            store_rx: None,
+            store_quiet: false,
+            achievement_snapshots: HashMap::new(),
+            custom_backdrop_tex: None,
         };
         app.refresh_theme();
         // Онбординг первого запуска (или принудительно для скриншотов).
         if interactive_hooks
-            && (!app.lib.settings().onboarded
-                || std::env::var_os("PLAYDECK_OPEN_ONBOARDING").is_some())
+            && (!app.lib.settings().onboarded || dev_env_present("PLAYDECK_OPEN_ONBOARDING"))
         {
             app.onboarding = Some(Onboarding { step: 0, focus: 0 });
             app.profile_picker = None;
@@ -180,7 +224,7 @@ impl PlayDeck {
             if let Some(pos) = app
                 .rows
                 .iter()
-                .position(|r| Some(r.kind) == RowKind::from_id(&row_id))
+                .position(|r| r.id == row_id || Some(r.kind) == RowKind::from_id(&row_id))
             {
                 app.row_focus = pos;
                 app.rows_scroll = pos as f32;
@@ -197,6 +241,7 @@ impl PlayDeck {
             // профиля при старте (иначе кадры накладываются).
             let other_screen_hook = [
                 "PLAYDECK_OPEN_SEARCH",
+                "PLAYDECK_OPEN_ALL_GAMES",
                 "PLAYDECK_OPEN_CONTEXT",
                 "PLAYDECK_OPEN_GAME",
                 "PLAYDECK_OPEN_UNINSTALL",
@@ -205,31 +250,56 @@ impl PlayDeck {
                 "PLAYDECK_SETTINGS_SECTION",
                 "PLAYDECK_SETTINGS_MODE",
                 "PLAYDECK_NO_PROFILE_PICKER",
+                "PLAYDECK_OPEN_HUB",
+                "PLAYDECK_OPEN_POWER_MENU",
+                "PLAYDECK_OPEN_SCREENSAVER",
             ]
             .iter()
-            .any(|name| std::env::var_os(name).is_some());
+            .any(|name| dev_env_present(name));
             if other_screen_hook && std::env::var_os("PLAYDECK_OPEN_PROFILES").is_none() {
                 app.profile_picker = None;
             }
             // Хуки для скриншотов/отладки.
-            if std::env::var_os("PLAYDECK_OPEN_SEARCH").is_some() {
+            if dev_env_present("PLAYDECK_OPEN_SEARCH") {
                 app.open_search();
-                if let Some(query) = std::env::var_os("PLAYDECK_SEARCH_QUERY") {
+                if let Some(query) = dev_env("PLAYDECK_SEARCH_QUERY") {
                     if let Some(kb) = &mut app.keyboard {
-                        kb.buffer = query.to_string_lossy().into_owned();
+                        kb.buffer = query;
                     }
                 }
             }
-            if std::env::var_os("PLAYDECK_OPEN_CONTEXT").is_some() {
+            if dev_env_present("PLAYDECK_OPEN_ALL_GAMES") {
+                app.open_all_games();
+            }
+            if dev_env_present("PLAYDECK_OPEN_CONTEXT") {
                 app.open_context();
             }
-            if std::env::var_os("PLAYDECK_OPEN_GAME").is_some() {
+            if dev_env_present("PLAYDECK_OPEN_GAME") {
                 app.open_game_screen();
             }
-            if std::env::var_os("PLAYDECK_OPEN_UNINSTALL").is_some() {
+            if dev_env_present("PLAYDECK_OPEN_UNINSTALL") {
                 app.open_uninstall_dialog();
             }
-            if let Ok(section) = std::env::var("PLAYDECK_SETTINGS_SECTION") {
+            if let Some(section) = dev_env("PLAYDECK_OPEN_HUB") {
+                app.open_hub(match section.as_str() {
+                    "apps" => HubSection::Apps,
+                    "stats" => HubSection::Stats,
+                    "gallery" => HubSection::Gallery,
+                    "wishlist" => HubSection::Wishlist,
+                    "notifications" => HubSection::Notifications,
+                    "storage" => HubSection::Storage,
+                    "system" => HubSection::System,
+                    _ => HubSection::Collections,
+                });
+            }
+            if dev_env_present("PLAYDECK_OPEN_POWER_MENU") {
+                app.open_power_menu();
+            }
+            if dev_env_present("PLAYDECK_OPEN_SCREENSAVER") {
+                app.screensaver_active = true;
+                app.screensaver_since = Some(Instant::now());
+            }
+            if let Some(section) = dev_env("PLAYDECK_SETTINGS_SECTION") {
                 app.settings_section = match section.as_str() {
                     "gamepad" => SettingsSection::Gamepad,
                     "appearance" => SettingsSection::Appearance,
@@ -243,7 +313,8 @@ impl PlayDeck {
         }
         if let Some(warning) = warning {
             crate::log::warn(format!("загрузка данных: {warning}"));
-            app.toast_error(warning);
+            let text = localize_error(app.lang(), &warning, "toast_generic_error");
+            app.toast_error(text);
         }
         app
     }
@@ -264,9 +335,25 @@ impl PlayDeck {
         // удалённые убираются, скрытые не воскресают.
         self.queue_scan(false);
         self.queue_cache_prune();
-        if let Some(msg) = install::maybe_self_install() {
-            self.toast(msg);
+        // Телефон-пульт, если включён в настройках профиля.
+        if self.lib.settings().remote_enabled && self.remote_server.is_none() {
+            match crate::remote::start_remote() {
+                Ok(server) => {
+                    crate::log::info(format!("пульт: {} PIN {}", server.url, server.pin));
+                    self.remote_server = Some(server);
+                }
+                Err(e) => crate::log::warn(format!("пульт не запустился: {e}")),
+            }
         }
+        // Цены вишлиста/Epic тихо обновляем при старте, если
+        // вишлист не пуст (скидки попадут в уведомления).
+        if !self.lib.library().wishlist.is_empty() {
+            self.store_quiet = true;
+            self.queue_store_refresh();
+        }
+        // Само-установка идёт в фоне; результат заберёт update
+        // через take_self_install_message() и покажет тостом.
+        let _ = install::maybe_self_install();
         crate::log::info(format!(
             "старт: отложенная инициализация поставлена за {} мс",
             started.elapsed().as_millis()
@@ -306,9 +393,10 @@ impl PlayDeck {
     /// экземпляра, запускаем новый exe и закрываемся.
     pub(super) fn restart_after_update(&mut self, ctx: &egui::Context) {
         self.save_settings_now();
-        let _ = self.lib.save(); // ошибка уже залогирована
-                                 // Guard отпускаем до спауна, иначе новая версия решит,
-                                 // что PlayDeck уже запущен, и сразу завершится.
+        // Перезапуск — save_sync: debounce-очередь не переживёт exit.
+        let _ = self.lib.save_sync();
+        // Guard отпускаем до спауна, иначе новая версия решит,
+        // что PlayDeck уже запущен, и сразу завершится.
         self.instance_guard = None;
         match std::env::current_exe() {
             Ok(exe) => match std::process::Command::new(&exe).spawn() {
@@ -342,6 +430,13 @@ impl PlayDeck {
         self.toast_kind = ToastKind::Error;
     }
 
+    /// Ошибка backend тостом без протекания русского в EN
+    /// (детали вызывающий уже записал в лог).
+    pub(super) fn toast_backend_error(&mut self, raw: &str) {
+        let text = localize_error(self.lang(), raw, "toast_generic_error");
+        self.toast_error(text);
+    }
+
     pub(super) fn lang(&self) -> Lang {
         Lang::from_settings(&self.lib.settings().language)
     }
@@ -354,15 +449,118 @@ impl PlayDeck {
         trf(self.lang(), key, args)
     }
 
-    /// Тема текущего кадра из настроек (+ отладочные env-хуки
-    /// скриншотов PLAYDECK_THEME/PLAYDECK_ACCENT).
+    /// Тема текущего кадра из настроек. Кэшируется по ключу
+    /// (режим/акцент/час/контраст/системная тема): env и реестр
+    /// Windows не читаются каждый кадр. Авто-тема на Windows
+    /// следует AppsUseLightTheme, иначе — времени суток.
     pub(super) fn refresh_theme(&mut self) {
-        let mode_code = std::env::var("PLAYDECK_THEME")
-            .unwrap_or_else(|_| self.lib.settings().theme_mode.clone());
+        let mode_code =
+            dev_env("PLAYDECK_THEME").unwrap_or_else(|| self.lib.settings().theme_mode.clone());
         let accent =
-            std::env::var("PLAYDECK_ACCENT").unwrap_or_else(|_| self.lib.settings().accent.clone());
+            dev_env("PLAYDECK_ACCENT").unwrap_or_else(|| self.lib.settings().accent.clone());
         let hour = chrono::Local::now().hour();
-        self.theme = Theme::resolve(ThemeMode::from_settings(&mode_code), &accent, hour);
+        let high_contrast = self.lib.settings().high_contrast;
+        let system_light = if mode_code == "auto" {
+            match self.system_light_cache {
+                Some((at, value)) if at.elapsed() < Duration::from_secs(5) => value,
+                _ => {
+                    let value = crate::theme::system_prefers_light();
+                    self.system_light_cache = Some((Instant::now(), value));
+                    value
+                }
+            }
+        } else {
+            None
+        };
+        let key = (mode_code, accent, hour, high_contrast, system_light);
+        if self.theme_cache_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.theme = Theme::resolve_with_options(
+            ThemeMode::from_settings(&key.0),
+            &key.1,
+            key.2,
+            key.3,
+            key.4,
+        );
+        self.theme_cache_key = Some(key);
+    }
+
+    /// Баннер с повтором виден (ошибка скана / нет сети /
+    /// частичный скан): управляется с геймпада, зона Banner.
+    pub(super) fn banner_retry_visible(&self) -> bool {
+        !self.scan.is_pending() && (self.scan_failed || self.offline || self.partial_scan)
+    }
+
+    /// Повтор по баннеру: перескан + проверка обновлений.
+    pub(super) fn retry_from_banner(&mut self) {
+        self.offline = false;
+        self.scan_failed = false;
+        self.partial_scan = false;
+        self.focus_zone = FocusZone::Library;
+        self.queue_scan(true);
+        self.queue_update_check(true);
+        self.feedback(UiSound::Confirm);
+    }
+
+    /// Какая-нибудь игра сейчас запущена/отслеживается.
+    pub(super) fn any_game_running(&self) -> bool {
+        !self.child_watcher.is_empty() || !self.detached_watcher.is_empty()
+    }
+
+    /// Визуальный упор в край навигации + вибрация: фокус слегка
+    /// сдвигается в сторону упора и кольцо пульсирует (draw).
+    pub(super) fn bump_edge(&mut self, dx: f32, dy: f32) {
+        self.edge_bump = Some((dx, dy, Instant::now()));
+        self.vibrate_pattern(VibratePattern::RowEdge);
+    }
+
+    /// Смещение фокуса от упора в край (затухает за ~220 мс).
+    pub(super) fn edge_bump_offset(&self) -> Vec2 {
+        if self.lib.settings().reduce_motion {
+            return Vec2::ZERO;
+        }
+        match self.edge_bump {
+            Some((dx, dy, at)) => {
+                let t = at.elapsed().as_secs_f32() / 0.22;
+                if t >= 1.0 {
+                    Vec2::ZERO
+                } else {
+                    // Всплеск туда-обратно: sin даёт сдвиг и возврат.
+                    let amount = (t * std::f32::consts::PI).sin() * 7.0;
+                    Vec2::new(dx * amount, dy * amount)
+                }
+            }
+            None => Vec2::ZERO,
+        }
+    }
+
+    /// Сила пульса кольца фокуса при упоре (0..=1).
+    pub(super) fn edge_bump_pulse(&self) -> f32 {
+        match self.edge_bump {
+            Some((_, _, at)) => {
+                let t = at.elapsed().as_secs_f32() / 0.3;
+                if t >= 1.0 {
+                    0.0
+                } else {
+                    (t * std::f32::consts::PI).sin()
+                }
+            }
+            None => 0.0,
+        }
+    }
+
+    /// Результаты поиска с кэшем по запросу и ревизии библиотеки:
+    /// транслит-варианты не считаются каждый кадр.
+    pub(super) fn search_results(&mut self, query: &str) -> Vec<usize> {
+        if let Some((cached_query, revision, results)) = &self.search_cache {
+            if cached_query == query && *revision == self.library_revision {
+                return results.clone();
+            }
+        }
+        let results = search_indices(&self.lib.library().games, query);
+        self.search_cache = Some((query.to_string(), self.library_revision, results.clone()));
+        results
     }
 
     /// Логотип-текстура (boot, онбординг, «О программе» — один знак).
@@ -398,10 +596,21 @@ impl PlayDeck {
             if self.last_sound.elapsed() > Duration::from_millis(throttle) {
                 sound::play_volume(sound, self.lib.settings().sound_volume);
                 self.last_sound = Instant::now();
-                // Windows: один аудиоканал, UI-звук прерывает амбиент —
-                // перезапустим его после короткой паузы.
+                // Windows: PlaySound — один канал, UI-звук прерывает
+                // амбиент (настоящий микс без другого аудиодвижка
+                // невозможен). Перезапуск — сразу после конца
+                // UI-звука по его длительности, а не через 900 мс:
+                // амбиент не пропадает надолго и не рывком поверх.
                 if self.ambient_volume_applied.is_some() {
-                    self.ambient_restart_at = Some(Instant::now() + Duration::from_millis(900));
+                    let delay_ms = match sound {
+                        UiSound::Move => 180,
+                        UiSound::Confirm | UiSound::Back => 320,
+                        UiSound::Enter | UiSound::Exit => 380,
+                        UiSound::Error => 450,
+                        UiSound::Launch => 650,
+                    };
+                    self.ambient_restart_at =
+                        Some(Instant::now() + Duration::from_millis(delay_ms));
                 }
             }
         }
@@ -450,7 +659,7 @@ impl PlayDeck {
     pub(super) fn ensure_ambient(&mut self) {
         let want = self.lib.settings().ambient
             && self.lib.settings().sound
-            && self.running.is_none()
+            && !self.any_game_running()
             && !self.uninstalling;
         let volume = self.lib.settings().sound_volume * 0.7;
         if let Some(at) = self.ambient_restart_at {
@@ -484,7 +693,12 @@ impl PlayDeck {
 
     /// Пересобрать ряды после изменения библиотеки.
     pub(super) fn rebuild_rows(&mut self) {
-        self.rows = build_rows(&self.lib.library().games);
+        self.library_revision = self.library_revision.wrapping_add(1);
+        self.rows = crate::rows::build_rows_at(
+            &self.lib.library().games,
+            &self.lib.library().collections,
+            now_unix(),
+        );
         if self.row_focus >= self.rows.len() {
             self.row_focus = self.rows.len().saturating_sub(1);
         }
@@ -517,8 +731,7 @@ impl PlayDeck {
                 .iter()
                 .position(|&i| i == self.selected)
             {
-                self.row_cols
-                    .insert(self.rows[row_idx].kind.id().to_string(), col);
+                self.row_cols.insert(self.rows[row_idx].id.clone(), col);
             }
         }
     }
@@ -538,12 +751,12 @@ impl PlayDeck {
             .unwrap_or(0);
         let new_col = moved_col(col, delta, row.indices.len());
         if new_col == col && delta.abs() == 1 {
-            // Граница ряда: глухой упор вибрацией, фокус не дёргается.
-            self.vibrate_pattern(VibratePattern::RowEdge);
+            // Граница ряда: визуальный упор + вибрация.
+            self.bump_edge(delta.signum() as f32, 0.0);
             return;
         }
         let game_idx = row.indices[new_col];
-        self.row_cols.insert(row.kind.id().to_string(), new_col);
+        self.row_cols.insert(row.id.as_str().to_string(), new_col);
         self.set_selected(game_idx);
     }
 
@@ -554,14 +767,17 @@ impl PlayDeck {
         }
         let new_row = moved_col(self.row_focus, delta, self.rows.len());
         if new_row == self.row_focus {
-            self.vibrate_pattern(VibratePattern::RowEdge);
+            self.bump_edge(0.0, delta.signum() as f32);
             return;
         }
         self.row_focus = new_row;
         let row = &self.rows[new_row];
-        let col = remembered_col(self.row_cols.get(row.kind.id()).copied(), row.indices.len());
+        let col = remembered_col(
+            self.row_cols.get(row.id.as_str()).copied(),
+            row.indices.len(),
+        );
         if let Some(&game_idx) = row.indices.get(col) {
-            self.lib.settings_mut().selected_row = Some(row.kind.id().to_string());
+            self.lib.settings_mut().selected_row = Some(row.id.as_str().to_string());
             self.set_selected(game_idx);
             self.mark_settings_dirty();
         }
@@ -569,7 +785,7 @@ impl PlayDeck {
 
     pub(super) fn queue_update_check(&mut self, manual: bool) {
         if self.updates.queue(manual, &self.tasks) && manual {
-            self.toast(self.t("checking_updates"));
+            self.toast(self.t("toast_checking_updates"));
         }
     }
 
@@ -604,7 +820,8 @@ impl PlayDeck {
         if let Err(error) = self.lib.save() {
             // Ошибка сохранения не глотается: лог уже в profiles,
             // пользователю — тихий тост-ошибка.
-            self.toast_error(self.tf("toast_save_failed", &[("error", &error)]));
+            let text = localize_error(self.lang(), &error, "toast_generic_error");
+            self.toast_error(self.tf("toast_save_failed", &[("error", &text)]));
         }
         self.settings_dirty_since = None;
     }
@@ -656,7 +873,7 @@ impl PlayDeck {
             self.evict_pending = true;
             self.lib.settings_mut().selected_game_id = self.selected_id();
             if let Some(row) = self.rows.get(self.row_focus) {
-                self.lib.settings_mut().selected_row = Some(row.kind.id().to_string());
+                self.lib.settings_mut().selected_row = Some(row.id.as_str().to_string());
             }
             self.mark_settings_dirty();
             self.feedback(UiSound::Move);
@@ -717,7 +934,7 @@ impl PlayDeck {
                 .indices
                 .iter()
                 .position(|&i| i == self.selected)
-                .unwrap_or_else(|| self.row_cols.get(row.kind.id()).copied().unwrap_or(0));
+                .unwrap_or_else(|| self.row_cols.get(row.id.as_str()).copied().unwrap_or(0));
             for &game_idx in row.indices.iter().skip(col.saturating_sub(8)).take(17) {
                 if let Some(game) = self.lib.library().games.get(game_idx) {
                     keep_covers.insert(game.id.clone());

@@ -2,6 +2,9 @@ use super::*;
 
 impl PlayDeck {
     pub(super) fn draw_boot(&mut self, ctx: &egui::Context) {
+        // reduce_motion уважается и в boot: статичный логотип и
+        // название, без движения фона/пульса/overshoot.
+        let reduce_motion = self.lib.settings().reduce_motion;
         let t = self.started.elapsed().as_secs_f32();
         let fade_out = 1.0 - smoothstep((t - 2.55) / 0.8);
         if fade_out <= 0.0 {
@@ -22,7 +25,11 @@ impl PlayDeck {
             Color32::from_rgb(20, 150, 190),
         ];
         for (i, color) in hues.iter().enumerate() {
-            let phase = t * 0.55 + i as f32 * 2.1;
+            let phase = if reduce_motion {
+                i as f32 * 2.1
+            } else {
+                t * 0.55 + i as f32 * 2.1
+            };
             let cx = rect.center().x + phase.sin() * rect.width() * 0.30;
             let cy = rect.center().y + (phase * 0.8).cos() * rect.height() * 0.22;
             for step in 0..28 {
@@ -34,11 +41,23 @@ impl PlayDeck {
                 );
             }
         }
-        let appear = smoothstep(t / 0.9);
-        let overshoot = 1.0 + (appear * std::f32::consts::PI).sin() * 0.04;
+        let appear = if reduce_motion {
+            1.0
+        } else {
+            smoothstep(t / 0.9)
+        };
+        let overshoot = if reduce_motion {
+            1.0
+        } else {
+            1.0 + (appear * std::f32::consts::PI).sin() * 0.04
+        };
         let logo_size = 196.0 * (0.72 + 0.28 * appear) * overshoot;
         let center = Pos2::new(rect.center().x, rect.center().y - 92.0);
-        let pulse = 0.75 + 0.25 * (t * 2.2).sin();
+        let pulse = if reduce_motion {
+            0.85
+        } else {
+            0.75 + 0.25 * (t * 2.2).sin()
+        };
         for step in 0..12 {
             let f = step as f32 / 12.0;
             painter.circle_filled(
@@ -56,7 +75,11 @@ impl PlayDeck {
                 alpha(Color32::WHITE, a((255.0 * appear) as u8)),
             );
         }
-        let title_a = smoothstep((t - 0.45) / 0.7);
+        let title_a = if reduce_motion {
+            1.0
+        } else {
+            smoothstep((t - 0.45) / 0.7)
+        };
         let slide = (1.0 - title_a) * 26.0;
         painter.text(
             Pos2::new(rect.center().x, center.y + 168.0 + slide),
@@ -69,7 +92,7 @@ impl PlayDeck {
             Pos2::new(rect.center().x, center.y + 222.0 + slide),
             Align2::CENTER_CENTER,
             self.t("boot_tagline"),
-            font(20.0),
+            font(type_scale::SUBHEADING),
             alpha(self.theme.muted, a((235.0 * title_a) as u8)),
         );
         let bar_w = 300.0;
@@ -88,7 +111,7 @@ impl PlayDeck {
             Pos2::new(rect.center().x, rect.bottom() - 76.0),
             Align2::CENTER_CENTER,
             self.t("boot_skip"),
-            font(14.5),
+            font(type_scale::CAPTION),
             alpha(self.theme.muted, a(170)),
         );
     }
