@@ -14,3 +14,16 @@ pub fn agent() -> ureq::Agent {
         .build()
         .into()
 }
+
+/// Агент для больших скачиваний (самообновление): общий таймаут
+/// 5 минут, но зависание чтения всё равно ловится per-read.
+pub fn agent_long() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(ureq::Proxy::try_from_env())
+        .user_agent(concat!("PlayDeck/", env!("CARGO_PKG_VERSION")))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .build()
+        .into()
+}
