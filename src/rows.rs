@@ -2,12 +2,21 @@
 //! ряды по источникам. Пустые ряды скрываются. Чистая логика без UI,
 //! покрыта тестами; навигация и отрисовка — в app.rs.
 
-use crate::model::{Game, Source};
+#[cfg(test)]
+use crate::model::now_unix;
+use crate::model::{Collection, Game, Source};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
     Continue,
     Favorites,
+    Collection,
+    Apps,
+    Forgotten,
+    AlmostDone,
+    Backlog,
+    Coop,
+    Genre,
     Steam,
     Epic,
     Gog,
@@ -22,6 +31,13 @@ impl RowKind {
         match self {
             RowKind::Continue => "continue",
             RowKind::Favorites => "favorites",
+            RowKind::Collection => "collection",
+            RowKind::Apps => "apps",
+            RowKind::Forgotten => "forgotten",
+            RowKind::AlmostDone => "almost_done",
+            RowKind::Backlog => "backlog",
+            RowKind::Coop => "coop",
+            RowKind::Genre => "genre",
             RowKind::Steam => "steam",
             RowKind::Epic => "epic",
             RowKind::Gog => "gog",
@@ -35,6 +51,11 @@ impl RowKind {
         [
             RowKind::Continue,
             RowKind::Favorites,
+            RowKind::Apps,
+            RowKind::Forgotten,
+            RowKind::AlmostDone,
+            RowKind::Backlog,
+            RowKind::Coop,
             RowKind::Steam,
             RowKind::Epic,
             RowKind::Gog,
@@ -51,6 +72,13 @@ impl RowKind {
         match self {
             RowKind::Continue => "row_continue",
             RowKind::Favorites => "row_favorites",
+            RowKind::Collection => "row_collection",
+            RowKind::Apps => "row_apps",
+            RowKind::Forgotten => "row_forgotten",
+            RowKind::AlmostDone => "row_almost_done",
+            RowKind::Backlog => "row_backlog",
+            RowKind::Coop => "row_coop",
+            RowKind::Genre => "row_genre",
             RowKind::Steam => "row_steam",
             RowKind::Epic => "row_epic",
             RowKind::Gog => "row_gog",
@@ -64,8 +92,68 @@ impl RowKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub kind: RowKind,
+    /// Стабильный id конкретного ряда: у коллекций и жанров свой
+    /// (`collection:<id>`, `genre:<имя>`), у встроенных — id вида.
+    pub id: String,
+    /// Своё название ряда (коллекция/жанр); `None` — заголовок
+    /// берётся из i18n по kind.
+    pub title: Option<String>,
     /// Индексы игр в Library.games, в порядке показа.
     pub indices: Vec<usize>,
+}
+
+impl Row {
+    pub fn new(kind: RowKind, indices: Vec<usize>) -> Self {
+        Self {
+            id: kind.id().to_string(),
+            kind,
+            title: None,
+            indices,
+        }
+    }
+
+    pub fn custom(kind: RowKind, id: String, title: String, indices: Vec<usize>) -> Self {
+        Self {
+            kind,
+            id,
+            title: Some(title),
+            indices,
+        }
+    }
+}
+
+/// Категория Steam означает игру вдвоём на одном экране?
+/// Категории приходят локализованными (appdetails l=russian),
+/// поэтому матчим и английские, и русские формулировки.
+pub fn is_coop_category(category: &str) -> bool {
+    let lower = category.to_lowercase();
+    [
+        "co-op",
+        "coop",
+        "shared/split",
+        "split screen",
+        "shared screen",
+        "кооперат",
+        "совместн",
+        "разделённый экран",
+        "разделенный экран",
+        "общий экран",
+        "один экран",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub fn game_is_coop(game: &Game) -> bool {
+    game.extra.categories.iter().any(|c| is_coop_category(c))
+}
+
+/// Все пользовательские теги библиотеки, по алфавиту.
+pub fn all_tags(games: &[Game]) -> Vec<String> {
+    let mut tags: Vec<String> = games.iter().flat_map(|g| g.tags.iter().cloned()).collect();
+    tags.sort_by_key(|t| t.to_lowercase());
+    tags.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
+    tags
 }
 
 /// Сколько игр максимум в ряду «Продолжить».
@@ -74,45 +162,193 @@ pub const CONTINUE_LIMIT: usize = 15;
 /// Построить ряды. Порядок внутри рядов источников — как в библиотеке
 /// (sort_console: недавно игравшиеся первыми), «Продолжить» — строго
 /// по последнему запуску, «Избранное» — сначала недавние, затем по алфавиту.
+#[cfg(test)]
 pub fn build_rows(games: &[Game]) -> Vec<Row> {
+    build_rows_at(games, &[], now_unix())
+}
+
+/// Полная сборка рядов v0.6: продолжить, избранное, свои
+/// коллекции, закреплённые приложения, умные ряды (забытые /
+/// почти пройдено / бэклог), вдвоём на одном экране, топ жанров,
+/// затем ряды источников. Пустые ряды скрываются; приложения
+/// (is_app) живут только в своём ряду.
+pub fn build_rows_at(games: &[Game], collections: &[Collection], now: i64) -> Vec<Row> {
     let mut rows = Vec::new();
+    let alpha = |a: &usize, b: &usize| {
+        games[*a]
+            .title
+            .to_lowercase()
+            .cmp(&games[*b].title.to_lowercase())
+    };
 
     let mut continue_indices: Vec<usize> = games
         .iter()
         .enumerate()
-        .filter(|(_, g)| g.last_played.is_some())
+        .filter(|(_, g)| !g.is_app && g.last_played.is_some())
         .map(|(i, _)| i)
         .collect();
     continue_indices.sort_by(|&a, &b| {
         games[b]
             .last_played
             .cmp(&games[a].last_played)
-            .then_with(|| {
-                games[a]
-                    .title
-                    .to_lowercase()
-                    .cmp(&games[b].title.to_lowercase())
-            })
+            .then_with(|| alpha(&a, &b))
     });
     continue_indices.truncate(CONTINUE_LIMIT);
     if !continue_indices.is_empty() {
-        rows.push(Row {
-            kind: RowKind::Continue,
-            indices: continue_indices,
-        });
+        rows.push(Row::new(RowKind::Continue, continue_indices));
     }
 
     let favorites: Vec<usize> = games
         .iter()
         .enumerate()
-        .filter(|(_, g)| g.favorite)
+        .filter(|(_, g)| !g.is_app && g.favorite)
         .map(|(i, _)| i)
         .collect();
     if !favorites.is_empty() {
-        rows.push(Row {
-            kind: RowKind::Favorites,
-            indices: favorites,
+        rows.push(Row::new(RowKind::Favorites, favorites));
+    }
+
+    // Свои коллекции: порядок игр — как добавляли; игра может
+    // быть в нескольких коллекциях.
+    for collection in collections {
+        let indices: Vec<usize> = collection
+            .game_ids
+            .iter()
+            .filter_map(|id| games.iter().position(|g| &g.id == id && !g.is_app))
+            .collect();
+        if !indices.is_empty() {
+            rows.push(Row::custom(
+                RowKind::Collection,
+                format!("collection:{}", collection.id),
+                collection.name.clone(),
+                indices,
+            ));
+        }
+    }
+
+    let apps: Vec<usize> = games
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.is_app)
+        .map(|(i, _)| i)
+        .collect();
+    if !apps.is_empty() {
+        rows.push(Row::new(RowKind::Apps, apps));
+    }
+
+    // Умные ряды. «Забытые»: много часов, но давно не запускали.
+    let mut forgotten: Vec<usize> = games
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            !g.is_app
+                && g.playtime_secs >= 10 * 3600
+                && g.last_played
+                    .map(|last| now - last >= 90 * 86_400)
+                    .unwrap_or(false)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    forgotten.sort_by(|&a, &b| {
+        games[b]
+            .playtime_secs
+            .cmp(&games[a].playtime_secs)
+            .then_with(|| alpha(&a, &b))
+    });
+    forgotten.truncate(15);
+    if !forgotten.is_empty() {
+        rows.push(Row::new(RowKind::Forgotten, forgotten));
+    }
+
+    // «Почти пройдено»: достижения строго выше 80% и не 100%.
+    let mut almost: Vec<usize> = games
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| {
+            !g.is_app
+                && g.extra
+                    .achievements_percent()
+                    .map(|pct| pct > 80 && pct < 100)
+                    .unwrap_or(false)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    almost.sort_by(|&a, &b| {
+        games[b]
+            .extra
+            .achievements_percent()
+            .cmp(&games[a].extra.achievements_percent())
+            .then_with(|| alpha(&a, &b))
+    });
+    if !almost.is_empty() {
+        rows.push(Row::new(RowKind::AlmostDone, almost));
+    }
+
+    // «Бэклог»: ни разу не запускали (нет last_played и запусков).
+    let mut backlog: Vec<usize> = games
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.is_app && g.last_played.is_none() && g.launch_count == 0)
+        .map(|(i, _)| i)
+        .collect();
+    backlog.sort_by(|&a, &b| alpha(&a, &b));
+    backlog.truncate(30);
+    if !backlog.is_empty() {
+        rows.push(Row::new(RowKind::Backlog, backlog));
+    }
+
+    // «Вдвоём на одном экране» по категориям Steam.
+    let coop: Vec<usize> = games
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.is_app && game_is_coop(g))
+        .map(|(i, _)| i)
+        .collect();
+    if !coop.is_empty() {
+        rows.push(Row::new(RowKind::Coop, coop));
+    }
+
+    // Топ жанров: не больше двух рядов, жанр — от трёх игр,
+    // ранжирование по суммарному времени в играх жанра.
+    {
+        use std::collections::HashMap;
+        let mut by_genre: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, game) in games.iter().enumerate() {
+            if game.is_app {
+                continue;
+            }
+            for genre in &game.extra.genres {
+                by_genre.entry(genre.clone()).or_default().push(i);
+            }
+        }
+        let mut genres: Vec<(String, Vec<usize>, u64)> = by_genre
+            .into_iter()
+            .filter(|(_, indices)| indices.len() >= 3)
+            .map(|(genre, mut indices)| {
+                indices.sort_by(|&a, &b| {
+                    games[b]
+                        .playtime_secs
+                        .cmp(&games[a].playtime_secs)
+                        .then_with(|| alpha(&a, &b))
+                });
+                indices.truncate(15);
+                let weight: u64 = indices.iter().map(|&i| games[i].playtime_secs).sum();
+                (genre, indices, weight)
+            })
+            .collect();
+        genres.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.len().cmp(&a.1.len()))
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
         });
+        for (genre, indices, _) in genres.into_iter().take(2) {
+            rows.push(Row::custom(
+                RowKind::Genre,
+                format!("genre:{}", genre.to_lowercase()),
+                genre,
+                indices,
+            ));
+        }
     }
 
     for (kind, sources) in [
@@ -126,11 +362,11 @@ pub fn build_rows(games: &[Game]) -> Vec<Row> {
         let indices: Vec<usize> = games
             .iter()
             .enumerate()
-            .filter(|(_, g)| sources.contains(&g.source))
+            .filter(|(_, g)| !g.is_app && sources.contains(&g.source))
             .map(|(i, _)| i)
             .collect();
         if !indices.is_empty() {
-            rows.push(Row { kind, indices });
+            rows.push(Row::new(kind, indices));
         }
     }
     rows
@@ -152,25 +388,335 @@ pub fn remembered_col(saved: Option<usize>, len: usize) -> usize {
     saved.unwrap_or(0).min(len.saturating_sub(1))
 }
 
-/// Поиск по названию: без учёта регистра, сначала совпадения с начала
-/// названия, затем вхождения подстроки. Пустой запрос — все игры.
-pub fn search_indices(games: &[Game], query: &str) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return (0..games.len()).collect();
-    }
-    let mut starts: Vec<usize> = Vec::new();
-    let mut contains: Vec<usize> = Vec::new();
-    for (i, game) in games.iter().enumerate() {
-        let title = game.title.to_lowercase();
-        if title.starts_with(&query) {
-            starts.push(i);
-        } else if title.contains(&query) {
-            contains.push(i);
+/// Нормализация для поиска: нижний регистр, ё→е, пунктуация —
+/// в пробелы, повторные пробелы схлопываются.
+pub fn normalize_search(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = true;
+    for ch in text.chars() {
+        let ch = ch.to_lowercase().next().unwrap_or(ch);
+        let ch = if ch == 'ё' { 'е' } else { ch };
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
         }
     }
-    starts.extend(contains);
-    starts
+    out.trim_end().to_string()
+}
+
+/// Транслитерация RU→EN (фонетическая): «дота» → "dota",
+/// «ведьмак» → "vedmak". Щ/ю/я — диграфы, ъ/ь опускаются.
+pub fn translit_ru_to_en(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        out.push_str(match ch {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "g",
+            'д' => "d",
+            'е' | 'э' => "e",
+            'ж' => "zh",
+            'з' => "z",
+            'и' | 'й' => "i",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "h",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "shch",
+            'ъ' | 'ь' => "",
+            'ы' => "y",
+            'ю' => "yu",
+            'я' => "ya",
+            other => {
+                out.push(other);
+                continue;
+            }
+        });
+    }
+    out
+}
+
+/// Транслитерация EN→RU (фонетическая, жадные диграфы):
+/// "dota" → «дота», "shch" → «щ», "witcher" → «витчер».
+pub fn translit_en_to_ru(text: &str) -> String {
+    const DIGRAPHS: [(&str, char); 10] = [
+        ("shch", 'щ'),
+        ("zh", 'ж'),
+        ("kh", 'х'),
+        ("ts", 'ц'),
+        ("ch", 'ч'),
+        ("sh", 'ш'),
+        ("yu", 'ю'),
+        ("ya", 'я'),
+        ("yo", 'е'),
+        ("je", 'е'),
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        if let Some((digraph, ru)) = DIGRAPHS.iter().find(|(d, _)| rest.starts_with(d)) {
+            out.push(*ru);
+            i += digraph.len();
+            continue;
+        }
+        out.push(match chars[i] {
+            'a' => 'а',
+            'b' => 'б',
+            'c' => 'к',
+            'd' => 'д',
+            'e' => 'е',
+            'f' => 'ф',
+            'g' => 'г',
+            'h' => 'х',
+            'i' => 'и',
+            'j' => 'й',
+            'k' => 'к',
+            'l' => 'л',
+            'm' => 'м',
+            'n' => 'н',
+            'o' => 'о',
+            'p' => 'п',
+            'q' => 'к',
+            'r' => 'р',
+            's' => 'с',
+            't' => 'т',
+            'u' => 'у',
+            'v' => 'в',
+            'w' => 'в',
+            'x' => 'х',
+            'y' => 'й',
+            'z' => 'з',
+            other => other,
+        });
+        i += 1;
+    }
+    out
+}
+
+/// Раскладка клавиатуры RU→EN: «вщеф» набрано вместо "dota"
+/// на русской раскладке — и наоборот в layout_en_to_ru.
+fn layout_convert(text: &str, ru_to_en: bool) -> String {
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбю";
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.";
+    let (from, to) = if ru_to_en { (RU, EN) } else { (EN, RU) };
+    text.chars()
+        .map(|ch| {
+            from.chars()
+                .position(|c| c == ch)
+                .and_then(|i| to.chars().nth(i))
+                .unwrap_or(ch)
+        })
+        .collect()
+}
+
+/// Все разумные прочтения запроса: оригинал, транслит в обе
+/// стороны и обе раскладки, с замыканием (раскладка → транслит:
+/// "ljnf" — «дота» на английской раскладке — даёт и "dota").
+/// Дубли убираются.
+pub fn search_variants(text: &str) -> Vec<String> {
+    let base = normalize_search(text);
+    let mut variants = vec![base];
+    for _ in 0..2 {
+        let mut next = variants.clone();
+        for v in &variants {
+            next.push(translit_ru_to_en(v));
+            next.push(translit_en_to_ru(v));
+            // Раскладка — только для слов от 3 букв: однобуквенный
+            // запрос иначе матчится с чужими играми ("a" → «ф»).
+            if v.chars().count() >= 3 {
+                next.push(normalize_search(&layout_convert(v, true)));
+                next.push(normalize_search(&layout_convert(v, false)));
+            }
+        }
+        next.retain(|v| !v.is_empty());
+        next.sort();
+        next.dedup();
+        if next == variants {
+            break;
+        }
+        variants = next;
+    }
+    variants
+}
+
+/// Прочтения названия: оригинал и транслит, но НЕ раскладки —
+/// иначе однобуквенный запрос матчится с чужими играми через
+/// клавиатурные соответствия букв названия.
+fn title_variants(title: &str) -> Vec<String> {
+    let base = normalize_search(title);
+    let mut variants = vec![
+        base.clone(),
+        translit_ru_to_en(&base),
+        translit_en_to_ru(&base),
+    ];
+    variants.sort();
+    variants.dedup();
+    variants
+}
+
+/// Поиск по названию с транслитом и раскладками: «дота» находит
+/// Dota 2, "dota" — «Доту», «ljrf» (не та раскладка) — тоже.
+/// Ранжирование: совпадение с начала названия, затем с начала
+/// слова, затем вхождение подстроки. Пустой запрос — все игры.
+pub fn search_indices(games: &[Game], query: &str) -> Vec<usize> {
+    let query_variants = search_variants(query);
+    if query_variants.is_empty() {
+        return (0..games.len()).collect();
+    }
+    let mut prefix: Vec<usize> = Vec::new();
+    let mut word_prefix: Vec<usize> = Vec::new();
+    let mut contains: Vec<usize> = Vec::new();
+    for (i, game) in games.iter().enumerate() {
+        let title_variants = title_variants(&game.title);
+        let mut rank = None;
+        for q in &query_variants {
+            for title in &title_variants {
+                let r = if title.starts_with(q.as_str()) {
+                    Some(0)
+                } else if title.split(' ').any(|word| word.starts_with(q.as_str())) {
+                    Some(1)
+                } else if title.contains(q.as_str()) {
+                    Some(2)
+                } else {
+                    None
+                };
+                if r.is_some() && (rank.is_none() || r < rank) {
+                    rank = r;
+                }
+            }
+            if rank == Some(0) {
+                break;
+            }
+        }
+        match rank {
+            Some(0) => prefix.push(i),
+            Some(1) => word_prefix.push(i),
+            Some(_) => contains.push(i),
+            None => {}
+        }
+    }
+    prefix.extend(word_prefix);
+    prefix.extend(contains);
+    prefix
+}
+
+/// Сортировка экрана «Все игры».
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AllSort {
+    #[default]
+    Alpha,
+    Playtime,
+    LastPlayed,
+    Size,
+}
+
+impl AllSort {
+    pub const ALL: [AllSort; 4] = [
+        AllSort::Alpha,
+        AllSort::Playtime,
+        AllSort::LastPlayed,
+        AllSort::Size,
+    ];
+
+    pub fn title_key(self) -> &'static str {
+        match self {
+            AllSort::Alpha => "sort_alpha",
+            AllSort::Playtime => "sort_playtime",
+            AllSort::LastPlayed => "sort_last_played",
+            AllSort::Size => "sort_size",
+        }
+    }
+
+    pub fn next(self) -> AllSort {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Индексы «Всех игр»: фильтр по источнику (`None` — все,
+/// Steam включает ярлыки) + сортировка. Алфавит — без учёта
+/// регистра и с ё=е; остальные — по убыванию, ничьи по алфавиту.
+#[cfg(test)]
+pub fn all_games_indices(games: &[Game], sort: AllSort, source: Option<Source>) -> Vec<usize> {
+    all_games_indices_filtered(games, sort, source, None, None)
+}
+
+/// «Все игры» с фильтрами коллекции и тега поверх источника.
+/// Приложения (is_app) в «Все игры» не попадают — у них свой ряд.
+pub fn all_games_indices_filtered(
+    games: &[Game],
+    sort: AllSort,
+    source: Option<Source>,
+    collection: Option<&Collection>,
+    tag: Option<&str>,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = games
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.is_app)
+        .filter(|(_, g)| {
+            collection
+                .map(|c| c.game_ids.iter().any(|id| id == &g.id))
+                .unwrap_or(true)
+        })
+        .filter(|(_, g)| {
+            tag.map(|want| {
+                g.tags
+                    .iter()
+                    .any(|t| t.to_lowercase() == want.to_lowercase())
+            })
+            .unwrap_or(true)
+        })
+        .filter(|(_, g)| match &source {
+            None => true,
+            Some(Source::Steam) => matches!(g.source, Source::Steam | Source::SteamShortcut),
+            Some(want) => &g.source == want,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let alpha = |a: &usize, b: &usize| {
+        normalize_search(&games[*a].title).cmp(&normalize_search(&games[*b].title))
+    };
+    match sort {
+        AllSort::Alpha => indices.sort_by(alpha),
+        AllSort::Playtime => indices.sort_by(|a, b| {
+            games[*b]
+                .playtime_secs
+                .cmp(&games[*a].playtime_secs)
+                .then_with(|| alpha(a, b))
+        }),
+        AllSort::LastPlayed => indices.sort_by(|a, b| {
+            games[*b]
+                .last_played
+                .cmp(&games[*a].last_played)
+                .then_with(|| alpha(a, b))
+        }),
+        AllSort::Size => indices.sort_by(|a, b| {
+            games[*b]
+                .size_on_disk
+                .unwrap_or(0)
+                .cmp(&games[*a].size_on_disk.unwrap_or(0))
+                .then_with(|| alpha(a, b))
+        }),
+    }
+    indices
 }
 
 #[cfg(test)]
@@ -205,6 +751,7 @@ mod tests {
             vec![
                 RowKind::Continue,
                 RowKind::Favorites,
+                RowKind::Backlog,
                 RowKind::Steam,
                 RowKind::Epic,
                 RowKind::Local,
@@ -215,7 +762,7 @@ mod tests {
         assert_eq!(rows[0].indices, vec![1, 0, 3]);
         assert_eq!(rows[1].indices, vec![0]);
         // Steam-ряд включает не-Steam ярлык.
-        assert_eq!(rows[2].indices, vec![0, 1, 2, 6]);
+        assert_eq!(rows[3].indices, vec![0, 1, 2, 6]);
     }
 
     #[test]
@@ -265,10 +812,53 @@ mod tests {
     }
 
     #[test]
+    fn search_translit_and_layout_both_ways() {
+        let games = library();
+        // RU-запрос находит EN-название и наоборот.
+        assert_eq!(search_indices(&games, "дота"), vec![1]);
+        assert_eq!(search_indices(&games, "киберпанк"), Vec::<usize>::new());
+        assert_eq!(search_indices(&games, "cyber"), vec![0]);
+        // Не та раскладка: "ljnf" — «дота» на английской
+        // клавиатуре, «вщеф» — dota на русской.
+        assert_eq!(search_indices(&games, "ljnf"), vec![1]);
+        assert_eq!(search_indices(&games, "вщеф"), vec![1]);
+        let ru_games = vec![Game::steam(1, "Ведьмак 3".into())];
+        assert_eq!(search_indices(&ru_games, "vedmak"), vec![0]);
+        assert_eq!(search_indices(&ru_games, "ведьмак"), vec![0]);
+        assert_eq!(translit_ru_to_en("щука"), "shchuka");
+        assert_eq!(translit_en_to_ru("shchuka"), "щука");
+    }
+
+    #[test]
+    fn all_games_sort_and_filter() {
+        let mut games = library();
+        games[0].playtime_secs = 100;
+        games[1].playtime_secs = 900;
+        games[0].size_on_disk = Some(50);
+        games[2].size_on_disk = Some(900);
+        let alpha = all_games_indices(&games, AllSort::Alpha, None);
+        assert_eq!(games[alpha[0]].title, "Apex Ridge");
+        let by_time = all_games_indices(&games, AllSort::Playtime, None);
+        assert_eq!(by_time[0], 1);
+        let by_size = all_games_indices(&games, AllSort::Size, None);
+        assert_eq!(by_size[0], 2);
+        let steam = all_games_indices(&games, AllSort::Alpha, Some(Source::Steam));
+        assert_eq!(steam.len(), 4); // 3 Steam + ярлык
+        let local = all_games_indices(&games, AllSort::Alpha, Some(Source::Local));
+        assert_eq!(local, vec![3]);
+        assert_eq!(AllSort::Alpha.next(), AllSort::Playtime);
+    }
+
+    #[test]
     fn row_ids_round_trip() {
         for kind in [
             RowKind::Continue,
             RowKind::Favorites,
+            RowKind::Apps,
+            RowKind::Forgotten,
+            RowKind::AlmostDone,
+            RowKind::Backlog,
+            RowKind::Coop,
             RowKind::Steam,
             RowKind::Epic,
             RowKind::Gog,
@@ -279,5 +869,57 @@ mod tests {
             assert_eq!(RowKind::from_id(kind.id()), Some(kind));
         }
         assert_eq!(RowKind::from_id("нет"), None);
+    }
+
+    #[test]
+    fn smart_rows_collections_apps_coop_and_genres() {
+        let now = 1_800_000_000i64;
+        let mut forgotten = Game::steam(1, "Forgotten".into());
+        forgotten.playtime_secs = 50 * 3600;
+        forgotten.last_played = Some(now - 200 * 86_400);
+        forgotten.extra.genres = vec!["RPG".into()];
+        let mut almost = Game::steam(2, "Almost".into());
+        almost.last_played = Some(now - 86_400);
+        almost.extra.achievements_unlocked = Some(9);
+        almost.extra.achievements_total = Some(10);
+        almost.extra.genres = vec!["RPG".into()];
+        almost.extra.categories = vec!["Shared/Split Screen Co-op".into()];
+        let mut backlog = Game::steam(3, "Backlog".into());
+        backlog.extra.genres = vec!["RPG".into()];
+        let mut app = Game::local(PathBuf::from("/apps/discord.exe"));
+        app.title = "Discord".into();
+        app.is_app = true;
+        let games = vec![forgotten, almost, backlog, app];
+        let collections = vec![Collection {
+            id: "c1".into(),
+            name: "Вечером".into(),
+            game_ids: vec!["steam:2".into(), "steam:1".into()],
+        }];
+        let rows = build_rows_at(&games, &collections, now);
+        let by_id = |id: &str| rows.iter().find(|r| r.id == id).map(|r| r.indices.clone());
+        assert_eq!(by_id("collection:c1"), Some(vec![1, 0]));
+        assert_eq!(by_id("apps"), Some(vec![3]));
+        assert_eq!(by_id("forgotten"), Some(vec![0]));
+        assert_eq!(by_id("almost_done"), Some(vec![1]));
+        assert_eq!(by_id("backlog"), Some(vec![2]));
+        assert_eq!(by_id("coop"), Some(vec![1]));
+        assert_eq!(by_id("genre:rpg").map(|v| v.len()), Some(3));
+        // Приложение не попадает в «Все игры» и локальный ряд.
+        assert!(!all_games_indices(&games, AllSort::Alpha, None).contains(&3));
+        assert!(by_id("local").is_none());
+        // Фильтры коллекции/тега.
+        let mut tagged = games.clone();
+        tagged[0].tags = vec!["кооп".into()];
+        assert_eq!(
+            all_games_indices_filtered(&tagged, AllSort::Alpha, None, None, Some("Кооп")),
+            vec![0]
+        );
+        assert_eq!(
+            all_games_indices_filtered(&games, AllSort::Alpha, None, Some(&collections[0]), None)
+                .len(),
+            2
+        );
+        assert!(is_coop_category("Кооператив"));
+        assert!(!is_coop_category("Single-player"));
     }
 }
