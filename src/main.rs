@@ -7,7 +7,9 @@
 mod app;
 mod backdrop;
 mod cache;
+mod discord;
 mod exe_icon;
+mod gallery;
 mod gamepad;
 mod i18n;
 mod icon;
@@ -19,13 +21,18 @@ mod log;
 mod model;
 mod net;
 mod proc_watch;
+mod product;
 mod profiles;
+mod remote;
 mod rows;
+mod save_backup;
 mod self_update;
 mod sha256;
 mod single_instance;
 mod sound;
 mod steam;
+mod store_net;
+mod system_ctl;
 mod tasks;
 mod theme;
 mod uninstall;
@@ -96,7 +103,30 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     };
-    // Остатки самообновления прошлого запуска.
+    // Самообновление: если новая версия не подтвердила успешный
+    // старт в прошлый раз — откат на предыдущий exe и его запуск.
+    // Если мы первая попытка новой версии — через SUCCESS_DELAY
+    // подтверждаем успех (процесс дожил и работает).
+    if let Ok(exe) = std::env::current_exe() {
+        let config_dir = model::Library::config_dir();
+        match self_update::check_pending_update(&config_dir, &exe, env!("CARGO_PKG_VERSION")) {
+            self_update::StartupUpdateAction::RolledBack(restored) => {
+                log::error("самообновление: запускаем восстановленную предыдущую версию");
+                let _ = std::process::Command::new(&restored).spawn();
+                return Ok(());
+            }
+            self_update::StartupUpdateAction::FirstLaunchOfNew => {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(
+                        self_update::SUCCESS_DELAY_SECS,
+                    ));
+                    self_update::mark_update_success(&config_dir, &exe);
+                });
+            }
+            _ => {}
+        }
+    }
+    // Остатки самообновления прошлого запуска (маркер отката уважается).
     self_update::cleanup_old_exe();
     // Настройки активного профиля читаем до создания окна:
     // fullscreen по умолчанию, как у приставки; в оконном режиме
@@ -109,10 +139,14 @@ fn main() -> eframe::Result<()> {
     };
     // Отладка/скриншоты: PLAYDECK_WINDOW=3440x1440 — окно заданного
     // размера без fullscreen (проверка масштаба на разных экранах).
+    // Env-хук только в debug / с фичей dev-hooks (снапшоты).
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     let debug_window = std::env::var("PLAYDECK_WINDOW").ok().and_then(|text| {
         let (w, h) = text.split_once('x')?;
         Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
     });
+    #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+    let debug_window: Option<[f32; 2]> = None;
     let fullscreen = debug_window.is_none() && (settings.fullscreen || settings.kiosk);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -130,7 +164,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     let mut instance_guard = instance_guard;
-    eframe::run_native(
+    let result = eframe::run_native(
         "PlayDeck",
         options,
         Box::new(move |cc| {
@@ -145,7 +179,13 @@ fn main() -> eframe::Result<()> {
             ));
             Ok(Box::new(app))
         }),
-    )
+    );
+    // Дебаунс-сохранение профилей: дожидаемся фоновой записи,
+    // чтобы последние изменения не потерялись при выходе.
+    if !profiles::flush_saves() {
+        log::error("выход: отложенное сохранение профилей не завершилось за 10 с");
+    }
+    result
 }
 
 /// Onest (SIL OFL 1.1, см. assets/fonts/OFL.txt) — шрифт, спроектированный
