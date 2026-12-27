@@ -5,41 +5,214 @@ use std::process::Command;
 /// for Cyrillic, used for the whole Russian console UI. The font
 /// binaries are not committed; pinned static weights are fetched from
 /// Google Fonts at build time (or reused from assets/fonts if present).
-const FONTS: [(&str, &str); 3] = [
+///
+/// Every font is verified against a pinned SHA-256 (third tuple item):
+/// a cached or local copy whose hash does not match is re-downloaded,
+/// and a download whose hash does not match fails the build instead of
+/// silently embedding a corrupted or substituted font. The hashes were
+/// taken from a fresh download of the pinned URLs below; when bumping
+/// the font version, update URL and hash together.
+const FONTS: [(&str, &str, &str); 3] = [
     (
         "Onest-Regular.ttf",
         "https://fonts.gstatic.com/s/onest/v11/gNMZW3F-SZuj7zOT0IfSjTS16cPh9R-Zsg.ttf",
+        "5d27bd7fe4b79e94bbe64e7eed75a2ab9921dd603b2cf02ceb9a19150de48f2c",
     ),
     (
         "Onest-SemiBold.ttf",
         "https://fonts.gstatic.com/s/onest/v11/gNMZW3F-SZuj7zOT0IfSjTS16cPhKxiZsg.ttf",
+        "030d1bae9b38f45a1d821bf9d76006450982b41c3ab96cd0c72960e01e674436",
     ),
     (
         "Onest-ExtraBold.ttf",
         "https://fonts.gstatic.com/s/onest/v11/gNMZW3F-SZuj7zOT0IfSjTS16cPhdRiZsg.ttf",
+        "4cf0e47ff070235a29cb76c3f218f04c8d95302017c6480b4980d7f51b76e2a6",
     ),
 ];
 
+/// SHA-256 hex digest of a file, or None if it cannot be read.
+/// Implemented here (FIPS 180-4) so the build needs no extra
+/// dependency just to verify three pinned font files.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+fn file_matches(path: &PathBuf, expected_sha256: &str) -> bool {
+    std::fs::read(path)
+        .map(|bytes| sha256_hex(&bytes) == expected_sha256)
+        .unwrap_or(false)
+}
+
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    for (name, url) in FONTS {
+    for (name, url, sha256) in FONTS {
         println!("cargo:rerun-if-changed=assets/fonts/{name}");
         let out = out_dir.join(name);
+        // Already fetched earlier and intact — nothing to do.
+        if file_matches(&out, sha256) {
+            continue;
+        }
         let local = PathBuf::from("assets/fonts").join(name);
         if local.exists() {
-            std::fs::copy(&local, &out).expect("copy local font");
-            continue;
+            if file_matches(&local, sha256) {
+                std::fs::copy(&local, &out).expect("copy local font");
+                continue;
+            }
+            println!(
+                "cargo:warning={name} in assets/fonts does not match the pinned SHA-256, \
+                 re-downloading instead of embedding it"
+            );
         }
-        if out.exists() && std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) > 50_000 {
-            continue;
-        }
+        // Download to a temp name and verify before it becomes the
+        // font the binary embeds: a truncated or substituted file
+        // must fail the build, not ship.
+        let tmp = out_dir.join(format!("{name}.download"));
         let status = Command::new("curl")
             .args(["-fsSL", "-o"])
-            .arg(&out)
+            .arg(&tmp)
             .arg(url)
             .status()
             .expect("run curl to download Onest font");
         assert!(status.success(), "downloading {name} failed");
+        if !file_matches(&tmp, sha256) {
+            let got = std::fs::read(&tmp)
+                .map(|bytes| sha256_hex(&bytes))
+                .unwrap_or_else(|_| "<unreadable>".into());
+            let _ = std::fs::remove_file(&tmp);
+            panic!(
+                "{name} SHA-256 mismatch: expected {sha256}, got {got}. \
+                 Refusing to embed an unverified font; if Google Fonts \
+                 republished Onest, update the URL and hash in build.rs together."
+            );
+        }
+        std::fs::rename(&tmp, &out).expect("move verified font into OUT_DIR");
     }
     embed_windows_icon();
 }
@@ -86,7 +259,8 @@ fn encode_png(size: usize, rgba: &[u8]) -> Vec<u8> {
     }
     let mut zlib = vec![0x78, 0x01];
     for chunk in raw.chunks(65535) {
-        let last = chunk.len() < 65535 || chunk.as_ptr() as usize + chunk.len() >= raw.as_ptr() as usize + raw.len();
+        let last = chunk.len() < 65535
+            || chunk.as_ptr() as usize + chunk.len() >= raw.as_ptr() as usize + raw.len();
         zlib.push(if last { 1 } else { 0 });
         let len = chunk.len() as u16;
         zlib.extend_from_slice(&len.to_le_bytes());
