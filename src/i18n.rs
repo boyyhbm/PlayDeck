@@ -50,7 +50,7 @@ pub fn tr(lang: Lang, key: &str) -> &str {
         "row_browser" => ("Браузерные", "Browser games"),
         "row_search" => ("Результаты поиска", "Search results"),
         // Hero / подсказки
-        "play" => ("▶  Играть", "▶  Play"),
+        "play" => ("Играть", "Play"),
         "hint_play" => ("Играть", "Play"),
         "hint_choose" => ("Выбрать", "Select"),
         "hint_power" => ("Питание", "Power"),
@@ -72,8 +72,8 @@ pub fn tr(lang: Lang, key: &str) -> &str {
         "never_played" => ("Ещё не запускалась", "Never played"),
         "today" => ("сегодня", "today"),
         "yesterday" => ("вчера", "yesterday"),
-        "days_ago" => ("дн. назад", "days ago"),
-        "months_ago" => ("мес. назад", "months ago"),
+        "days_ago" => ("дней назад", "days ago"),
+        "months_ago" => ("месяцев назад", "months ago"),
         "hours_short" => ("ч", "h"),
         "minutes_short" => ("мин", "min"),
         "of" => ("из", "of"),
@@ -186,7 +186,7 @@ pub fn tr(lang: Lang, key: &str) -> &str {
         "playing_now" => ("сейчас играет", "playing now"),
         "profile_games" => ("игр", "games"),
         "profile_hours" => ("часов", "hours"),
-        "profile_launches" => ("запусков", "launches"),
+        "profile_launches" => ("запусков игр", "game launches"),
         "profile_favorites" => ("в избранном", "favorites"),
         "profile_genre_unknown" => ("любимый жанр пока неизвестен", "favorite genre unknown yet"),
         "profile_last_active" => ("последний раз", "last active"),
@@ -375,6 +375,7 @@ pub fn tr(lang: Lang, key: &str) -> &str {
         "toast_browser_added" => ("Браузерная игра добавлена", "Browser game added"),
         "toast_restart_failed" => ("Не удалось перезапуститься: {error}. Закрой и открой PlayDeck вручную", "Restart failed: {error}. Close and reopen PlayDeck manually"),
         "toast_exe_path_failed" => ("Не удалось определить путь exe: {error}", "Couldn't determine the exe path: {error}"),
+        "toast_save_failed" => ("Не удалось сохранить данные: {error}", "Couldn't save your data: {error}"),
         // --- Диалоги ---
         "dlg_launch_first" => ("Запустить «{name}» впервые?", "Launch \u{201c}{name}\u{201d} for the first time?"),
         "dlg_launch_temp" => ("Запустить «{name}» из временной папки?", "Launch \u{201c}{name}\u{201d} from a temp folder?"),
@@ -428,19 +429,19 @@ pub fn tr(lang: Lang, key: &str) -> &str {
         "chip_install_incomplete" => ("Установка не завершена", "Install incomplete"),
         "chip_friends" => ("Друзей в игре: {n}", "Friends in game: {n}"),
         "chip_cloud" => ("Облако: {when}", "Cloud: {when}"),
-        "minutes_ago" => ("{n} мин назад", "{n} min ago"),
-        "hours_ago" => ("{n} ч назад", "{n} h ago"),
+        "minutes_ago" => ("{n} минут назад", "{n} minutes ago"),
+        "hours_ago" => ("{n} часов назад", "{n} hours ago"),
         "just_now" => ("только что", "just now"),
-        "weeks_ago" => ("{n} нед. назад", "{n} weeks ago"),
+        "weeks_ago" => ("{n} недели назад", "{n} weeks ago"),
         "profile_label" => ("Профиль", "Profile"),
-        "profile_value" => ("{name} · игр: {games} · часов: {hours}  ›", "{name} · games: {games} · hours: {hours}  ›"),
+        "profile_value" => ("{name} · игр: {games} · {hours}  ›", "{name} · games: {games} · {hours}  ›"),
         "cache_mb" => ("{n} МБ  ›", "{n} MB  ›"),
         "update_installed_restart" => ("{v} установлена, перезапустить  ›", "{v} installed, restart  ›"),
         "update_failed_retry" => ("ошибка, попробовать снова  ›", "failed, retry  ›"),
         "update_available_value" => ("доступна {v}  ›", "{v} available  ›"),
         "boot_tagline" => ("Твой компьютер. Твоя приставка.", "Your PC. Your console."),
         "boot_skip" => ("Нажми любую кнопку, чтобы пропустить", "Press any button to skip"),
-        "diag_profile" => ("Профиль: {name} ({id}) · игр: {games} · часов: {hours} · запусков: {launches} · любимый жанр: {genre}", "Profile: {name} ({id}) · games: {games} · hours: {hours} · launches: {launches} · favorite genre: {genre}"),
+        "diag_profile" => ("Профиль: {name} ({id}) · игр: {games} · {hours} в играх · запусков игр: {launches} · любимый жанр: {genre}", "Profile: {name} ({id}) · games: {games} · {hours} played · game launches: {launches} · favorite genre: {genre}"),
         "diag_genre_unknown" => ("пока неизвестен", "unknown yet"),
         "diag_data_folder" => ("Папка данных", "Data folder"),
         "diag_log" => ("Лог", "Log"),
@@ -491,6 +492,26 @@ pub fn tr(lang: Lang, key: &str) -> &str {
             "Новый exe пуст, замена отменена",
             "New exe is empty, replacement cancelled",
         ),
+
+        // --- Пакет C: человеческие числа, сцены, диагностика ---
+        "stick_center" => ("в центре", "centered"),
+        "size_empty" => ("пусто", "empty"),
+        "search_physical_hint" => ("Можно печатать с обычной клавиатуры", "You can also type on a physical keyboard"),
+        "search_found" => ("Найдено игр: {n}", "Games found: {n}"),
+        "profile_genre" => ("любимый жанр: {genre}", "favorite genre: {genre}"),
+        "profile_switch_failed" => ("Не удалось переключиться на профиль", "Couldn't switch profile"),
+        "profile_delete_failed" => ("Не удалось удалить профиль", "Couldn't delete the profile"),
+        "game_description" => ("Об игре", "About this game"),
+        "diag_warning_title" => ("Диагностика — для поддержки", "Diagnostics — for support"),
+        "diag_warning_sub" => ("Здесь технические детали: пути файлов, задачи и последние ошибки. Обычно сюда заглядывают, когда что-то пошло не так и нужно показать это поддержке.", "Technical details live here: file paths, tasks and recent errors. You usually look here when something went wrong and support needs to see it."),
+        "diag_profiles_file" => ("Файл профилей", "Profiles file"),
+        "diag_crash_log" => ("Лог аварийных завершений", "Crash log"),
+        "diag_version_label" => ("Версия PlayDeck", "PlayDeck version"),
+        "toast_open_failed" => ("Не удалось открыть: {error}", "Couldn't open: {error}"),
+        "form_url_empty" => ("Вставь ссылку на игру", "Paste a link to the game"),
+        "ob_hint" => ("A / Enter — выбрать · B / Esc — назад", "A / Enter — select · B / Esc — back"),
+        "settings_scroll_more" => ("листай ниже", "scroll for more"),
+        "autostart_error" => ("Не удалось изменить автозапуск: {error}", "Couldn't change autostart: {error}"),
         _ => return key,
     };
     match lang {
@@ -819,6 +840,7 @@ pub const ALL_KEYS: &[&str] = &[
     "toast_browser_added",
     "toast_restart_failed",
     "toast_exe_path_failed",
+    "toast_save_failed",
     "dlg_launch_first",
     "dlg_launch_temp",
     "dlg_launch_first_sub",
@@ -910,6 +932,24 @@ pub const ALL_KEYS: &[&str] = &[
     "err_update_too_big",
     "err_update_empty",
     "err_update_empty_exe",
+    "stick_center",
+    "size_empty",
+    "search_physical_hint",
+    "search_found",
+    "profile_genre",
+    "profile_switch_failed",
+    "profile_delete_failed",
+    "game_description",
+    "diag_warning_title",
+    "diag_warning_sub",
+    "diag_profiles_file",
+    "diag_crash_log",
+    "diag_version_label",
+    "toast_open_failed",
+    "form_url_empty",
+    "ob_hint",
+    "settings_scroll_more",
+    "autostart_error",
 ];
 // ALL_KEYS:END
 
@@ -919,8 +959,8 @@ mod tests {
 
     #[test]
     fn translations_exist_and_fallback_is_visible() {
-        assert_eq!(tr(Lang::Ru, "play"), "▶  Играть");
-        assert_eq!(tr(Lang::En, "play"), "▶  Play");
+        assert_eq!(tr(Lang::Ru, "play"), "Играть");
+        assert_eq!(tr(Lang::En, "play"), "Play");
         assert_eq!(tr(Lang::En, "row_favorites"), "Favorites");
         assert_eq!(tr(Lang::Ru, "нет_такого_ключа"), "нет_такого_ключа");
         assert_eq!(Lang::from_settings("en"), Lang::En);
