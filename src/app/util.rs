@@ -234,7 +234,11 @@ pub(super) fn stick_visualizer(
 ) {
     ui.vertical(|ui| {
         ui.set_width(size);
-        ui.label(egui::RichText::new(title).size(15.5).color(theme.muted));
+        ui.label(
+            egui::RichText::new(title)
+                .size(type_scale::BODY_SMALL)
+                .color(theme.muted),
+        );
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
         let painter = ui.painter();
         let center = rect.center();
@@ -255,7 +259,7 @@ pub(super) fn stick_visualizer(
                 center + Vec2::new(0.0, dz_radius * 0.55),
                 Align2::CENTER_CENTER,
                 format_percent(deadzone),
-                semibold(13.0),
+                tabular(type_scale::MICRO),
                 theme.accent,
             );
         }
@@ -293,7 +297,7 @@ pub(super) fn stick_visualizer(
         ui.label(
             egui::RichText::new(format_stick(lang, value, deadzone))
                 .color(theme.muted)
-                .size(14.5),
+                .size(type_scale::CAPTION),
         );
     });
 }
@@ -305,10 +309,44 @@ pub(super) fn stick_visualizer(
 /// 4K → 2.0, ultrawide 3440×1440 → ~1.33 (ширина при этом шире
 /// холста, раскладка тянется по краям). Поверх — настройка пользователя.
 pub(super) fn auto_ui_scale(logical_height: f32, user_scale: f32) -> f32 {
+    // Пользовательский масштаб — до 150% (доступность).
     if logical_height <= 0.0 {
-        return user_scale.clamp(0.8, 1.3);
+        return user_scale.clamp(0.8, 1.5);
     }
-    ((logical_height / 1080.0).clamp(0.62, 2.0) * user_scale.clamp(0.8, 1.3)).clamp(0.5, 2.6)
+    ((logical_height / 1080.0).clamp(0.62, 2.0) * user_scale.clamp(0.8, 1.5)).clamp(0.5, 3.0)
+}
+
+/// Ошибка backend для UI без протекания русского в EN:
+/// известный i18n-ключ переводится; русская строка в английском
+/// интерфейсе заменяется общим сообщением (детали уже в логе);
+/// остальное (ошибки ОС на языке системы) проходит как есть.
+pub(super) fn localize_error(lang: Lang, raw: &str, fallback_key: &'static str) -> String {
+    let translated = tr(lang, raw);
+    if translated != raw {
+        return translated.to_string();
+    }
+    if lang == Lang::En && raw.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) {
+        return tr(lang, fallback_key).to_string();
+    }
+    raw.to_string()
+}
+
+/// Компактная дата топбара: «пн, 27 дек» / "Mon, Dec 27".
+pub(super) fn compact_date(lang: Lang, weekday: usize, day: u32, month: usize) -> String {
+    const RU_WEEKDAYS: [&str; 7] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
+    const EN_WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const RU_MONTHS: [&str; 12] = [
+        "янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек",
+    ];
+    const EN_MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let weekday = weekday.min(6);
+    let month = month.min(11);
+    match lang {
+        Lang::Ru => format!("{}, {} {}", RU_WEEKDAYS[weekday], day, RU_MONTHS[month]),
+        Lang::En => format!("{}, {} {}", EN_WEEKDAYS[weekday], EN_MONTHS[month], day),
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +422,25 @@ mod tests {
             format_last_played_at(Lang::Ru, now - 3 * 3600, now),
             "3 часа назад"
         );
+    }
+
+    #[test]
+    fn errors_do_not_leak_russian_into_english() {
+        // Известный ключ переводится.
+        assert_eq!(
+            localize_error(Lang::En, "err_already_running", "toast_generic_error"),
+            tr(Lang::En, "err_already_running")
+        );
+        // Русская строка backend в EN — общее сообщение.
+        let leaked = localize_error(Lang::En, "не удалось открыть папку", "toast_generic_error");
+        assert_eq!(leaked, tr(Lang::En, "toast_generic_error"));
+        // В RU та же строка проходит как есть.
+        assert_eq!(
+            localize_error(Lang::Ru, "не удалось открыть папку", "toast_generic_error"),
+            "не удалось открыть папку"
+        );
+        assert_eq!(compact_date(Lang::Ru, 0, 27, 11), "пн, 27 дек");
+        assert_eq!(compact_date(Lang::En, 0, 27, 11), "Mon, Dec 27");
     }
 
     #[test]
