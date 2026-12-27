@@ -7,74 +7,247 @@ impl PlayDeck {
 
     pub(super) fn draw_settings(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(
+        let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Background,
             egui::Id::new("settings_dim"),
-        ))
-        .rect_filled(screen, CornerRadius::ZERO, alpha(Color32::BLACK, 176));
+        ));
+        // Размытый фон игры под настройками + вуаль темы.
+        self.draw_overlay_backdrop(&painter, screen, ScreenKind::Settings, 190);
 
-        // Окно влезает в маленькие экраны: размер от экрана, список
-        // прокручивается, ширина строк — от доступной ширины.
-        let window_w = 1060.0_f32.min(screen.width() - 32.0).max(560.0);
+        let window_w = 1240.0_f32.min(screen.width() - 32.0).max(680.0);
         let window_h = if self.settings_mode == SettingsMode::List {
             (screen.height() * 0.92).min(screen.height() - 24.0)
         } else {
-            640.0_f32.min(screen.height() - 24.0)
+            680.0_f32.min(screen.height() - 24.0)
         };
+        let progress = self.transition_progress(ScreenKind::Settings);
+        let slide = (1.0 - progress) * 36.0;
         egui::Window::new(self.t("settings"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, slide))
             .fixed_size(Vec2::new(window_w, window_h))
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(13, 17, 29))
-                    .corner_radius(CornerRadius::same(24))
+                    .fill(self.theme.surface)
+                    .corner_radius(CornerRadius::same(26))
                     .inner_margin(egui::Margin::same(30))
-                    .stroke(Stroke::new(1.0_f32, alpha(INK, 44))),
+                    .stroke(Stroke::new(1.0_f32, alpha(self.theme.ink, 44))),
             )
             .show(ctx, |ui| {
                 ui.set_width(window_w - 60.0);
                 self.settings_header(ui);
                 match self.settings_mode.clone() {
                     SettingsMode::List => {
-                        egui::ScrollArea::vertical()
-                            .max_height((window_h - 190.0).max(200.0))
-                            .show(ui, |ui| {
-                                ui.set_width(window_w - 88.0);
-                                self.settings_list(ui, ctx);
+                        ui.horizontal_top(|ui| {
+                            // Разделы слева.
+                            ui.vertical(|ui| {
+                                ui.set_width(248.0);
+                                self.settings_sections(ui);
                             });
+                            ui.add_space(18.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(window_w - 60.0 - 248.0 - 18.0);
+                                self.settings_search_bar(ui);
+                                egui::ScrollArea::vertical()
+                                    .max_height((window_h - 250.0).max(200.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(window_w - 60.0 - 248.0 - 46.0);
+                                        self.settings_list(ui, ctx);
+                                    });
+                            });
+                        });
                     }
                     SettingsMode::Deadzone => self.settings_deadzone(ui),
                     SettingsMode::Tester => self.settings_tester(ui),
                     SettingsMode::Remap(action) => self.settings_remap(ui, &action),
+                    SettingsMode::Diagnostics => self.settings_diagnostics(ui),
+                    SettingsMode::About => self.settings_about(ui, ctx),
                 }
                 self.settings_footer(ui);
             });
     }
 
+    /// Колонка разделов слева: фокус геймпадом (влево из списка /
+    /// LT-RT / Tab), мышью — клик.
+    fn settings_sections(&mut self, ui: &mut egui::Ui) {
+        let mut clicked: Option<SettingsSection> = None;
+        for section in SettingsSection::ALL {
+            let active = section == self.settings_section && self.settings_query.is_empty();
+            let focused = self.settings_focus_sections && section == self.settings_section;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(248.0, 56.0), Sense::click());
+            let painter = ui.painter().clone();
+            if active {
+                painter.rect_filled(rect, CornerRadius::same(16), alpha(self.theme.accent, 52));
+            }
+            if focused {
+                painter.rect_stroke(
+                    rect.expand(2.5),
+                    CornerRadius::same(18),
+                    Stroke::new(2.5_f32, self.theme.ink),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if active {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.left(), rect.top() + 12.0),
+                        Vec2::new(4.0, rect.height() - 24.0),
+                    ),
+                    CornerRadius::same(2),
+                    self.theme.accent,
+                );
+            }
+            painter.text(
+                Pos2::new(rect.left() + 22.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                self.t(section.title_key()),
+                semibold(type_scale::BODY),
+                if active {
+                    self.theme.ink
+                } else {
+                    self.theme.muted
+                },
+            );
+            if resp.hovered() && self.mouse_moved {
+                // Мышь только подсвечивает при реальном движении.
+                if self.last_input_kind == InputKind::Mouse {
+                    clicked = Some(section);
+                }
+            }
+            if resp.clicked() {
+                clicked = Some(section);
+                self.settings_focus_sections = false;
+            }
+            ui.add_space(6.0);
+        }
+        if let Some(section) = clicked {
+            if section != self.settings_section {
+                self.settings_section = section;
+                self.settings_focus = 0;
+                self.settings_query.clear();
+                self.feedback(UiSound::Move);
+            }
+        }
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(self.t("settings_sections_hint"))
+                .color(self.theme.muted)
+                .size(type_scale::MICRO),
+        );
+    }
+
+    /// Поиск по настройкам: поле-кнопка открывает экранную
+    /// клавиатуру, запрос фильтрует все разделы.
+    fn settings_search_bar(&mut self, ui: &mut egui::Ui) {
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, CornerRadius::same(14), alpha(self.theme.ink, 16));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(14),
+            Stroke::new(
+                1.2_f32,
+                if self.settings_query.is_empty() {
+                    alpha(self.theme.ink, 40)
+                } else {
+                    self.theme.accent
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        // Лупа.
+        let center = Pos2::new(rect.left() + 28.0, rect.center().y);
+        painter.circle_stroke(
+            center + Vec2::new(-3.0, -3.0),
+            8.0,
+            Stroke::new(2.2_f32, self.theme.muted),
+        );
+        painter.line_segment(
+            [center + Vec2::new(3.0, 3.0), center + Vec2::new(10.0, 10.0)],
+            Stroke::new(2.6_f32, self.theme.muted),
+        );
+        let text = if self.settings_query.is_empty() {
+            self.t("settings_search").to_string()
+        } else {
+            self.settings_query.clone()
+        };
+        painter.text(
+            Pos2::new(rect.left() + 52.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            ellipsize(
+                &painter,
+                &text,
+                font(type_scale::BODY_SMALL),
+                self.theme.muted,
+                rect.width() - 80.0,
+            ),
+            font(type_scale::BODY_SMALL),
+            if self.settings_query.is_empty() {
+                self.theme.muted
+            } else {
+                self.theme.ink
+            },
+        );
+        if resp.clicked() {
+            self.open_settings_search();
+        }
+        ui.add_space(12.0);
+    }
+
+    /// «О программе»: логотип, версия, описание, лицензия.
+    fn settings_about(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            if let Some(tex) = self.ensure_logo(ctx) {
+                ui.image(egui::load::SizedTexture::new(tex.id(), Vec2::splat(150.0)));
+            }
+            ui.add_space(14.0);
+            ui.label(
+                egui::RichText::new("P L A Y D E C K")
+                    .font(extrabold(34.0))
+                    .color(self.theme.ink),
+            );
+            ui.label(
+                egui::RichText::new(self.tf("about_version", &[("v", env!("CARGO_PKG_VERSION"))]))
+                    .font(tabular(type_scale::BODY))
+                    .color(self.theme.muted),
+            );
+            ui.add_space(16.0);
+            ui.label(
+                egui::RichText::new(self.t("about_text"))
+                    .size(type_scale::BODY)
+                    .color(self.theme.muted),
+            );
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(self.t("about_license"))
+                    .size(type_scale::CAPTION)
+                    .color(self.theme.muted),
+            );
+        });
+    }
+
     pub(super) fn settings_header(&mut self, ui: &mut egui::Ui) {
         let title = match &self.settings_mode {
             SettingsMode::List => self.t("settings"),
-            SettingsMode::Deadzone => match self.lang() {
-                Lang::Ru => "Мёртвые зоны стиков",
-                Lang::En => "Stick deadzones",
-            },
-            SettingsMode::Tester => match self.lang() {
-                Lang::Ru => "Проверка кнопок",
-                Lang::En => "Button test",
-            },
-            SettingsMode::Remap(_) => match self.lang() {
-                Lang::Ru => "Переназначение кнопки",
-                Lang::En => "Remap button",
-            },
+            SettingsMode::Deadzone => self.t("mode_deadzone"),
+            SettingsMode::Tester => self.t("mode_tester"),
+            SettingsMode::Remap(_) => self.t("mode_remap"),
+            SettingsMode::Diagnostics => self.t("mode_diagnostics"),
+            SettingsMode::About => self.t("section_about"),
         };
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(title).font(extrabold(32.0)).color(INK));
+            ui.label(
+                egui::RichText::new(title)
+                    .font(extrabold(32.0))
+                    .color(self.theme.ink),
+            );
             ui.label(
                 egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .color(MUTED)
+                    .color(self.theme.muted)
                     .size(15.0),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -85,38 +258,31 @@ impl PlayDeck {
         });
         let pad_status = match &self.pads.name {
             Some(name) => format!(
-                "{}: {name}{} · {}: {}",
-                match self.lang() {
-                    Lang::Ru => "Геймпад",
-                    Lang::En => "Gamepad",
-                },
+                "{}: {name}{}{} · {}: {}",
+                self.t("pad_status"),
                 if self.pads.connected_count > 1 {
                     format!(" (+{})", self.pads.connected_count - 1)
                 } else {
                     String::new()
                 },
-                match self.lang() {
-                    Lang::Ru => "вибрация",
-                    Lang::En => "vibration",
-                },
+                self.pads
+                    .power
+                    .map(|power| format!(" · {}", power.label(self.lang() == Lang::Ru)))
+                    .unwrap_or_default(),
+                self.t("pad_vibration"),
                 if self.pads.ff_supported {
-                    match self.lang() {
-                        Lang::Ru => "поддерживается",
-                        Lang::En => "supported",
-                    }
+                    self.t("pad_supported")
                 } else {
-                    match self.lang() {
-                        Lang::Ru => "не поддерживается",
-                        Lang::En => "not supported",
-                    }
+                    self.t("pad_not_supported")
                 }
             ),
-            None => match self.lang() {
-                Lang::Ru => "Геймпад не подключён — подключи Xbox или DualSense".into(),
-                Lang::En => "No gamepad connected — connect an Xbox or DualSense".into(),
-            },
+            None => self.t("pad_none_hint").to_string(),
         };
-        ui.label(egui::RichText::new(pad_status).color(MUTED).size(15.5));
+        ui.label(
+            egui::RichText::new(pad_status)
+                .color(self.theme.muted)
+                .size(15.5),
+        );
         ui.add_space(12.0);
     }
 
@@ -150,11 +316,12 @@ impl PlayDeck {
                 Pos2::new(x + bw / 2.0, y),
                 13.0,
                 self.pads.kind,
-                bound_button(&self.settings, action),
+                bound_button(self.lib.settings(), action),
                 key,
+                self.theme,
             );
             let label_w = painter
-                .layout_no_wrap(label.to_string(), font(14.5), MUTED)
+                .layout_no_wrap(label.to_string(), font(14.5), self.theme.muted)
                 .size()
                 .x;
             painter.text(
@@ -162,7 +329,7 @@ impl PlayDeck {
                 Align2::LEFT_CENTER,
                 *label,
                 font(14.5),
-                MUTED,
+                self.theme.muted,
             );
             x += bw + 9.0 + label_w + 32.0;
         }
@@ -172,7 +339,7 @@ impl PlayDeck {
                 Align2::LEFT_CENTER,
                 self.t("settings_nav_hint"),
                 font(14.5),
-                MUTED,
+                self.theme.muted,
             );
         }
     }
@@ -187,31 +354,50 @@ impl PlayDeck {
             }
         };
         match row {
+            SettingsRow::Profile => {
+                let profile = self.lib.profile();
+                let stats = crate::profiles::profile_stats(&profile.library, |_| Vec::new());
+                (
+                    self.t("profile_label").to_string(),
+                    self.tf(
+                        "profile_value",
+                        &[
+                            ("name", &profile.name),
+                            ("games", &stats.games.to_string()),
+                            ("hours", &format!("{:.1}", stats.hours())),
+                        ],
+                    ),
+                )
+            }
+            SettingsRow::Diagnostics => (self.t("mode_diagnostics").to_string(), "›".into()),
             SettingsRow::Fullscreen => (
                 self.t("set_fullscreen").into(),
-                on_off(self.settings.fullscreen),
+                on_off(self.lib.settings().fullscreen),
             ),
             SettingsRow::Monitor => {
-                let value = if self.settings.monitor_index == 0 {
+                let value = if self.lib.settings().monitor_index == 0 {
                     self.t("monitor_auto").to_string()
                 } else if let Some(&(x, y, w, h)) =
-                    self.monitors.get(self.settings.monitor_index - 1)
+                    self.monitors.get(self.lib.settings().monitor_index - 1)
                 {
                     let _ = (x, y);
-                    format!("{} · {w}×{h}", self.settings.monitor_index)
+                    format!("{} · {w}×{h}", self.lib.settings().monitor_index)
                 } else {
-                    format!("{}", self.settings.monitor_index)
+                    format!("{}", self.lib.settings().monitor_index)
                 };
                 (self.t("set_monitor").into(), format!("{value}  ›"))
             }
             SettingsRow::Autostart => (
                 self.t("set_autostart").into(),
-                on_off(self.settings.autostart),
+                on_off(self.lib.settings().autostart),
             ),
-            SettingsRow::Kiosk => (self.t("set_kiosk").into(), on_off(self.settings.kiosk)),
+            SettingsRow::Kiosk => (
+                self.t("set_kiosk").into(),
+                on_off(self.lib.settings().kiosk),
+            ),
             SettingsRow::BootAnimation => (
                 self.t("set_boot").into(),
-                on_off(self.settings.boot_animation),
+                on_off(self.lib.settings().boot_animation),
             ),
             SettingsRow::Shortcuts => (self.t("set_shortcuts").into(), "›".into()),
             SettingsRow::Unhide => (
@@ -219,16 +405,19 @@ impl PlayDeck {
                 format!(
                     "{}: {}",
                     self.t("hidden_count"),
-                    self.library.hidden_ids.len()
+                    self.lib.library().hidden_ids.len()
                 ),
             ),
             SettingsRow::UiScale => (
                 self.t("set_ui_scale").into(),
-                format!("{}%  ›", (self.settings.ui_scale * 100.0).round() as i32),
+                format!(
+                    "{}%  ›",
+                    (self.lib.settings().ui_scale * 100.0).round() as i32
+                ),
             ),
             SettingsRow::ReduceMotion => (
                 self.t("set_reduce_motion").into(),
-                on_off(self.settings.reduce_motion),
+                on_off(self.lib.settings().reduce_motion),
             ),
             SettingsRow::Language => (
                 self.t("set_language").into(),
@@ -237,10 +426,13 @@ impl PlayDeck {
                     Lang::En => "English  ›".into(),
                 },
             ),
-            SettingsRow::Sound => (self.t("set_sound").into(), on_off(self.settings.sound)),
+            SettingsRow::Sound => (
+                self.t("set_sound").into(),
+                on_off(self.lib.settings().sound),
+            ),
             SettingsRow::Vibration => (
                 self.t("set_vibration").into(),
-                on_off(self.settings.vibration),
+                on_off(self.lib.settings().vibration),
             ),
             SettingsRow::Remap(i) => (
                 tr(self.lang(), action_label_key(ACTIONS[i].0)).into(),
@@ -249,19 +441,68 @@ impl PlayDeck {
             SettingsRow::ResetBindings => (self.t("set_reset_bindings").into(), "›".into()),
             SettingsRow::Deadzone => (
                 self.t("set_deadzone").into(),
-                format!("{:.2}  ›", self.settings.deadzone),
+                format!("{:.2}  ›", self.lib.settings().deadzone),
             ),
             SettingsRow::Tester => (self.t("set_tester").into(), "›".into()),
             SettingsRow::Vibrate => (self.t("set_vibrate").into(), "›".into()),
-            SettingsRow::UpdateCheck => {
-                let value = if self.update_checking {
-                    "…".to_string()
-                } else if let Some(info) = &self.update_info {
-                    if info.is_newer {
-                        match self.lang() {
-                            Lang::Ru => format!("доступна {}  ›", info.latest),
-                            Lang::En => format!("{} available  ›", info.latest),
+            SettingsRow::RepeatSpeed => {
+                let presets = Self::repeat_presets();
+                let (_, _, key) = presets[self.repeat_preset_index()];
+                (
+                    self.t("set_repeat_speed").into(),
+                    format!("{}  ›", self.t(key)),
+                )
+            }
+            SettingsRow::InvertStickX => (
+                self.t("set_invert_x").into(),
+                on_off(self.lib.settings().invert_stick_x),
+            ),
+            SettingsRow::InvertStickY => (
+                self.t("set_invert_y").into(),
+                on_off(self.lib.settings().invert_stick_y),
+            ),
+            SettingsRow::CacheLimit => {
+                let limit = self.lib.settings().art_cache_limit_mb;
+                (
+                    self.t("set_cache_limit").into(),
+                    if limit == 0 {
+                        format!("{}  ›", self.t("cache_unlimited"))
+                    } else {
+                        self.tf("cache_mb", &[("n", &limit.to_string())])
+                    },
+                )
+            }
+            SettingsRow::ClearCache => (
+                self.t("set_clear_cache").into(),
+                format!("{}  ›", crate::cache::format_bytes(self.cache_size_bytes)),
+            ),
+            SettingsRow::SelfUpdate => {
+                let value = match self.updates.self_update_state() {
+                    SelfUpdateState::Downloading { done, total } => match total {
+                        Some(total) if total > 0 => {
+                            format!("{}%  ›", done.saturating_mul(100) / total)
                         }
+                        _ => format!("{}  ›", crate::cache::format_bytes(done)),
+                    },
+                    SelfUpdateState::Installed { version, .. } => {
+                        self.tf("update_installed_restart", &[("v", &version)])
+                    }
+                    SelfUpdateState::Failed(_) => self.t("update_failed_retry").to_string(),
+                    SelfUpdateState::Idle => match self.updates.info() {
+                        Some(info) if info.is_newer => {
+                            format!("{}  ›", info.latest)
+                        }
+                        _ => "›".into(),
+                    },
+                };
+                (self.t("set_self_update").into(), value)
+            }
+            SettingsRow::UpdateCheck => {
+                let value = if self.updates.is_checking() {
+                    "…".to_string()
+                } else if let Some(info) = self.updates.info() {
+                    if info.is_newer {
+                        self.tf("update_available_value", &[("v", &info.latest)])
                     } else {
                         "›".into()
                     }
@@ -274,6 +515,51 @@ impl PlayDeck {
                 self.t("set_version").into(),
                 format!("{}  ›", env!("CARGO_PKG_VERSION")),
             ),
+            SettingsRow::Theme => (
+                self.t("set_theme").into(),
+                format!(
+                    "{}  ›",
+                    self.t(
+                        match ThemeMode::from_settings(&self.lib.settings().theme_mode) {
+                            ThemeMode::Dark => "theme_dark",
+                            ThemeMode::Light => "theme_light",
+                            ThemeMode::Auto => "theme_auto",
+                        }
+                    )
+                ),
+            ),
+            SettingsRow::Accent => (
+                self.t("set_accent").into(),
+                format!(
+                    "{}  ›",
+                    self.t(match self.lib.settings().accent.as_str() {
+                        "violet" => "accent_violet",
+                        "teal" => "accent_teal",
+                        "orange" => "accent_orange",
+                        "pink" => "accent_pink",
+                        "green" => "accent_green",
+                        _ => "accent_blue",
+                    })
+                ),
+            ),
+            SettingsRow::Volume => (
+                self.t("set_volume").into(),
+                format!(
+                    "{}%  ›",
+                    (self.lib.settings().sound_volume * 100.0).round() as i32
+                ),
+            ),
+            SettingsRow::Ambient => (
+                self.t("set_ambient").into(),
+                on_off(self.lib.settings().ambient),
+            ),
+            SettingsRow::Onboarding => (self.t("set_onboarding").into(), "›".into()),
+            SettingsRow::Rescan => (self.t("set_rescan").into(), "›".into()),
+            SettingsRow::AddGame => (self.t("set_add_game").into(), "›".into()),
+            SettingsRow::AddBrowser => (self.t("set_add_browser").into(), "›".into()),
+            SettingsRow::OpenData => (self.t("set_open_data").into(), "›".into()),
+            SettingsRow::About => (self.t("set_about").into(), "›".into()),
+            SettingsRow::Uninstall => (self.t("set_uninstall").into(), "›".into()),
             SettingsRow::Power => (self.t("set_power").into(), "›".into()),
             SettingsRow::Close => (self.t("set_close").into(), "›".into()),
         }
@@ -281,63 +567,49 @@ impl PlayDeck {
 
     pub(super) fn settings_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let rows = self.settings_rows();
+        if rows.is_empty() {
+            ui.add_space(24.0);
+            ui.label(
+                egui::RichText::new(self.tf(
+                    "settings_search_empty",
+                    &[("q", &self.settings_query.clone())],
+                ))
+                .color(self.theme.muted)
+                .size(type_scale::BODY),
+            );
+            return;
+        }
         let mut activate: Option<SettingsRow> = None;
-        let mut section = "";
         for (i, row) in rows.iter().enumerate() {
-            let row_section = match row {
-                SettingsRow::Fullscreen
-                | SettingsRow::Monitor
-                | SettingsRow::Autostart
-                | SettingsRow::Kiosk
-                | SettingsRow::BootAnimation
-                | SettingsRow::Shortcuts
-                | SettingsRow::Unhide => self.t("section_general"),
-                SettingsRow::UiScale | SettingsRow::ReduceMotion | SettingsRow::Language => {
-                    self.t("section_appearance")
-                }
-                SettingsRow::Sound | SettingsRow::Vibration => self.t("section_sound"),
-                SettingsRow::Remap(_) | SettingsRow::ResetBindings => self.t("section_remap"),
-                SettingsRow::Deadzone | SettingsRow::Tester | SettingsRow::Vibrate => {
-                    self.t("section_pad_check")
-                }
-                SettingsRow::UpdateCheck
-                | SettingsRow::Version
-                | SettingsRow::Power
-                | SettingsRow::Close => self.t("section_app"),
-            };
-            if row_section != section {
-                section = row_section;
-                ui.add_space(if i == 0 { 2.0 } else { 16.0 });
-                ui.label(
-                    egui::RichText::new(section)
-                        .font(extrabold(19.0))
-                        .color(INK),
-                );
-                if section == self.t("section_remap") {
-                    ui.label(
-                        egui::RichText::new(self.t("remap_note"))
-                            .color(MUTED)
-                            .size(14.0),
-                    );
-                }
-                ui.add_space(6.0);
-            }
-
-            let focused = self.settings_focus == i;
+            let focused = self.settings_focus == i && !self.settings_focus_sections;
+            // Фокусный пункт выше: под подписью описание.
+            let height = if focused { 82.0 } else { 54.0 };
             let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
             let painter = ui.painter().clone();
+            let danger = *row == SettingsRow::Uninstall;
             if focused {
                 painter.rect_filled(
                     rect.translate(Vec2::new(0.0, 4.0)),
                     CornerRadius::same(16),
-                    alpha(Color32::BLACK, 120),
+                    alpha(Color32::BLACK, 110),
                 );
-                painter.rect_filled(rect, CornerRadius::same(16), alpha(ACCENT, 46));
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(16),
+                    alpha(
+                        if danger {
+                            self.theme.danger
+                        } else {
+                            self.theme.accent
+                        },
+                        44,
+                    ),
+                );
                 painter.rect_stroke(
                     rect,
                     CornerRadius::same(16),
-                    Stroke::new(2.0_f32, INK),
+                    Stroke::new(2.0_f32, self.theme.ink),
                     egui::StrokeKind::Inside,
                 );
                 if self.settings_scroll_pending {
@@ -345,49 +617,110 @@ impl PlayDeck {
                     self.settings_scroll_pending = false;
                 }
             } else {
-                painter.rect_filled(rect, CornerRadius::same(16), alpha(INK, 14));
+                painter.rect_filled(rect, CornerRadius::same(16), alpha(self.theme.ink, 13));
             }
             let (label, value) = self.settings_row_label(*row);
+            let label_y = if focused {
+                rect.top() + 26.0
+            } else {
+                rect.center().y
+            };
+            let label_color = if danger {
+                self.theme.danger
+            } else {
+                self.theme.ink
+            };
             painter.text(
-                Pos2::new(rect.left() + 22.0, rect.center().y),
+                Pos2::new(rect.left() + 22.0, label_y),
                 Align2::LEFT_CENTER,
-                label,
-                semibold(16.5),
-                INK,
+                ellipsize(
+                    &painter,
+                    &label,
+                    semibold(type_scale::BODY_SMALL + 1.0),
+                    label_color,
+                    rect.width() - 260.0,
+                ),
+                semibold(type_scale::BODY_SMALL + 1.0),
+                label_color,
             );
-            // Справа: значение; для переназначения — цветной бейдж кнопки.
+            if focused {
+                painter.text(
+                    Pos2::new(rect.left() + 22.0, rect.top() + 56.0),
+                    Align2::LEFT_CENTER,
+                    ellipsize(
+                        &painter,
+                        self.t(Self::settings_row_description(*row)),
+                        font(type_scale::CAPTION),
+                        self.theme.muted,
+                        rect.width() - 44.0,
+                    ),
+                    font(type_scale::CAPTION),
+                    self.theme.muted,
+                );
+            }
+            // Справа: значение; для переназначения — бейдж кнопки,
+            // для акцента — цветной кружок.
             if let SettingsRow::Remap(action_idx) = row {
                 let action = ACTIONS[*action_idx].0;
                 draw_button_badge(
                     &painter,
-                    Pos2::new(rect.right() - 52.0, rect.center().y),
+                    Pos2::new(rect.right() - 52.0, label_y),
                     16.0,
                     if self.pads.kind == PadKind::None {
                         PadKind::Xbox
                     } else {
                         self.pads.kind
                     },
-                    bound_button(&self.settings, action),
+                    bound_button(self.lib.settings(), action),
                     "—",
+                    self.theme,
                 );
                 painter.text(
-                    Pos2::new(rect.right() - 22.0, rect.center().y),
+                    Pos2::new(rect.right() - 22.0, label_y),
                     Align2::RIGHT_CENTER,
                     "›",
                     semibold(20.0),
-                    MUTED,
+                    self.theme.muted,
                 );
             } else {
+                if *row == SettingsRow::Accent {
+                    painter.circle_filled(
+                        Pos2::new(rect.right() - 150.0, label_y),
+                        11.0,
+                        self.theme.accent,
+                    );
+                }
+                if *row == SettingsRow::Volume {
+                    // Мини-полоса громкости.
+                    let bar = Rect::from_min_size(
+                        Pos2::new(rect.right() - 230.0, label_y - 4.0),
+                        Vec2::new(110.0, 8.0),
+                    );
+                    painter.rect_filled(bar, CornerRadius::same(4), alpha(self.theme.ink, 36));
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            bar.min,
+                            Vec2::new(110.0 * self.lib.settings().sound_volume, 8.0),
+                        ),
+                        CornerRadius::same(4),
+                        self.theme.accent,
+                    );
+                }
                 painter.text(
-                    Pos2::new(rect.right() - 22.0, rect.center().y),
+                    Pos2::new(rect.right() - 22.0, label_y),
                     Align2::RIGHT_CENTER,
                     value,
-                    semibold(15.5),
-                    if focused { INK } else { MUTED },
+                    tabular(type_scale::BODY_SMALL),
+                    if focused {
+                        self.theme.ink
+                    } else {
+                        self.theme.muted
+                    },
                 );
             }
-            if resp.hovered() && self.mouse_moved {
+            if resp.hovered() && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
                 self.settings_focus = i;
+                self.settings_focus_sections = false;
             }
             if resp.clicked() {
                 self.settings_focus = i;
@@ -402,35 +735,37 @@ impl PlayDeck {
 
     pub(super) fn settings_deadzone(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            egui::RichText::new(
-                "Точка — положение стика, кольцо — мёртвая зона. Двигай стики: \
-                 навигация в этом режиме не срабатывает. Если точка в покое уходит \
-                 из центра, увеличь мёртвую зону крестовиной ← → или слайдером.",
-            )
-            .color(MUTED)
-            .size(15.0),
+            egui::RichText::new(self.t("deadzone_help"))
+                .color(self.theme.muted)
+                .size(15.0),
         );
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.add_space(60.0);
             stick_visualizer(
                 ui,
-                "Левый стик",
+                self.t("stick_left"),
                 self.pads.left_stick,
-                self.settings.deadzone,
+                self.lib.settings().deadzone,
+                self.theme,
             );
             ui.add_space(70.0);
             stick_visualizer(
                 ui,
-                "Правый стик",
+                self.t("stick_right"),
                 self.pads.right_stick,
-                self.settings.deadzone,
+                self.lib.settings().deadzone,
+                self.theme,
             );
             ui.add_space(70.0);
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new("Мёртвая зона").size(17.0).color(INK));
+                ui.label(
+                    egui::RichText::new(self.t("deadzone_label"))
+                        .size(17.0)
+                        .color(self.theme.ink),
+                );
                 ui.add_space(6.0);
-                let mut dz = self.settings.deadzone;
+                let mut dz = self.lib.settings().deadzone;
                 if ui
                     .add(
                         egui::Slider::new(&mut dz, 0.02..=0.60)
@@ -439,27 +774,33 @@ impl PlayDeck {
                     )
                     .changed()
                 {
-                    self.settings.deadzone = dz;
+                    self.lib.settings_mut().deadzone = dz;
                     self.mark_settings_dirty();
                 }
                 ui.label(
-                    egui::RichText::new(format!("Значение: {:.2}", self.settings.deadzone))
-                        .color(MUTED)
-                        .size(15.0),
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Триггеры: LT {:.2} · RT {:.2}",
-                        self.pads.triggers.0, self.pads.triggers.1
+                    egui::RichText::new(self.tf(
+                        "deadzone_value",
+                        &[("v", &format!("{:.2}", self.lib.settings().deadzone))],
                     ))
-                    .color(MUTED)
+                    .color(self.theme.muted)
                     .size(15.0),
                 );
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new("Крестовина ← → — изменить\nB / ○ — назад")
-                        .color(MUTED)
+                    egui::RichText::new(self.tf(
+                        "triggers_label",
+                        &[
+                            ("lt", &format!("{:.2}", self.pads.triggers.0)),
+                            ("rt", &format!("{:.2}", self.pads.triggers.1)),
+                        ],
+                    ))
+                    .color(self.theme.muted)
+                    .size(15.0),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(self.t("deadzone_keys"))
+                        .color(self.theme.muted)
                         .size(15.0),
                 );
             });
@@ -468,12 +809,9 @@ impl PlayDeck {
 
     pub(super) fn settings_tester(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            egui::RichText::new(
-                "Нажимай кнопки и триггеры — нажатые подсвечиваются. \
-                 Навигация в этом режиме не срабатывает; B / ○ — выход из тестера.",
-            )
-            .color(MUTED)
-            .size(15.0),
+            egui::RichText::new(self.t("tester_help"))
+                .color(self.theme.muted)
+                .size(15.0),
         );
         ui.add_space(16.0);
         ui.horizontal_wrapped(|ui| {
@@ -486,12 +824,16 @@ impl PlayDeck {
                 painter.rect_filled(
                     rect,
                     CornerRadius::same(14),
-                    if pressed { ACCENT } else { alpha(INK, 20) },
+                    if pressed {
+                        self.theme.accent
+                    } else {
+                        alpha(self.theme.ink, 20)
+                    },
                 );
                 painter.rect_stroke(
                     rect,
                     CornerRadius::same(14),
-                    Stroke::new(1.0_f32, alpha(INK, if pressed { 0 } else { 52 })),
+                    Stroke::new(1.0_f32, alpha(self.theme.ink, if pressed { 0 } else { 52 })),
                     egui::StrokeKind::Inside,
                 );
                 if matches!(
@@ -509,6 +851,7 @@ impl PlayDeck {
                         },
                         Some(button),
                         label,
+                        self.theme,
                     );
                     painter.text(
                         Pos2::new(rect.left() + 62.0, rect.center().y),
@@ -516,9 +859,9 @@ impl PlayDeck {
                         label,
                         semibold(16.0),
                         if pressed {
-                            Color32::from_rgb(6, 10, 18)
+                            self.theme.on_accent
                         } else {
-                            INK
+                            self.theme.ink
                         },
                     );
                 } else {
@@ -528,9 +871,9 @@ impl PlayDeck {
                         label,
                         semibold(15.5),
                         if pressed {
-                            Color32::from_rgb(6, 10, 18)
+                            self.theme.on_accent
                         } else {
-                            INK
+                            self.theme.ink
                         },
                     );
                 }
@@ -540,25 +883,30 @@ impl PlayDeck {
         ui.horizontal(|ui| {
             stick_visualizer(
                 ui,
-                "Левый стик",
+                self.t("stick_left"),
                 self.pads.left_stick,
-                self.settings.deadzone,
+                self.lib.settings().deadzone,
+                self.theme,
             );
             ui.add_space(40.0);
             stick_visualizer(
                 ui,
-                "Правый стик",
+                self.t("stick_right"),
                 self.pads.right_stick,
-                self.settings.deadzone,
+                self.lib.settings().deadzone,
+                self.theme,
             );
             ui.add_space(40.0);
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Триггеры: LT {:.2} · RT {:.2}",
-                        self.pads.triggers.0, self.pads.triggers.1
+                    egui::RichText::new(self.tf(
+                        "triggers_label",
+                        &[
+                            ("lt", &format!("{:.2}", self.pads.triggers.0)),
+                            ("rt", &format!("{:.2}", self.pads.triggers.1)),
+                        ],
                     ))
-                    .color(MUTED)
+                    .color(self.theme.muted)
                     .size(15.5),
                 );
             });
@@ -570,35 +918,154 @@ impl PlayDeck {
         ui.add_space(50.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                egui::RichText::new(format!("Действие: {label}"))
+                egui::RichText::new(self.tf("remap_action", &[("action", label)]))
                     .font(extrabold(26.0))
-                    .color(INK),
+                    .color(self.theme.ink),
             );
             ui.add_space(14.0);
             ui.label(
-                egui::RichText::new("Нажми кнопку на геймпаде…")
+                egui::RichText::new(self.t("remap_press"))
                     .size(19.0)
-                    .color(MUTED),
+                    .color(self.theme.muted),
             );
             ui.add_space(10.0);
             ui.label(
-                egui::RichText::new(
-                    "Крестовину и Guide назначить нельзя. B / ○ — отмена, \
-                     Menu / Options всегда открывает настройки.",
-                )
-                .size(15.0)
-                .color(MUTED),
+                egui::RichText::new(self.t("remap_note2"))
+                    .size(15.0)
+                    .color(self.theme.muted),
             );
             if let Some(error) = &self.remap_error {
                 ui.add_space(16.0);
                 ui.label(
                     egui::RichText::new(error.clone())
                         .size(16.0)
-                        .color(Color32::from_rgb(255, 130, 130)),
+                        .color(self.theme.danger),
                 );
             }
         });
         ui.add_space(50.0);
+    }
+
+    /// Минимальный экран диагностики: версия, пути данных, состояние
+    /// пула задач и последние ошибки из лога. Полный дизайн — этап 3.
+    fn diagnostics_lines(&mut self) -> Vec<String> {
+        let diag = crate::log::diagnostics();
+        let stats = self.tasks.stats();
+        let profile = self.lib.profile().clone();
+        let profile_stats = self.lib.stats_for(&profile);
+        let genre = profile_stats
+            .favorite_genre
+            .clone()
+            .unwrap_or_else(|| self.t("diag_genre_unknown").to_string());
+        let mut lines: Vec<String> = vec![
+            format!("PlayDeck {}", diag.version),
+            self.tf(
+                "diag_profile",
+                &[
+                    ("name", &profile.name),
+                    ("id", &profile.id),
+                    ("games", &profile_stats.games.to_string()),
+                    ("hours", &format!("{:.1}", profile_stats.hours())),
+                    ("launches", &profile_stats.total_launches.to_string()),
+                    ("genre", &genre),
+                ],
+            ),
+            format!(
+                "{}: {}",
+                self.t("diag_data_folder"),
+                diag.config_dir.display()
+            ),
+            format!("profiles.json: {}", diag.profiles_path.display()),
+            format!("{}: {}", self.t("diag_log"), diag.log_path.display()),
+            format!("crash.log: {}", diag.crash_log_path.display()),
+            self.tf(
+                "diag_tasks",
+                &[
+                    ("queued", &stats.queued.to_string()),
+                    ("running", &stats.running.to_string()),
+                    ("done", &stats.completed.to_string()),
+                    ("failed", &stats.failed.to_string()),
+                    ("cancelled", &stats.cancelled.to_string()),
+                ],
+            ),
+        ];
+        let limit = if self.lib.settings().art_cache_limit_mb == 0 {
+            self.t("diag_cache_unlimited").to_string()
+        } else {
+            self.tf(
+                "diag_cache_mb",
+                &[("n", &self.lib.settings().art_cache_limit_mb.to_string())],
+            )
+        };
+        lines.push(self.tf(
+            "diag_cache",
+            &[
+                (
+                    "size",
+                    &crate::cache::format_bytes(crate::cache::art_cache_size()),
+                ),
+                ("limit", &limit),
+            ],
+        ));
+        lines.push(match &self.pads.name {
+            Some(name) => {
+                let power = self
+                    .pads
+                    .power
+                    .map(|power| format!(" · {}", power.label(self.lang() == Lang::Ru)))
+                    .unwrap_or_else(|| self.t("diag_battery_unknown").to_string());
+                self.tf("diag_pad", &[("name", name), ("power", &power)])
+            }
+            None => self.t("diag_pad_none").to_string(),
+        });
+        if let SelfUpdateState::Installed {
+            version,
+            hash_verified,
+        } = self.updates.self_update_state()
+        {
+            lines.push(self.tf(
+                "diag_self_update",
+                &[
+                    ("v", &version),
+                    (
+                        "hash",
+                        self.t(if hash_verified { "diag_yes" } else { "diag_no" }),
+                    ),
+                ],
+            ));
+        }
+        lines.push(String::new());
+        lines.push(self.t("diag_recent_errors").to_string());
+        if diag.recent_errors.is_empty() {
+            lines.push(self.t("diag_no_errors").to_string());
+        } else {
+            lines.extend(diag.recent_errors.iter().map(|e| format!("  {e}")));
+        }
+        lines
+    }
+
+    pub(super) fn settings_diagnostics(&mut self, ui: &mut egui::Ui) {
+        let stale = self
+            .diagnostics_cache
+            .as_ref()
+            .map(|(at, _)| at.elapsed() > Duration::from_secs(1))
+            .unwrap_or(true);
+        if stale {
+            let lines = self.diagnostics_lines();
+            self.diagnostics_cache = Some((Instant::now(), lines));
+        }
+        let lines = self
+            .diagnostics_cache
+            .as_ref()
+            .map(|(_, lines)| lines.clone())
+            .unwrap_or_default();
+        egui::ScrollArea::vertical()
+            .max_height(440.0)
+            .show(ui, |ui| {
+                for line in &lines {
+                    ui.label(egui::RichText::new(line).color(self.theme.muted).size(15.0));
+                }
+            });
     }
 
     pub(super) fn draw_browser_form(&mut self, ctx: &egui::Context) {
@@ -607,30 +1074,30 @@ impl PlayDeck {
             egui::Order::Background,
             egui::Id::new("form_dim"),
         ))
-        .rect_filled(screen, CornerRadius::ZERO, alpha(Color32::BLACK, 150));
+        .rect_filled(screen, CornerRadius::ZERO, alpha(self.theme.scrim, 160));
 
-        egui::Window::new("Браузерная игра")
+        egui::Window::new(self.t("form_browser_title"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(16, 20, 32))
+                    .fill(self.theme.surface)
                     .corner_radius(CornerRadius::same(22))
                     .inner_margin(egui::Margin::same(26))
-                    .stroke(Stroke::new(1.0_f32, alpha(INK, 44))),
+                    .stroke(Stroke::new(1.0_f32, alpha(self.theme.ink, 44))),
             )
             .show(ctx, |ui| {
                 ui.set_width(460.0);
-                ui.label(egui::RichText::new("Название игры").color(MUTED));
+                ui.label(egui::RichText::new(self.t("form_game_title")).color(self.theme.muted));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.form_title)
-                        .hint_text("Например, Krunker")
+                        .hint_text("Krunker")
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(12.0);
-                ui.label(egui::RichText::new("Ссылка на игру").color(MUTED));
+                ui.label(egui::RichText::new(self.t("form_game_url")).color(self.theme.muted));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.form_url)
                         .hint_text("https://…")
@@ -638,7 +1105,7 @@ impl PlayDeck {
                 );
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
-                    if ui.button("  Добавить в библиотеку  ").clicked() {
+                    if ui.button(format!("  {}  ", self.t("form_add"))).clicked() {
                         let url = self.form_url.trim().to_string();
                         if !url.is_empty() {
                             let url = if url.starts_with("http") {
@@ -653,24 +1120,23 @@ impl PlayDeck {
                                     } else {
                                         Some(self.form_title.trim().to_string())
                                     };
-                                    let game = Game::browser(url, title);
-                                    let id = game.id.clone();
-                                    self.library.upsert(game);
-                                    self.library.sort_console();
+                                    let id = self.lib.add_browser_game(url, title);
                                     self.restore_selection(Some(id));
                                     self.refresh_library_meta();
                                     self.sync_row_to_selected();
-                                    self.library.save();
                                     self.form_title.clear();
                                     self.form_url.clear();
                                     self.show_browser_form = false;
-                                    self.toast("Браузерная игра добавлена");
+                                    self.toast(self.t("toast_browser_added"));
                                 }
-                                Err(e) => self.toast(e),
+                                Err(e) => self.toast(self.t(&e).to_string()),
                             }
                         }
                     }
-                    if ui.button("  Отмена  ").clicked() {
+                    if ui
+                        .button(format!("  {}  ", self.t("form_cancel")))
+                        .clicked()
+                    {
                         self.show_browser_form = false;
                     }
                 });
