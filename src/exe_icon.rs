@@ -32,11 +32,14 @@ pub fn validate_cover_image(path: &Path) -> Result<&'static str, String> {
     if w < 50 || h < 50 || w > 8000 || h > 8000 {
         return Err(format!("Неподходящий размер картинки: {w}×{h}"));
     }
-    Ok(match format {
-        Some(image::ImageFormat::Png) => "png",
-        Some(image::ImageFormat::WebP) => "webp",
-        _ => "jpg",
-    })
+    // Формат — строго JPEG/PNG/WebP по содержимому, а не «всё
+    // остальное считаем jpg».
+    match format {
+        Some(image::ImageFormat::Png) => Ok("png"),
+        Some(image::ImageFormat::WebP) => Ok("webp"),
+        Some(image::ImageFormat::Jpeg) => Ok("jpg"),
+        _ => Err("Файл не является картинкой (нужен JPG, PNG или WebP)".into()),
+    }
 }
 
 /// Стабильный короткий хэш строки (FNV-1a) для имён файлов кэша.
@@ -74,7 +77,9 @@ pub fn install_custom_cover(game_id: &str, source: &Path) -> Result<PathBuf, Str
     let dir = crate::model::Library::covers_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dest = dir.join(custom_cover_name(game_id, ext));
-    std::fs::copy(source, &dest).map_err(|e| format!("Не удалось сохранить обложку: {e}"))?;
+    let bytes = std::fs::read(source).map_err(|e| format!("Не удалось прочитать обложку: {e}"))?;
+    crate::cache::write_art_atomic(&dest, &bytes)
+        .map_err(|e| format!("Не удалось сохранить обложку: {e}"))?;
     // Копия обязана проходить ту же проверку, что и при загрузке.
     if !validate_custom_cover_path(&dest, game_id) || validate_cover_image(&dest).is_err() {
         let _ = std::fs::remove_file(&dest);
@@ -89,14 +94,16 @@ pub fn install_custom_cover(game_id: &str, source: &Path) -> Result<PathBuf, Str
 pub fn extract_exe_icon(game_id: &str, exe_path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let bytes = std::fs::read(exe_path).ok()?;
-        let png = largest_icon_png(&bytes)?;
-        // Проверяем, что результат реально декодируется.
-        image::load_from_memory(&png).ok()?;
+        // B13: exe не читается целиком в память (игры весят гигабайты):
+        // заголовки и ресурсы читаются через seek с лимитами.
+        let mut file = std::fs::File::open(exe_path).ok()?;
+        let png = largest_icon_png_reader(&mut file)?;
+        // Проверяем, что результат реально декодируется (с лимитами).
+        crate::images::decode_memory_limited(&png)?;
         let dir = crate::model::Library::covers_dir();
         std::fs::create_dir_all(&dir).ok()?;
         let dest = dir.join(format!("icon_{}.png", stable_hash(game_id)));
-        std::fs::write(&dest, &png).ok()?;
+        crate::cache::write_art_atomic(&dest, &png).ok()?;
         Some(dest)
     }
     #[cfg(not(windows))]
@@ -143,49 +150,105 @@ impl Section {
     }
 }
 
-/// Все картинки RT_ICON из PE: (размер в байтах, данные).
+/// Пределы разбора PE-ресурсов: враждебный/битый exe не должен
+/// заставить нас читать гигабайты или крутиться по циклам дерева.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn icon_resources(bytes: &[u8]) -> Vec<&[u8]> {
+const MAX_PE_SECTIONS: usize = 96;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_RESOURCE_ENTRIES_PER_DIR: usize = 1024;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_RESOURCE_NODES: usize = 4096;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_ICONS: usize = 64;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_RESOURCE_DEPTH: usize = 4;
+
+/// Читатель диапазонов файла через seek: только нужные байты,
+/// каждый диапазон ограничен вызывающим.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct RangeReader<'a, R: std::io::Read + std::io::Seek> {
+    inner: &'a mut R,
+    file_len: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<R: std::io::Read + std::io::Seek> RangeReader<'_, R> {
+    fn read_range(&mut self, offset: u64, len: u64) -> Option<Vec<u8>> {
+        if offset.checked_add(len)? > self.file_len {
+            return None;
+        }
+        self.inner.seek(std::io::SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; len as usize];
+        self.inner.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
+    fn u16_at(&mut self, offset: u64) -> Option<u16> {
+        let b = self.read_range(offset, 2)?;
+        Some(u16::from_le_bytes(b.try_into().ok()?))
+    }
+    fn u32_at(&mut self, offset: u64) -> Option<u32> {
+        let b = self.read_range(offset, 4)?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    }
+}
+
+/// Все картинки RT_ICON из PE через seek-чтение с лимитами.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn icon_resources_reader<R: std::io::Read + std::io::Seek>(reader: &mut R) -> Vec<Vec<u8>> {
+    let file_len = match reader.seek(std::io::SeekFrom::End(0)) {
+        Ok(len) => len,
+        Err(_) => return Vec::new(),
+    };
+    let mut r = RangeReader {
+        inner: reader,
+        file_len,
+    };
     let mut out = Vec::new();
     // DOS-заголовок: "MZ", e_lfanew по смещению 0x3C.
-    if bytes.get(0..2) != Some(b"MZ") {
+    if r.read_range(0, 2).as_deref() != Some(b"MZ") {
         return out;
     }
-    let Some(pe_offset) = read_u32(bytes, 0x3C).map(|v| v as usize) else {
+    let Some(pe_offset) = r.u32_at(0x3C).map(|v| v as u64) else {
         return out;
     };
-    if bytes.get(pe_offset..pe_offset + 4) != Some(b"PE\0\0") {
+    if pe_offset > 16 * 1024 * 1024 {
+        return out; // заголовок не может жить так глубоко
+    }
+    if r.read_range(pe_offset, 4).as_deref() != Some(b"PE\0\0") {
         return out;
     }
     let coff = pe_offset + 4;
-    let Some(section_count) = read_u16(bytes, coff + 2) else {
+    let Some(section_count) = r.u16_at(coff + 2).map(|v| v as usize) else {
         return out;
     };
-    let Some(optional_size) = read_u16(bytes, coff + 16) else {
+    if section_count > MAX_PE_SECTIONS {
+        return out;
+    }
+    let Some(optional_size) = r.u16_at(coff + 16).map(|v| v as u64) else {
         return out;
     };
     let optional = coff + 20;
-    let Some(magic) = read_u16(bytes, optional) else {
+    let Some(magic) = r.u16_at(optional) else {
         return out;
     };
-    // PE32 (0x10B): data directories с +96; PE32+ (0x20B): с +112.
     let dirs_offset = optional + if magic == 0x20B { 112 } else { 96 };
-    // Каталог ресурсов — индекс 2.
-    let Some(resource_rva) = read_u32(bytes, dirs_offset + 2 * 8) else {
+    let Some(resource_rva) = r.u32_at(dirs_offset + 2 * 8) else {
         return out;
     };
     if resource_rva == 0 {
         return out;
     }
-    let sections_offset = optional + optional_size as usize;
+    let sections_offset = optional + optional_size;
     let mut sections = Vec::new();
-    for i in 0..section_count as usize {
-        let at = sections_offset + i * 40;
+    for i in 0..section_count {
+        let at = sections_offset + (i as u64) * 40;
         let (Some(vsize), Some(vaddr), Some(raw_size), Some(raw_offset)) = (
-            read_u32(bytes, at + 8),
-            read_u32(bytes, at + 12),
-            read_u32(bytes, at + 16),
-            read_u32(bytes, at + 20),
+            r.u32_at(at + 8),
+            r.u32_at(at + 12),
+            r.u32_at(at + 16),
+            r.u32_at(at + 20),
         ) else {
             continue;
         };
@@ -196,66 +259,83 @@ fn icon_resources(bytes: &[u8]) -> Vec<&[u8]> {
             raw_size,
         });
     }
-    let rva_to_offset = |rva: u32| sections.iter().find_map(|s| s.rva_to_offset(rva));
+    let rva_to_offset = |rva: u32| {
+        sections
+            .iter()
+            .find_map(|s| s.rva_to_offset(rva))
+            .map(|v| v as u64)
+    };
     let Some(resource_base) = rva_to_offset(resource_rva) else {
         return out;
     };
-    collect_icons(
-        bytes,
+    let mut visited = std::collections::HashSet::new();
+    let mut nodes = 0usize;
+    collect_icons_reader(
+        &mut r,
         resource_base,
         resource_base,
         0,
         &rva_to_offset,
+        &mut visited,
+        &mut nodes,
         &mut out,
     );
     out
 }
 
-/// Рекурсивный обход дерева ресурсов: уровень 0 — тип (RT_ICON = 3),
-/// дальше имя и язык, в листе — IMAGE_RESOURCE_DATA_ENTRY.
+/// Рекурсивный обход дерева ресурсов с лимитами глубины, числа
+/// узлов/записей и защитой от циклов (visited по смещению каталога).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn collect_icons<'a>(
-    bytes: &'a [u8],
-    base: usize,
-    dir_offset: usize,
+#[allow(clippy::too_many_arguments)]
+fn collect_icons_reader<R: std::io::Read + std::io::Seek>(
+    r: &mut RangeReader<R>,
+    base: u64,
+    dir_offset: u64,
     level: usize,
-    rva_to_offset: &dyn Fn(u32) -> Option<usize>,
-    out: &mut Vec<&'a [u8]>,
+    rva_to_offset: &dyn Fn(u32) -> Option<u64>,
+    visited: &mut std::collections::HashSet<u64>,
+    nodes: &mut usize,
+    out: &mut Vec<Vec<u8>>,
 ) {
-    if level > 3 {
+    if level > MAX_RESOURCE_DEPTH || out.len() >= MAX_ICONS {
         return;
     }
-    let (Some(named), Some(ids)) = (
-        read_u16(bytes, dir_offset + 12),
-        read_u16(bytes, dir_offset + 14),
-    ) else {
+    *nodes += 1;
+    if *nodes > MAX_RESOURCE_NODES || !visited.insert(dir_offset) {
+        return;
+    }
+    let (Some(named), Some(ids)) = (r.u16_at(dir_offset + 12), r.u16_at(dir_offset + 14)) else {
         return;
     };
     let count = named as usize + ids as usize;
+    if count > MAX_RESOURCE_ENTRIES_PER_DIR {
+        return;
+    }
     for i in 0..count {
-        let entry = dir_offset + 16 + i * 8;
-        let (Some(name), Some(target)) = (read_u32(bytes, entry), read_u32(bytes, entry + 4))
-        else {
+        if out.len() >= MAX_ICONS {
+            return;
+        }
+        let entry = dir_offset + 16 + (i as u64) * 8;
+        let (Some(name), Some(target)) = (r.u32_at(entry), r.u32_at(entry + 4)) else {
             continue;
         };
-        // На верхнем уровне нужны только иконки (RT_ICON = 3),
-        // группы иконок (RT_GROUP_ICON = 14) пропускаем: сами
-        // картинки лежат отдельными RT_ICON.
         if level == 0 && name & 0x7FFF_FFFF != 3 {
-            continue;
+            continue; // только RT_ICON
         }
         if target & 0x8000_0000 != 0 {
-            let sub = base + (target & 0x7FFF_FFFF) as usize;
-            collect_icons(bytes, base, sub, level + 1, rva_to_offset, out);
+            let sub = base + (target & 0x7FFF_FFFF) as u64;
+            collect_icons_reader(r, base, sub, level + 1, rva_to_offset, visited, nodes, out);
         } else {
-            let data_entry = base + target as usize;
-            let (Some(data_rva), Some(size)) =
-                (read_u32(bytes, data_entry), read_u32(bytes, data_entry + 4))
+            let data_entry = base + target as u64;
+            let (Some(data_rva), Some(size)) = (r.u32_at(data_entry), r.u32_at(data_entry + 4))
             else {
                 continue;
             };
+            if size as u64 > MAX_ICON_BYTES || size == 0 {
+                continue;
+            }
             if let Some(offset) = rva_to_offset(data_rva) {
-                if let Some(data) = bytes.get(offset..offset + size as usize) {
+                if let Some(data) = r.read_range(offset, size as u64) {
                     out.push(data);
                 }
             }
@@ -263,18 +343,18 @@ fn collect_icons<'a>(
     }
 }
 
-/// Самая большая иконка exe как PNG: PNG-иконки отдаются как есть,
-/// DIB конвертируется. Предпочитаем самую большую по площади.
+/// Самая большая иконка exe как PNG из seek-читателя.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn largest_icon_png(bytes: &[u8]) -> Option<Vec<u8>> {
+pub fn largest_icon_png_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> Option<Vec<u8>> {
     let mut best: Option<(u32, Vec<u8>)> = None;
-    for data in icon_resources(bytes) {
+    for data in icon_resources_reader(reader) {
         let converted = if data.starts_with(&[0x89, b'P', b'N', b'G']) {
-            image::load_from_memory(data)
-                .ok()
-                .map(|img| (img.width() * img.height(), data.to_vec()))
+            crate::images::decode_memory_limited(&data)
+                .map(|img| (img.width() * img.height(), data.clone()))
         } else {
-            dib_to_png(data)
+            dib_to_png(&data)
         };
         if let Some((area, png)) = converted {
             if best.as_ref().map(|(a, _)| area > *a).unwrap_or(true) {
@@ -283,6 +363,13 @@ pub fn largest_icon_png(bytes: &[u8]) -> Option<Vec<u8>> {
         }
     }
     best.map(|(_, png)| png)
+}
+
+/// Самая большая иконка из байтов PE (тесты и мелкие файлы):
+/// тот же ограниченный разбор через Cursor.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn largest_icon_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    largest_icon_png_reader(&mut std::io::Cursor::new(bytes))
 }
 
 /// DIB иконки (BITMAPINFOHEADER, высота удвоена: XOR + AND маски)
@@ -434,6 +521,90 @@ mod tests {
         assert_eq!(img.get_pixel(0, 1).0, [0, 0, 255, 255]);
         assert_eq!(img.get_pixel(1, 1).0[3], 0); // прозрачный
         assert!(dib_to_png("мусор".as_bytes()).is_none());
+    }
+
+    /// Минимальный PE32+ с одной секцией ресурсов по RVA 0x1000,
+    /// файловая секция по смещению 0x200.
+    fn pe_fixture(resource_bytes: &[u8]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x200];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        pe[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // sections
+        pe[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes()); // optional size
+        let optional = coff + 20;
+        pe[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+        let dirs = optional + 112;
+        pe[dirs + 16..dirs + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // resource RVA
+        let section = optional + 240;
+        pe[section + 8..section + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // vsize
+        pe[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // vaddr
+        pe[section + 16..section + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // raw size
+        pe[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes()); // raw offset
+        pe.extend_from_slice(resource_bytes);
+        pe.resize(0x200 + 0x1000, 0);
+        pe
+    }
+
+    fn resource_dir(entries: &[(u32, u32)]) -> Vec<u8> {
+        let mut dir = vec![0u8; 16];
+        dir[14..16].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (name, target) in entries {
+            dir.extend_from_slice(&name.to_le_bytes());
+            dir.extend_from_slice(&target.to_le_bytes());
+        }
+        dir
+    }
+
+    #[test]
+    fn pe_resource_cycle_is_bounded() {
+        // Корень -> подкаталог -> обратно в корень: цикл не вешает разбор.
+        let mut resources = resource_dir(&[(3, 0x8000_0018)]);
+        resources.resize(0x18, 0);
+        resources.extend(resource_dir(&[(1, 0x8000_0000)]));
+        let pe = pe_fixture(&resources);
+        assert!(largest_icon_png(&pe).is_none());
+        // Гигантское число записей в каталоге отклоняется целиком.
+        let mut resources = vec![0u8; 16];
+        resources[14..16].copy_from_slice(&u16::MAX.to_le_bytes());
+        let pe = pe_fixture(&resources);
+        assert!(largest_icon_png(&pe).is_none());
+    }
+
+    #[test]
+    fn pe_png_icon_extracted_via_seek_reader() {
+        // PNG-иконка 48x48 в ресурсах: root(RT_ICON) -> name -> lang -> data.
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(48, 48, image::Rgba([10, 200, 10, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let png_offset_in_section = 0x100u32;
+        let mut resources = Vec::new();
+        resources.extend(resource_dir(&[(3, 0x8000_0018)])); // 0x00 root
+        resources.resize(0x18, 0);
+        resources.extend(resource_dir(&[(1, 0x8000_0030)])); // 0x18 name
+        resources.resize(0x30, 0);
+        resources.extend(resource_dir(&[(0x409, 0x48)])); // 0x30 lang -> data entry 0x48
+        resources.resize(0x48, 0);
+        // IMAGE_RESOURCE_DATA_ENTRY: RVA, size, codepage, reserved.
+        resources.extend_from_slice(&(0x1000 + png_offset_in_section).to_le_bytes());
+        resources.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        resources.extend_from_slice(&[0u8; 8]);
+        resources.resize(png_offset_in_section as usize, 0);
+        resources.extend_from_slice(&png);
+        let pe = pe_fixture(&resources);
+        let extracted = largest_icon_png(&pe).expect("иконка извлечена");
+        assert_eq!(extracted, png);
+        // Тот же разбор из файла через seek (как в проде на Windows).
+        let dir = std::env::temp_dir().join(format!("playdeck-pe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("game.exe");
+        std::fs::write(&path, &pe).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(largest_icon_png_reader(&mut file).unwrap(), png);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
