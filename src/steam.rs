@@ -240,7 +240,7 @@ pub fn scan_installed_games() -> Vec<Game> {
                                 .join("librarycache")
                                 .join(appid.to_string())
                                 .join("library_600x900.jpg");
-                            if local.exists() {
+                            if local.exists() && validate_local_cache_path(&local, appid) {
                                 game.cover = Some(local);
                             }
                         }
@@ -325,5 +325,181 @@ mod tests {
     fn parser_tolerates_comments_and_bare_tokens() {
         let kv = parse_keyvalues("// comment\n\"a\" { \"b\" c }");
         assert_eq!(kv.get("a").and_then(|a| a.get_str("b")), Some("c"));
+    }
+}
+
+/// Современные URL арта игры из Steam Store API.
+///
+/// ВАЖНО: legacy-CDN `cdn.../steam/apps/<appid>/library_600x900.jpg`
+/// для части игр отдаёт УСТАРЕВШИЙ арт (например, appid 299970
+/// Project Motor Racing отдавал обложку Farming Simulator 22).
+/// Правильный арт лежит по hashed-путям `store_item_assets`, которые
+/// возвращает IStoreBrowseService/GetItems.
+pub fn parse_asset_urls(json: &serde_json::Value, appid: u32) -> Option<(String, String)> {
+    let item = json["response"]["store_items"]
+        .as_array()?
+        .iter()
+        .find(|i| i["appid"].as_u64() == Some(appid as u64))?;
+    let assets = &item["assets"];
+    let format = assets["asset_url_format"].as_str()?;
+    let build = |key: &str| -> Option<String> {
+        let file = assets[key].as_str()?;
+        Some(format!(
+            "https://shared.akamai.steamstatic.com/store_item_assets/{}",
+            format.replace("${FILENAME}", file)
+        ))
+    };
+    Some((build("library_capsule")?, build("library_hero")?))
+}
+
+/// (обложка 600x900, hero-арт) для appid; блокирующий запрос,
+/// вызывать из фонового потока.
+pub fn asset_urls(appid: u32) -> Option<(String, String)> {
+    let input = serde_json::json!({
+        "ids": [{"appid": appid}],
+        "context": {"language": "russian", "country_code": "DE"},
+        "data_request": {"include_assets": true}
+    });
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(ureq::Proxy::try_from_env())
+        .user_agent("PlayDeck/0.2")
+        .build()
+        .into();
+    let url = format!(
+        "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json={}",
+        url_encode(&input.to_string())
+    );
+    let mut resp = match agent.get(&url).call() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[playdeck] asset_urls({appid}): {e}");
+            return None;
+        }
+    };
+    let text = resp.body_mut().read_to_string().ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let parsed = parse_asset_urls(&json, appid);
+    if parsed.is_none() {
+        eprintln!("[playdeck] asset_urls({appid}): нет арта в ответе API");
+    }
+    parsed
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+
+/// Системная гарантия соответствия арта игре: URL арта обязан
+/// содержать сегмент `/steam/apps/<appid>/` именно этой игры.
+/// Чужие/устаревшие картинки отбрасываются, а не показываются.
+pub fn validate_art_url(url: &str, appid: u32) -> bool {
+    url.contains(&format!("/steam/apps/{appid}/"))
+}
+
+/// Локальный кэш Steam валиден, только если файл лежит в папке
+/// с именем ровно этого appid: `librarycache/<appid>/library_600x900.jpg`.
+pub fn validate_local_cache_path(path: &Path, appid: u32) -> bool {
+    // Нормализуем разделители: путь может быть Windows-стиля.
+    let normalized = path.display().to_string().replace('\\', "/");
+    let mut parts = normalized.rsplit('/');
+    let file_ok = parts.next() == Some("library_600x900.jpg");
+    let dir_ok = parts.next() == Some(appid.to_string().as_str());
+    file_ok && dir_ok
+}
+
+/// Имя файла обложки в собственном кэше PlayDeck. Суффикс `_v2`
+/// инвалидирует старый кэш, куда мог попасть устаревший legacy-арт.
+pub fn cover_cache_name(appid: u32) -> String {
+    format!("steam_{appid}_v2.jpg")
+}
+
+/// Собственный кэш валиден, только если имя файла строго по appid.
+pub fn validate_own_cache_path(path: &Path, appid: u32) -> bool {
+    let normalized = path.display().to_string().replace('\\', "/");
+    normalized.rsplit('/').next() == Some(cover_cache_name(appid).as_str())
+}
+
+/// Обложка Steam-игры допустима, только если путь проходит одну из
+/// проверок по appid. Всё остальное — перекачать, а не показывать.
+pub fn validate_cover_path(path: &Path, appid: u32) -> bool {
+    validate_local_cache_path(path, appid) || validate_own_cache_path(path, appid)
+}
+
+
+#[cfg(test)]
+mod art_tests {
+    use super::*;
+
+    #[test]
+    fn asset_urls_use_hashed_paths_for_exact_appid() {
+        // Реальный ответ для Project Motor Racing (appid 299970), у
+        // которого legacy-CDN отдаёт чужую обложку Farming Simulator.
+        let json: serde_json::Value = serde_json::json!({
+            "response": {"store_items": [
+                {"appid": 2300320, "assets": {
+                    "asset_url_format": "steam/apps/2300320/${FILENAME}?t=1",
+                    "library_capsule": "aaaa/library_600x900.jpg",
+                    "library_hero": "bbbb/library_hero.jpg"}},
+                {"appid": 299970, "assets": {
+                    "asset_url_format": "steam/apps/299970/${FILENAME}?t=1796126178",
+                    "library_capsule": "a526fec71ce77f9fc5c1bede7c1b9ee760a85347/library_600x900.jpg",
+                    "library_hero": "7b13dd39c702f90745ebbc4ec1d8309b117203b4/library_hero.jpg"}}
+            ]}
+        });
+        let (cover, hero) = parse_asset_urls(&json, 299970).unwrap();
+        assert!(cover.contains("/steam/apps/299970/a526fec7"));
+        assert!(cover.contains("library_600x900.jpg"));
+        assert!(hero.contains("/steam/apps/299970/7b13dd39"));
+        assert!(parse_asset_urls(&json, 999999).is_none());
+    }
+    #[test]
+    fn art_validation_is_strictly_by_appid() {
+        // URL: только сегмент ровно этой игры.
+        assert!(validate_art_url(
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/299970/abc/library_600x900.jpg",
+            299970
+        ));
+        assert!(!validate_art_url(
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2300320/abc/library_600x900.jpg",
+            299970
+        ));
+        // Префикс appid не должен проходить: 299970 != 2999701.
+        assert!(!validate_art_url(
+            "https://cdn/steam/apps/2999701/library_600x900.jpg",
+            299970
+        ));
+        // Локальный кэш Steam: папка строго appid.
+        assert!(validate_local_cache_path(
+            Path::new(r"C:\Steam\appcache\librarycache\299970\library_600x900.jpg"),
+            299970
+        ));
+        assert!(!validate_local_cache_path(
+            Path::new(r"C:\Steam\appcache\librarycache\2300320\library_600x900.jpg"),
+            299970
+        ));
+        // Собственный кэш: только актуальное имя с _v2, старый отравленный
+        // кэш (steam_299970.jpg с чужим артом) отбрасывается.
+        assert!(validate_own_cache_path(
+            Path::new("/cfg/covers/steam_299970_v2.jpg"),
+            299970
+        ));
+        assert!(!validate_own_cache_path(
+            Path::new("/cfg/covers/steam_299970.jpg"),
+            299970
+        ));
+        assert!(!validate_cover_path(
+            Path::new("/cfg/covers/steam_2300320_v2.jpg"),
+            299970
+        ));
     }
 }
