@@ -4,8 +4,12 @@
 Тот же знак рисуется кодом в src/icon.rs и встраивается в exe при
 сборке на Windows (build.rs + winres), поэтому бинарная .ico в
 репозиторий не коммитится. Этот скрипт нужен для превью/дизайна:
-    python3 tools/make_icon.py            # docs/icon.png
+    python3 tools/make_icon.py            # docs/icon.png + mono + favicon + SVG
     python3 tools/make_icon.py --ico      # + assets/icon.ico
+
+Монохромный знак (один цвет, Play и кольцо вырезаны прозрачностью)
+тот же, что рисует src/icon.rs::render_mono для топбара; SVG —
+текстовый близнец mono_svg из того же модуля, для README.
 """
 import math
 import sys
@@ -54,12 +58,67 @@ def render(size: int) -> Image.Image:
     return img.resize((size, size), Image.LANCZOS)
 
 
+def render_mono(size: int, fg=(255, 255, 255)) -> Image.Image:
+    """Монохромный знак: скруглённый квадрат одного цвета,
+    треугольник Play и кольцо вырезаны прозрачностью."""
+    big = size * SS
+    img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    px = img.load()
+    for y in range(big):
+        v = y / big
+        for x in range(big):
+            u = x / big
+            cx, cy = u - 0.5, v - 0.5
+            half, radius = 0.47, 0.21
+            qx, qy = abs(cx) - (half - radius), abs(cy) - (half - radius)
+            sdf = math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - radius
+            if sdf > 0:
+                continue
+            if abs(math.hypot(cx, cy) - 0.335) < 0.009:
+                continue  # кольцо вырезано
+            px[x, y] = fg + (255,)
+    draw = ImageDraw.Draw(img)
+    tri = [(0.355 * big, 0.335 * big), (0.355 * big, 0.665 * big),
+           (0.685 * big, 0.5 * big)]
+    draw.polygon(tri, fill=(0, 0, 0, 0))
+    draw.line(tri + [tri[0]], fill=(0, 0, 0, 0),
+              width=int(0.056 * big), joint="curve")
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def mono_svg(fg: str = "#ffffff") -> str:
+    """Текстовый SVG моно-знака (тот же, что icon::mono_svg):
+    кольцо и Play вырезаны маской, цвет один."""
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<defs><mask id="cut">'
+        '<rect x="3" y="3" width="94" height="94" rx="21" fill="#fff"/>'
+        '<circle cx="50" cy="50" r="33.5" fill="none" stroke="#000" '
+        'stroke-width="1.8"/>'
+        '<path d="M38 34 L38 66 L69 50 Z" fill="#000" stroke="#000" '
+        'stroke-width="5" stroke-linejoin="round"/>'
+        "</mask></defs>"
+        f'<rect x="3" y="3" width="94" height="94" rx="21" fill="{fg}" '
+        'mask="url(#cut)"/></svg>
+'
+    )
+
+
 def main() -> None:
     icon = render(1024)
-    out = ROOT / "docs" / "icon.png"
-    out.parent.mkdir(exist_ok=True)
+    docs = ROOT / "docs"
+    docs.mkdir(exist_ok=True)
+    out = docs / "icon.png"
     icon.save(out)
     print(f"saved {out}")
+    # Монохромная версия и favicon для README.
+    mono = render_mono(512)
+    mono.save(docs / "icon-mono.png")
+    print(f"saved {docs / 'icon-mono.png'}")
+    render(64).save(docs / "favicon.png")
+    print(f"saved {docs / 'favicon.png'}")
+    (docs / "icon.svg").write_text(mono_svg("#4d8dff"), encoding="utf-8")
+    print(f"saved {docs / 'icon.svg'}")
     if "--ico" in sys.argv:
         ico = ROOT / "assets" / "icon.ico"
         icon.save(ico, sizes=[(16, 16), (24, 24), (32, 32), (48, 48),
