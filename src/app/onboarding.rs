@@ -231,7 +231,7 @@ impl PlayDeck {
             Pos2::new(card.center().x, y),
             Align2::CENTER_CENTER,
             self.t(title_key),
-            extrabold(type_scale::TITLE + 16.0),
+            extrabold(type_scale::HERO_SMALL),
             self.theme.ink,
         );
         let mut sub_job = egui::text::LayoutJob::simple(
@@ -250,7 +250,9 @@ impl PlayDeck {
             1 => self.onboarding_libraries(&painter, card, content_y),
             2 => self.onboarding_gamepad(&painter, card, content_y),
             3 => self.onboarding_appearance(&painter, card, content_y, focus),
-            _ => {}
+            // Первый и финальный шаги заполнены карточками
+            // возможностей, а не пустой серединой.
+            _ => self.onboarding_features(&painter, card, content_y),
         }
 
         // Кнопки шага внизу карточки.
@@ -311,13 +313,34 @@ impl PlayDeck {
             );
             x += btn_w + 16.0;
         }
-        painter.text(
-            Pos2::new(card.center().x, card.bottom() - 22.0),
-            Align2::CENTER_CENTER,
-            self.t("ob_hint"),
-            font(type_scale::CAPTION),
-            self.theme.muted,
-        );
+        {
+            let hint_y = card.bottom() - 22.0;
+            let label = self.t("ob_hint");
+            let label_w = painter
+                .layout_no_wrap(
+                    label.to_string(),
+                    font(type_scale::CAPTION),
+                    self.theme.muted,
+                )
+                .size()
+                .x;
+            draw_button_badge(
+                &painter,
+                Pos2::new(card.center().x - label_w / 2.0 - 26.0, hint_y),
+                11.0,
+                self.pads.kind,
+                bound_button(self.lib.settings(), "confirm"),
+                "Enter",
+                self.theme,
+            );
+            painter.text(
+                Pos2::new(card.center().x - label_w / 2.0, hint_y),
+                Align2::LEFT_CENTER,
+                label,
+                font(type_scale::CAPTION),
+                self.theme.muted,
+            );
+        }
         if let Some(index) = clicked {
             if let Some(ob) = &mut self.onboarding {
                 ob.focus = index;
@@ -365,7 +388,7 @@ impl PlayDeck {
             painter.text(
                 Pos2::new(card.center().x, y + 30.0),
                 Align2::CENTER_CENTER,
-                self.t("ob_no_libraries"),
+                self.t("onboarding_no_libraries"),
                 font(type_scale::BODY),
                 self.theme.muted,
             );
@@ -403,6 +426,13 @@ impl PlayDeck {
                     self.t("ob_gamepad_none"),
                     font(type_scale::BODY),
                     self.theme.muted,
+                );
+                painter.text(
+                    Pos2::new(card.center().x, y + 84.0),
+                    Align2::CENTER_CENTER,
+                    self.t("onboarding_keyboard_hint"),
+                    semibold(type_scale::BODY_SMALL),
+                    self.theme.ink,
                 );
             }
             Some(name) => {
@@ -530,5 +560,55 @@ impl PlayDeck {
             font(type_scale::CAPTION),
             self.theme.muted,
         );
+    }
+
+    fn onboarding_features(&self, painter: &egui::Painter, card: Rect, y: f32) {
+        let features = [
+            "onboarding_feature_library",
+            "onboarding_feature_pad",
+            "onboarding_feature_profiles",
+        ];
+        let gap = 20.0;
+        let w = ((card.width() - 120.0 - gap * 2.0) / 3.0).max(180.0);
+        let x0 = card.center().x - (w * 3.0 + gap * 2.0) / 2.0;
+        for (i, key) in features.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                Pos2::new(x0 + i as f32 * (w + gap), y + 8.0),
+                Vec2::new(w, 152.0),
+            );
+            painter.rect_filled(rect, CornerRadius::same(20), alpha(self.theme.ink, 18));
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(20),
+                Stroke::new(1.0_f32, alpha(self.theme.ink, 36)),
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(
+                Pos2::new(rect.center().x, rect.top() + 38.0),
+                17.0,
+                alpha(self.theme.accent, 70),
+            );
+            painter.text(
+                Pos2::new(rect.center().x, rect.top() + 38.0),
+                Align2::CENTER_CENTER,
+                format!("{}", i + 1),
+                semibold(type_scale::BODY),
+                self.theme.ink,
+            );
+            let job = egui::text::LayoutJob::simple(
+                self.t(key).to_string(),
+                font(type_scale::BODY_SMALL),
+                self.theme.muted,
+                w - 36.0,
+            );
+            let mut job = job;
+            job.halign = egui::Align::Center;
+            let galley = painter.fonts(|fonts| fonts.layout_job(job));
+            painter.galley(
+                Pos2::new(rect.center().x, rect.top() + 68.0),
+                galley,
+                self.theme.muted,
+            );
+        }
     }
 }

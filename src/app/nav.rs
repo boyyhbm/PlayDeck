@@ -12,13 +12,40 @@ impl PlayDeck {
                 }
                 Nav::Confirm => {
                     let yes = self.dialog_yes;
-                    // Полное удаление: одиночное нажатие не удаляет,
-                    // нужно удержание (см. update). Здесь только
-                    // отмена; подтверждение обрабатывает hold-логика.
+                    // Полное удаление: подтверждение зависит от
+                    // настройки альтернативы удержаниям. "hold" —
+                    // удержание 1.2 с (update), одиночное нажатие
+                    // только подсказывает; "double" — два нажатия;
+                    // "confirm" — обычное подтверждение диалогом.
                     if matches!(dialog, Dialog::Uninstall) && yes {
-                        self.toast(self.t("uninstall_hold"));
-                        self.feedback_error();
-                        return;
+                        match self.lib.settings().hold_mode.as_str() {
+                            "confirm" => {
+                                self.dialog = None;
+                                self.execute_uninstall(ctx);
+                                return;
+                            }
+                            "double" => {
+                                let armed = self
+                                    .uninstall_confirm_armed
+                                    .map(|at| at.elapsed() < Duration::from_millis(2000))
+                                    .unwrap_or(false);
+                                if armed {
+                                    self.uninstall_confirm_armed = None;
+                                    self.dialog = None;
+                                    self.execute_uninstall(ctx);
+                                } else {
+                                    self.uninstall_confirm_armed = Some(Instant::now());
+                                    self.toast(self.t("uninstall_double_hint"));
+                                    self.feedback_error();
+                                }
+                                return;
+                            }
+                            _ => {
+                                self.toast(self.t("uninstall_hold_hint"));
+                                self.feedback_error();
+                                return;
+                            }
+                        }
                     }
                     self.dialog = None;
                     self.start_close_veil();
@@ -33,6 +60,7 @@ impl PlayDeck {
                             Dialog::RestartUpdate => self.restart_after_update(ctx),
                             Dialog::ProfileDelete(id) => self.delete_profile(&id),
                             Dialog::Uninstall => {}
+                            Dialog::Confirm { action, .. } => self.execute_confirm(action, ctx),
                         }
                     } else {
                         self.feedback(UiSound::Back);
@@ -52,6 +80,18 @@ impl PlayDeck {
         }
         if self.keyboard.is_some() {
             self.handle_keyboard_nav(nav);
+            return;
+        }
+        if self.collection_picker.is_some() {
+            self.handle_collection_picker_nav(nav);
+            return;
+        }
+        if self.power_menu.is_some() {
+            self.handle_power_nav(nav, ctx);
+            return;
+        }
+        if self.hub.is_some() {
+            self.handle_hub_nav(nav, ctx);
             return;
         }
         if self.context_menu.is_some() {
@@ -76,33 +116,106 @@ impl PlayDeck {
             self.handle_game_screen_nav(nav);
             return;
         }
+        if self.all_games.is_some() {
+            self.handle_all_games_nav(nav);
+            return;
+        }
         if self.lib.library().games.is_empty() {
             self.handle_empty_nav(nav);
             return;
         }
         match self.focus_zone {
             FocusZone::TopBar => match nav {
-                // 0 — поиск, 1 — профиль, 2 — настройки, 3 — питание.
+                // 0 — поиск, 1 — все игры, 2 — профиль,
+                // 3 — настройки, 4 — питание.
                 Nav::Left => {
-                    self.top_focus = self.top_focus.saturating_sub(1);
-                    self.feedback(UiSound::Move);
+                    if self.top_focus == 0 {
+                        self.bump_edge(-1.0, 0.0);
+                    } else {
+                        self.top_focus -= 1;
+                        self.feedback(UiSound::Move);
+                    }
                 }
                 Nav::Right => {
-                    self.top_focus = (self.top_focus + 1).min(3);
+                    if self.top_focus >= 5 {
+                        self.bump_edge(1.0, 0.0);
+                    } else {
+                        self.top_focus += 1;
+                        self.feedback(UiSound::Move);
+                    }
+                }
+                Nav::Up => self.bump_edge(0.0, -1.0),
+                Nav::Down | Nav::Back => {
+                    self.focus_zone = FocusZone::Library;
                     self.feedback(UiSound::Move);
                 }
-                Nav::Down | Nav::Back => self.focus_zone = FocusZone::Library,
                 Nav::Confirm => match self.top_focus {
                     0 => self.open_search(),
-                    1 => self.open_profile_picker(),
-                    2 => self.open_settings(),
-                    _ => self.open_dialog(Dialog::Power),
+                    1 => self.open_all_games(),
+                    2 => self.open_hub(HubSection::Collections),
+                    3 => self.open_profile_picker(),
+                    4 => self.open_settings(),
+                    _ => self.open_power_menu(),
                 },
                 Nav::Search => self.open_search(),
                 Nav::Menu => self.open_settings(),
                 Nav::Select => self.toggle_fullscreen(ctx),
                 Nav::First => self.top_focus = 0,
-                Nav::Last => self.top_focus = 3,
+                Nav::Last => self.top_focus = 5,
+                _ => {}
+            },
+            FocusZone::Banner => match nav {
+                Nav::Confirm => self.retry_from_banner(),
+                Nav::Down => {
+                    self.focus_zone = FocusZone::Actions;
+                    self.feedback(UiSound::Move);
+                }
+                Nav::Up | Nav::Back => {
+                    self.focus_zone = FocusZone::Library;
+                    self.feedback(UiSound::Move);
+                }
+                Nav::Left => self.bump_edge(-1.0, 0.0),
+                Nav::Right => self.bump_edge(1.0, 0.0),
+                Nav::Search => self.open_search(),
+                Nav::Menu => self.open_settings(),
+                _ => {}
+            },
+            FocusZone::Actions => match nav {
+                // 0 — все игры, 1 — + игра, 2 — + браузерная.
+                Nav::Left => {
+                    if self.actions_focus == 0 {
+                        self.bump_edge(-1.0, 0.0);
+                    } else {
+                        self.actions_focus -= 1;
+                        self.feedback(UiSound::Move);
+                    }
+                }
+                Nav::Right => {
+                    if self.actions_focus >= 2 {
+                        self.bump_edge(1.0, 0.0);
+                    } else {
+                        self.actions_focus += 1;
+                        self.feedback(UiSound::Move);
+                    }
+                }
+                Nav::Up | Nav::Back => {
+                    self.focus_zone = if self.banner_retry_visible() {
+                        FocusZone::Banner
+                    } else {
+                        FocusZone::Library
+                    };
+                    self.feedback(UiSound::Move);
+                }
+                Nav::Down => self.bump_edge(0.0, 1.0),
+                Nav::Confirm => match self.actions_focus {
+                    0 => self.open_all_games(),
+                    1 => self.add_game_dialog(),
+                    _ => self.show_browser_form = true,
+                },
+                Nav::Search => self.open_search(),
+                Nav::Menu => self.open_settings(),
+                Nav::First => self.actions_focus = 0,
+                Nav::Last => self.actions_focus = 2,
                 _ => {}
             },
             FocusZone::Library => match nav {
@@ -116,20 +229,34 @@ impl PlayDeck {
                     if self.row_focus > 0 {
                         self.move_row(-1);
                     } else {
+                        // Вверх из первого ряда — на поиск, НЕ на
+                        // питание: случайный ↑ не должен подводить
+                        // к выключению.
                         self.focus_zone = FocusZone::TopBar;
-                        self.top_focus = 3;
+                        self.top_focus = 0;
                         self.feedback(UiSound::Move);
                     }
                 }
-                Nav::Down => self.move_row(1),
-                // Confirm открывает экран игры (играть — там),
-                // как на PS5; двойной клик и кнопка «Играть» в hero
-                // запускают сразу.
-                Nav::Confirm => self.open_game_screen(),
+                Nav::Down => {
+                    if self.row_focus + 1 < self.rows.len() {
+                        self.move_row(1);
+                    } else if self.banner_retry_visible() {
+                        self.focus_zone = FocusZone::Banner;
+                        self.feedback(UiSound::Move);
+                    } else {
+                        self.focus_zone = FocusZone::Actions;
+                        self.feedback(UiSound::Move);
+                    }
+                }
+                // A — играть сразу; экран игры — Y (детали).
+                Nav::Confirm => self.launch_selected(),
                 Nav::Delete => self.open_dialog(Dialog::Remove),
-                // B/○ не закрывает мгновенно: меню питания с подтверждением.
-                Nav::Back => self.open_dialog(Dialog::Power),
-                Nav::Alt => self.queue_scan(true),
+                // B/○ не закрывает мгновенно: настоящее меню
+                // питания ПК с подтверждением действий.
+                Nav::Back => self.open_power_menu(),
+                // X и RB — избранное; рескан живёт в настройках/меню.
+                Nav::Alt => self.toggle_favorite_selected(),
+                // Удержание Confirm / M — меню игры.
                 Nav::Context => self.open_context(),
                 Nav::Search => self.open_search(),
                 Nav::Menu => self.open_settings(),
@@ -153,16 +280,24 @@ impl PlayDeck {
         let items = self.context_items(&game);
         match nav {
             Nav::Up => {
-                if let Some(menu) = &mut self.context_menu {
-                    menu.focus = menu.focus.saturating_sub(1);
+                if menu.focus == 0 {
+                    self.bump_edge(0.0, -1.0);
+                } else {
+                    if let Some(menu) = &mut self.context_menu {
+                        menu.focus -= 1;
+                    }
+                    self.feedback(UiSound::Move);
                 }
-                self.feedback(UiSound::Move);
             }
             Nav::Down => {
-                if let Some(menu) = &mut self.context_menu {
-                    menu.focus = (menu.focus + 1).min(items.len().saturating_sub(1));
+                if menu.focus + 1 >= items.len() {
+                    self.bump_edge(0.0, 1.0);
+                } else {
+                    if let Some(menu) = &mut self.context_menu {
+                        menu.focus += 1;
+                    }
+                    self.feedback(UiSound::Move);
                 }
-                self.feedback(UiSound::Move);
             }
             Nav::First => {
                 if let Some(menu) = &mut self.context_menu {
@@ -214,8 +349,9 @@ impl PlayDeck {
         };
         let layout = self.kb_layout(kb.layout_ru);
         let is_search = kb.mode == KbMode::Search;
+        let buffer = kb.buffer.clone();
         let results = if is_search {
-            search_indices(&self.lib.library().games, &kb.buffer)
+            self.search_results(&buffer)
         } else {
             Vec::new()
         };
@@ -331,6 +467,9 @@ impl PlayDeck {
                             if let Some(kb) = &mut self.keyboard {
                                 kb.layout_ru = !kb.layout_ru;
                                 kb.focus_col = kb.focus_col.min(10);
+                                if kb.mode == KbMode::Search {
+                                    self.last_search_layout_ru = Some(kb.layout_ru);
+                                }
                             }
                         }
                         _ => {
@@ -380,7 +519,7 @@ impl PlayDeck {
                         if self.settings_focus != before {
                             self.feedback(UiSound::Move);
                         } else {
-                            self.vibrate_pattern(VibratePattern::RowEdge);
+                            self.bump_edge(0.0, -1.0);
                         }
                     }
                     Nav::Down => {
@@ -391,7 +530,7 @@ impl PlayDeck {
                         if self.settings_focus != before {
                             self.feedback(UiSound::Move);
                         } else {
-                            self.vibrate_pattern(VibratePattern::RowEdge);
+                            self.bump_edge(0.0, 1.0);
                         }
                     }
                     Nav::First => {
@@ -406,15 +545,18 @@ impl PlayDeck {
                     Nav::PageRight => self.switch_settings_section(1),
                     Nav::Left | Nav::Right => {
                         if let Some(&row) = rows.get(self.settings_focus) {
-                            if nav == Nav::Left
-                                && !Self::settings_row_adjustable(row)
+                            // ←/→ в списке меняют значения; в разделы
+                            // уходим только с левого края значения
+                            // (или с нерегулируемого пункта) и по B.
+                            let at_left_edge = nav == Nav::Left
                                 && self.settings_query.is_empty()
-                            {
-                                // Влево с нерегулируемого пункта — к разделам.
+                                && (!Self::settings_row_adjustable(row)
+                                    || self.settings_row_at_left_edge(row));
+                            if at_left_edge {
                                 self.settings_focus_sections = true;
                                 self.feedback(UiSound::Move);
-                            } else {
-                                self.adjust_settings_row(row, nav, ctx);
+                            } else if !self.adjust_settings_row(row, nav, ctx) {
+                                self.bump_edge(if nav == Nav::Left { -1.0 } else { 1.0 }, 0.0);
                             }
                         }
                     }
@@ -429,6 +571,11 @@ impl PlayDeck {
                             self.settings_query.clear();
                             self.settings_focus = 0;
                             self.feedback(UiSound::Back);
+                        } else if nav == Nav::Back {
+                            // B из списка — сначала в разделы,
+                            // повторный B (уже в разделах) закрывает.
+                            self.settings_focus_sections = true;
+                            self.feedback(UiSound::Move);
                         } else {
                             self.close_settings();
                         }
@@ -458,10 +605,20 @@ impl PlayDeck {
         const ACTIONS_COUNT: usize = 4;
         match nav {
             Nav::Up | Nav::Left => {
-                self.empty_focus = self.empty_focus.saturating_sub(1);
+                if self.empty_focus == 0 {
+                    self.bump_edge(-1.0, 0.0);
+                } else {
+                    self.empty_focus -= 1;
+                    self.feedback(UiSound::Move);
+                }
             }
             Nav::Down | Nav::Right => {
-                self.empty_focus = (self.empty_focus + 1).min(ACTIONS_COUNT - 1);
+                if self.empty_focus + 1 >= ACTIONS_COUNT {
+                    self.bump_edge(1.0, 0.0);
+                } else {
+                    self.empty_focus += 1;
+                    self.feedback(UiSound::Move);
+                }
             }
             Nav::First => self.empty_focus = 0,
             Nav::Last => self.empty_focus = ACTIONS_COUNT - 1,
@@ -571,29 +728,40 @@ impl PlayDeck {
         Some(loaded.frames[self.frame_idx % loaded.frames.len()].clone())
     }
 
-    /// Период перерисовки. Активный интерфейс — 60 fps (16 мс):
-    /// анимации, переходы и опрос геймпада (pads.poll каждый кадр
-    /// в update) идут в такт дисплею, как на PS5. Троттлинг —
-    /// только простой дольше 25 с (80 мс: фон/часы не требуют
-    /// 60 fps), запущенная игра и потеря фокуса — почти пауза.
+    /// Период перерисовки. egui не отдаёт refresh rate монитора,
+    /// поэтому активный интерфейс просит кадр каждые 8 мс, а
+    /// vsync сам ограничивает темп частотой дисплея (120/144 Гц
+    /// получают свои кадры, 60 Гц не перерисовывается лишнего).
+    /// Покой с видимым Ken Burns — ~30 fps, а не 12.5; троттлинг
+    /// сильнее — только игра запущена, окно без фокуса или
+    /// долгий простой (скринсейверный режим).
     pub(super) fn repaint_interval(&self, focused: bool) -> Duration {
         if self.boot_active() {
-            return Duration::from_millis(16);
+            return Duration::from_millis(8);
         }
-        if self.running.is_some() {
+        if self.any_game_running() {
             return Duration::from_millis(if focused { 250 } else { 1000 });
         }
         if !focused {
             return Duration::from_millis(500);
         }
-        // Живой тестер/стики/мёртвая зона — тоже 60 fps: стик
-        // должен отзываться без ступенек, а не на 30 fps.
         if self.show_settings && self.settings_mode != SettingsMode::List {
-            return Duration::from_millis(16);
+            return Duration::from_millis(8);
         }
-        if self.last_input.elapsed() > Duration::from_secs(25) {
-            return Duration::from_millis(80);
+        let idle = self.last_input.elapsed();
+        if idle > Duration::from_secs(180) {
+            // Скринсейверный простой: часы/фон редкими кадрами.
+            return Duration::from_millis(250);
         }
-        Duration::from_millis(16)
+        if idle > Duration::from_secs(25) {
+            // Ken Burns в покое: минимум ~30 fps при видимом фоне
+            // без reduce_motion; без движения можно реже.
+            let backdrop_moving = !self.lib.settings().reduce_motion
+                && self.current_frame().is_some()
+                && self.dialog.is_none()
+                && !self.show_settings;
+            return Duration::from_millis(if backdrop_moving { 33 } else { 120 });
+        }
+        Duration::from_millis(8)
     }
 }
