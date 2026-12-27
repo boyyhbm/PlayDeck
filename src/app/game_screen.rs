@@ -110,16 +110,24 @@ impl PlayDeck {
             egui::Order::Middle,
             egui::Id::new("game_screen"),
         ));
-        // Размытый фон игры + вуаль темы.
+        // Полноэкранная сцена: непрозрачный фон перекрывает ряды
+        // библиотеки — обложка не дублирует карточку ряда под ней,
+        // ряды не просвечивают по краям.
+        painter.rect_filled(screen, CornerRadius::ZERO, self.theme.bg);
         self.draw_overlay_backdrop(&painter, screen, ScreenKind::Game, 150);
 
         let progress = self.transition_progress(ScreenKind::Game);
         let slide = (1.0 - progress) * 60.0;
-        let left = screen.left() + 96.0;
-        let top = screen.top() + 110.0 + slide;
+        // Контент по центру, на ultrawide не растягивается.
+        let content_w = 1560.0_f32.min(screen.width() - 128.0).max(760.0);
+        let left = screen.center().x - content_w / 2.0;
+        let top = screen.top() + 84.0 + slide;
+        let bottom = screen.bottom() - 64.0;
 
-        // Обложка слева.
-        let cover_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(300.0, 450.0));
+        // Обложка слева, под ней — действия колонкой.
+        let cover_w = 320.0_f32.min(content_w * 0.26);
+        let cover_rect =
+            Rect::from_min_size(Pos2::new(left, top), Vec2::new(cover_w, cover_w * 1.5));
         painter.rect_filled(
             cover_rect.translate(Vec2::new(0.0, 16.0)),
             CornerRadius::same(22),
@@ -152,52 +160,35 @@ impl PlayDeck {
             );
         }
 
-        // Правая колонка: название, мета, статистика, действия.
-        let x = left + 360.0;
-        let max_w = screen.right() - x - 96.0;
+        // Правая часть заполнена: название, мета, описание,
+        // статистика карточками-сеткой, заметки источника.
+        let x = left + cover_w + 56.0;
+        let max_w = left + content_w - x;
         let mut y = top;
-        // Подложка под весь текстовый блок — читаемость на арте.
-        let panel = Rect::from_min_size(
-            Pos2::new(x - 28.0, y - 24.0),
-            Vec2::new(max_w + 56.0, 640.0_f32.min(screen.height() - 220.0)),
-        );
-        painter.rect_filled(
-            panel,
-            CornerRadius::same(28),
-            alpha(self.theme.surface, 225),
-        );
-        painter.rect_stroke(
-            panel,
-            CornerRadius::same(28),
-            Stroke::new(1.0_f32, alpha(self.theme.ink, 36)),
-            egui::StrokeKind::Inside,
-        );
-
         let title = ellipsize(
             &painter,
             &game.title,
-            extrabold(type_scale::TITLE + 16.0),
+            extrabold(type_scale::TITLE + 20.0),
             self.theme.ink,
             max_w,
         );
         painter.text(
-            Pos2::new(x, y + 30.0),
+            Pos2::new(x, y + 34.0),
             Align2::LEFT_CENTER,
             title,
-            extrabold(type_scale::TITLE + 16.0),
+            extrabold(type_scale::TITLE + 20.0),
             self.theme.ink,
         );
-        y += 78.0;
+        y += 84.0;
         let mut meta = vec![source_label(self.lang(), &game.source).to_string()];
         if let Some(genres) = self.art.backdrop(&game.id).map(|b| b.genres.clone()) {
             meta.extend(genres);
         }
         if let Some(size) = game.size_on_disk {
             meta.push(format!(
-                "{}: {:.1} {}",
+                "{}: {}",
                 self.t("size"),
-                size as f64 / 1_073_741_824.0,
-                self.t("gb")
+                format_size(self.lang(), size)
             ));
         }
         painter.text(
@@ -206,127 +197,236 @@ impl PlayDeck {
             ellipsize(
                 &painter,
                 &meta.join("  ·  "),
-                semibold(type_scale::BODY_SMALL),
+                semibold(type_scale::BODY),
                 self.theme.muted,
                 max_w,
             ),
-            semibold(type_scale::BODY_SMALL),
+            semibold(type_scale::BODY),
             self.theme.muted,
         );
-        y += 34.0;
+        y += 40.0;
+        // Описание — до пяти строк, дальше многоточие клипом.
         if let Some(desc) = self
             .art
             .backdrop(&game.id)
             .and_then(|b| b.description.clone())
         {
+            painter.text(
+                Pos2::new(x, y),
+                Align2::LEFT_CENTER,
+                self.t("game_description"),
+                semibold(type_scale::BODY_SMALL),
+                self.theme.accent,
+            );
+            y += 28.0;
             let galley = painter.layout(desc, font(type_scale::BODY), self.theme.muted, max_w);
-            let lines = galley.rows.len().min(3);
+            let lines = galley.rows.len().min(5);
             let height = galley.size().y / galley.rows.len().max(1) as f32 * lines as f32;
             let clipped = painter.with_clip_rect(Rect::from_min_size(
                 Pos2::new(x, y),
                 Vec2::new(max_w, height + 4.0),
             ));
             clipped.galley(Pos2::new(x, y), galley, self.theme.muted);
-            y += height + 22.0;
+            y += height + 30.0;
         }
 
-        // Статистика строками с табличными цифрами.
+        // Статистика сеткой карточек: подпись сверху, значение
+        // крупно. Достижения — широкая карточка с полосой прогресса.
         let lang = self.lang();
-        let stat = |painter: &egui::Painter, y: f32, label: String, value: String| {
+        let gap = 16.0;
+        let col_w = (max_w - gap * 2.0) / 3.0;
+        let card_h = 104.0;
+        let stat_card = |painter: &egui::Painter,
+                         col: usize,
+                         row_y: f32,
+                         label: &str,
+                         value: &str,
+                         value_size: f32| {
+            let rect = Rect::from_min_size(
+                Pos2::new(x + col as f32 * (col_w + gap), row_y),
+                Vec2::new(col_w, card_h),
+            );
+            painter.rect_filled(rect, CornerRadius::same(18), alpha(self.theme.surface, 205));
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(18),
+                Stroke::new(1.0_f32, alpha(self.theme.ink, 32)),
+                egui::StrokeKind::Inside,
+            );
             painter.text(
-                Pos2::new(x, y),
+                Pos2::new(rect.left() + 20.0, rect.top() + 26.0),
                 Align2::LEFT_CENTER,
-                label,
-                font(type_scale::BODY_SMALL),
+                ellipsize(
+                    painter,
+                    label,
+                    font(type_scale::CAPTION),
+                    self.theme.muted,
+                    col_w - 40.0,
+                ),
+                font(type_scale::CAPTION),
                 self.theme.muted,
             );
             painter.text(
-                Pos2::new(x + max_w, y),
-                Align2::RIGHT_CENTER,
-                value,
-                tabular(type_scale::BODY),
+                Pos2::new(rect.left() + 20.0, rect.top() + 64.0),
+                Align2::LEFT_CENTER,
+                ellipsize(
+                    painter,
+                    value,
+                    extrabold(value_size),
+                    self.theme.ink,
+                    col_w - 40.0,
+                ),
+                extrabold(value_size),
                 self.theme.ink,
             );
+            rect
         };
-        // Достижения + полоса прогресса.
+        // Ряд 1: достижения (широко) + время в игре.
         match (
             game.extra.achievements_unlocked,
             game.extra.achievements_total,
             game.extra.achievements_percent(),
         ) {
             (Some(done), Some(total), Some(pct)) => {
-                stat(
-                    &painter,
-                    y,
-                    self.t("game_achievements").to_string(),
-                    format!("{done}/{total} · {pct}%"),
+                let rect =
+                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(col_w * 2.0 + gap, card_h));
+                painter.rect_filled(rect, CornerRadius::same(18), alpha(self.theme.surface, 205));
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(18),
+                    Stroke::new(1.0_f32, alpha(self.theme.ink, 32)),
+                    egui::StrokeKind::Inside,
                 );
-                y += 24.0;
-                let bar = Rect::from_min_size(Pos2::new(x, y), Vec2::new(max_w, 8.0));
-                painter.rect_filled(bar, CornerRadius::same(4), alpha(self.theme.ink, 40));
+                painter.text(
+                    Pos2::new(rect.left() + 20.0, rect.top() + 26.0),
+                    Align2::LEFT_CENTER,
+                    self.t("game_achievements"),
+                    font(type_scale::CAPTION),
+                    self.theme.muted,
+                );
+                painter.text(
+                    Pos2::new(rect.right() - 20.0, rect.top() + 26.0),
+                    Align2::RIGHT_CENTER,
+                    format!("{done}/{total} · {pct}%"),
+                    tabular(type_scale::BODY),
+                    self.theme.ink,
+                );
+                let bar = Rect::from_min_size(
+                    Pos2::new(rect.left() + 20.0, rect.top() + 58.0),
+                    Vec2::new(rect.width() - 40.0, 10.0),
+                );
+                painter.rect_filled(bar, CornerRadius::same(5), alpha(self.theme.ink, 40));
                 painter.rect_filled(
-                    Rect::from_min_size(bar.min, Vec2::new(max_w * pct as f32 / 100.0, 8.0)),
-                    CornerRadius::same(4),
+                    Rect::from_min_size(bar.min, Vec2::new(bar.width() * pct as f32 / 100.0, 10.0)),
+                    CornerRadius::same(5),
                     self.theme.accent,
                 );
-                y += 30.0;
             }
             _ => {
-                stat(
+                stat_card(
                     &painter,
+                    0,
                     y,
-                    self.t("game_achievements").to_string(),
-                    self.t("game_achievements_none").to_string(),
+                    self.t("game_achievements"),
+                    self.t("game_achievements_none"),
+                    type_scale::BODY_SMALL,
                 );
-                y += 36.0;
+                // Вторая колонка ряда — размер на диске, если есть.
+                if let Some(size) = game.size_on_disk {
+                    stat_card(
+                        &painter,
+                        1,
+                        y,
+                        self.t("size"),
+                        &format_size(lang, size),
+                        26.0,
+                    );
+                }
             }
         }
-        // Часы за неделю — честно, если истории сессий нет.
-        match game.playtime_last_week(now_unix()) {
-            Some(secs) => stat(
-                &painter,
-                y,
-                self.t("game_week").to_string(),
-                format_playtime(lang, secs),
-            ),
-            None => stat(
-                &painter,
-                y,
-                self.t("game_week").to_string(),
-                self.t("game_week_none").to_string(),
-            ),
-        }
-        y += 36.0;
-        if game.playtime_secs > 60 {
-            stat(
-                &painter,
-                y,
-                self.t("playtime").to_string(),
-                format_playtime(lang, game.playtime_secs),
-            );
-            y += 36.0;
-        }
-        stat(
+        stat_card(
             &painter,
+            2,
             y,
-            self.t("game_last_played").to_string(),
-            match game.last_played {
+            self.t("playtime"),
+            &format_playtime(lang, game.playtime_secs),
+            26.0,
+        );
+        y += card_h + gap;
+        // Ряд 2: последний запуск, запуски через PlayDeck, неделя.
+        stat_card(
+            &painter,
+            0,
+            y,
+            self.t("game_last_played"),
+            &match game.last_played {
                 Some(last) => format_last_played(lang, last),
                 None => self.t("never_played").to_string(),
             },
+            24.0,
         );
-        y += 36.0;
-        if game.launch_count > 0 {
-            stat(
-                &painter,
-                y,
-                self.tf("game_launches", &[("n", "")])
-                    .trim_end()
-                    .to_string(),
-                game.launch_count.to_string(),
-            );
-            y += 36.0;
+        let launches_label = self.tf("game_launches", &[("n", "")]);
+        stat_card(
+            &painter,
+            1,
+            y,
+            launches_label.trim_end().trim_end_matches(':'),
+            &game.launch_count.to_string(),
+            26.0,
+        );
+        match game.playtime_last_week(now_unix()) {
+            Some(secs) => {
+                stat_card(
+                    &painter,
+                    2,
+                    y,
+                    self.t("game_week"),
+                    &format_playtime(lang, secs),
+                    26.0,
+                );
+            }
+            None => {
+                stat_card(
+                    &painter,
+                    2,
+                    y,
+                    self.t("game_week"),
+                    self.t("game_week_none"),
+                    type_scale::BODY_SMALL,
+                );
+            }
         }
+        y += card_h + gap;
+        // Ряд 3: источник, размер, избранное — правая часть не пустует,
+        // даже когда у игры нет описания и новостей.
+        stat_card(
+            &painter,
+            0,
+            y,
+            self.t("source"),
+            source_label(lang, &game.source),
+            24.0,
+        );
+        stat_card(
+            &painter,
+            1,
+            y,
+            self.t("size"),
+            &match game.size_on_disk {
+                Some(size) => format_size(lang, size),
+                None => "—".to_string(),
+            },
+            26.0,
+        );
+        stat_card(
+            &painter,
+            2,
+            y,
+            self.t("row_favorites"),
+            if game.favorite { "★" } else { "—" },
+            26.0,
+        );
+        y += card_h + 26.0;
         // Друзья / облако / обновление / новости — только реальные данные.
         let mut notes: Vec<String> = Vec::new();
         if let Some(friends) = game.extra.friends_online.filter(|&n| n > 0) {
@@ -338,10 +438,7 @@ impl PlayDeck {
             notes.push(self.tf("game_cloud", &[("when", status)]));
         }
         if let Some(bytes) = game.extra.update_bytes {
-            notes.push(self.tf(
-                "game_update",
-                &[("size", &crate::cache::format_bytes(bytes))],
-            ));
+            notes.push(self.tf("game_update", &[("size", &format_size(lang, bytes))]));
         } else if game.extra.install_incomplete {
             notes.push(self.t("game_install_incomplete").to_string());
         }
@@ -349,30 +446,34 @@ impl PlayDeck {
             notes.push(self.tf("game_news", &[("title", news)]));
         }
         for note in notes {
+            if y > bottom - 40.0 {
+                break;
+            }
             painter.text(
                 Pos2::new(x, y),
                 Align2::LEFT_CENTER,
                 ellipsize(
                     &painter,
                     &note,
-                    semibold(type_scale::BODY_SMALL),
+                    semibold(type_scale::BODY),
                     self.theme.accent,
                     max_w,
                 ),
-                semibold(type_scale::BODY_SMALL),
+                semibold(type_scale::BODY),
                 self.theme.accent,
             );
-            y += 30.0;
+            y += 34.0;
         }
 
-        // Действия.
-        y += 14.0;
+        // Действия колонкой под обложкой: видимый фокус — подъём,
+        // заливка и единое акцентное кольцо 2 px.
         let actions = self.game_screen_actions(&game);
+        let actions_top = (cover_rect.bottom() + 28.0).min(bottom - 4.0 * 68.0);
         let mut clicked: Option<usize> = None;
         for (i, (label_key, _)) in actions.iter().enumerate() {
             let btn = Rect::from_min_size(
-                Pos2::new(x, y + i as f32 * 68.0),
-                Vec2::new(420.0_f32.min(max_w), 58.0),
+                Pos2::new(left, actions_top + i as f32 * 68.0),
+                Vec2::new(cover_w, 58.0),
             );
             let focused = focus == i;
             let (hovered, click) = ctx.input(|input| {
@@ -383,7 +484,7 @@ impl PlayDeck {
                     .unwrap_or(false);
                 (hovered, hovered && input.pointer.primary_clicked())
             });
-            if hovered && self.mouse_moved {
+            if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
                 if let Some(screen_state) = &mut self.game_screen {
                     screen_state.focus = i;
                 }
@@ -392,12 +493,12 @@ impl PlayDeck {
                 clicked = Some(i);
             }
             if focused {
-                painter.rect_stroke(
-                    btn.expand(3.5),
-                    CornerRadius::same(32),
-                    Stroke::new(2.5_f32, self.theme.accent),
-                    egui::StrokeKind::Outside,
+                painter.rect_filled(
+                    btn.translate(Vec2::new(0.0, 6.0)),
+                    CornerRadius::same(29),
+                    alpha(Color32::BLACK, 120),
                 );
+                focus_ring(&painter, btn, 29, self.theme);
             }
             painter.rect_filled(
                 btn,
@@ -405,7 +506,7 @@ impl PlayDeck {
                 if focused {
                     self.theme.focus_fill
                 } else {
-                    alpha(self.theme.scrim, 150)
+                    alpha(self.theme.surface, 190)
                 },
             );
             let glyph = match i {

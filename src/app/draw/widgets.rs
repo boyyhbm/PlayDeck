@@ -1,7 +1,269 @@
 //! Общие виджеты отрисовки: картинки с Ken Burns, градиенты,
-//! бейджи кнопок геймпада.
+//! бейджи кнопок геймпада, единый язык фокуса и сетка контента.
 
 use super::super::*;
+use crate::theme::{layout, radius};
+
+/// Радиальное свечение одним мешем с плавным затуханием альфы и
+/// дрожанием по вершинам: концентрические круги давали видимые
+/// кольца бэндинга на тёмном фоне.
+pub(in crate::app) fn radial_glow(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    color: Color32,
+    peak: u8,
+) {
+    const RINGS: usize = 10;
+    const SEGMENTS: usize = 44;
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: Pos2::ZERO,
+        color: alpha(color, peak),
+    });
+    for ring in 1..=RINGS {
+        let f = ring as f32 / RINGS as f32;
+        let a = (peak as f32 * (1.0 - f).powf(1.8)) as u8;
+        for seg in 0..SEGMENTS {
+            let ang = seg as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            // Лёгкое дрожание альфы ломает кольцевой бэндинг, но
+            // гладкое по углу: резкий хэш давал видимые «лучи».
+            let jitter = if ring < RINGS {
+                ((seg as f32 / SEGMENTS as f32 * std::f32::consts::TAU * 3.0 + ring as f32 * 1.7)
+                    .sin()
+                    * 1.5) as i16
+            } else {
+                0
+            };
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: center + Vec2::new(ang.cos(), ang.sin()) * radius * f,
+                uv: Pos2::ZERO,
+                color: alpha(color, (a as i16 + jitter).clamp(0, 255) as u8),
+            });
+        }
+    }
+    for seg in 0..SEGMENTS as u32 {
+        let next = (seg + 1) % SEGMENTS as u32;
+        mesh.indices.extend_from_slice(&[0, 1 + seg, 1 + next]);
+    }
+    for ring in 0..(RINGS - 1) as u32 {
+        let inner = 1 + ring * SEGMENTS as u32;
+        let outer = inner + SEGMENTS as u32;
+        for seg in 0..SEGMENTS as u32 {
+            let next = (seg + 1) % SEGMENTS as u32;
+            mesh.indices.extend_from_slice(&[
+                inner + seg,
+                outer + seg,
+                outer + next,
+                inner + seg,
+                outer + next,
+                inner + next,
+            ]);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Центрированная колонка контента внутри экрана: на 16:9 почти
+/// весь экран с боковыми полями, на ultrawide ограничена по
+/// ширине с симметричными полями (не прижата влево), фон при
+/// этом рисуется на весь `rect`. Все зоны главного экрана
+/// (топбар, hero, ряды, подсказки) выравниваются по этой колонке.
+pub(in crate::app) fn content_rect(rect: Rect) -> Rect {
+    let gutter = if rect.width() >= 1400.0 {
+        layout::GUTTER
+    } else {
+        layout::GUTTER_NARROW
+    };
+    let w = (rect.width() - gutter * 2.0).clamp(320.0, layout::CONTENT_MAX_W);
+    Rect::from_min_size(
+        Pos2::new(rect.center().x - w / 2.0, rect.top()),
+        Vec2::new(w, rect.height()),
+    )
+}
+
+/// Геометрия библиотеки: hero сверху, два полных ряда карточек
+/// ниже, панель подсказок у нижнего края. Считается от высоты
+/// экрана, поэтому второй ряд целиком виден и на 1080, и на
+/// логических 768 (1366×768 после авто-масштаба — те же ~1080
+/// по высоте, уже по ширине), и при пользовательском масштабе.
+pub(super) struct LibraryLayout {
+    pub content: Rect,
+    /// Верх первого видимого ряда (заголовок).
+    pub rows_top: f32,
+    /// Низ области рядов: над панелью подсказок.
+    pub rows_bottom: f32,
+    pub card_w: f32,
+    pub card_h: f32,
+    /// Высота блока ряда: заголовок + карточка + зазор.
+    pub block_h: f32,
+    pub title_h: f32,
+    pub gap: f32,
+}
+
+pub(super) fn library_layout(rect: Rect) -> LibraryLayout {
+    let content = content_rect(rect);
+    let h = rect.height();
+    // Панель подсказок: 60 высотой, 18 от низа, зазор 16 над ней.
+    let rows_bottom = rect.bottom() - 94.0;
+    // Hero занимает верхние ~37.5% высоты; ряды делят остаток
+    // ровно на два полных блока, карточка не выше премиального
+    // максимума — лишнее место уходит в воздух над рядами.
+    let title_h = 34.0;
+    // gap — горизонтальный между карточками; вертикальный зазор
+    // блока меньше, чтобы карточка была крупнее.
+    let gap = 20.0;
+    let avail = rows_bottom - (rect.top() + h * 0.375);
+    let block_h = (avail / 2.0).clamp(196.0, title_h + 268.0 + 14.0);
+    let card_h = (block_h - title_h - 14.0).max(120.0);
+    // Портретная обложка 2:3; на узком экране карточка уже,
+    // чтобы в ряд помещалось хотя бы шесть игр.
+    let card_w = (card_h * 2.0 / 3.0).min((content.width() - gap * 5.0) / 6.0);
+    let rows_top = rows_bottom - block_h * 2.0;
+    LibraryLayout {
+        content,
+        rows_top,
+        rows_bottom,
+        card_w,
+        card_h,
+        block_h,
+        title_h,
+        gap,
+    }
+}
+
+/// Единый язык фокуса для карточек, кнопок hero, иконок топбара
+/// и экранов: мягкое акцентное гало + кольцо акцентом + тонкая
+/// внутренняя кромка. Масштаб/подъём элемента делает вызывающий
+/// (анимация у каждого своя), кольцо всегда одинаковое.
+/// `radius` — радиус самого элемента, кольцо строится вокруг.
+pub(in crate::app) fn focus_ring(painter: &egui::Painter, rect: Rect, radius: u8, theme: Theme) {
+    focus_ring_strength(painter, rect, radius as f32, theme, 1.0);
+}
+
+/// То же кольцо с силой 0..=1 для анимированного фокуса карточек:
+/// гало и кольцо проявляются вместе с подъёмом, а не вспыхивают.
+pub(super) fn focus_ring_strength(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    theme: Theme,
+    strength: f32,
+) {
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 0.01 {
+        return;
+    }
+    let a = |v: f32| (v * s) as u8;
+    // Гало: две ступени обводкой снаружи, чтобы край растворялся,
+    // а не обрывался. Именно обводкой: заливка expand-прямоугольника
+    // тонировала сам элемент акцентом (фокусная карточка меняла цвет).
+    painter.rect_stroke(
+        rect.expand(7.0),
+        radius::corner(radius + 7.0),
+        Stroke::new(
+            9.0_f32,
+            alpha(theme.accent, a(if theme.light { 30.0 } else { 40.0 })),
+        ),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        rect.expand(4.5),
+        radius::corner(radius + 4.5),
+        Stroke::new(
+            5.0_f32,
+            alpha(theme.accent, a(if theme.light { 48.0 } else { 60.0 })),
+        ),
+        egui::StrokeKind::Outside,
+    );
+    // Кольцо акцентом снаружи элемента.
+    painter.rect_stroke(
+        rect.expand(2.5),
+        radius::corner(radius + 2.5),
+        Stroke::new(2.5_f32, alpha(theme.accent, a(255.0))),
+        egui::StrokeKind::Outside,
+    );
+    // Тонкая светлая/тёмная кромка по краю элемента отделяет
+    // кольцо от арта любого цвета.
+    painter.rect_stroke(
+        rect,
+        radius::corner(radius),
+        Stroke::new(1.0_f32, alpha(theme.ink, a(150.0))),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Мягкая тень панели/карточки: три слоя со сдвигом вниз вместо
+/// одного жёсткого прямоугольника. На светлой теме тень
+/// холодная и прозрачнее (см. Theme::shadow).
+pub(in crate::app) fn soft_shadow(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    theme: Theme,
+    strength: f32,
+) {
+    let base = theme.shadow.a() as f32 * strength.clamp(0.0, 1.5);
+    for (dy, expand, part) in [(16.0, 6.0, 0.32), (9.0, 3.0, 0.42), (4.0, 0.0, 0.55)] {
+        painter.rect_filled(
+            rect.expand(expand).translate(Vec2::new(0.0, dy)),
+            radius::corner(radius + expand),
+            alpha(theme.shadow, (base * part) as u8),
+        );
+    }
+}
+
+/// Детерминированный хэш названия (FNV-1a + финализатор):
+/// палитра и паттерн заглушки стабильны между запусками, но
+/// соседние игры не получают одинаковую картинку.
+pub(in crate::app) fn title_hash(title: &str) -> u32 {
+    let mut hash: u32 = 2166136261;
+    for b in title.bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    // Splitmix-финализатор: младшие биты FNV слишком регулярны
+    // для выбора палитры по модулю.
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x7feb_352d);
+    hash ^= hash >> 15;
+    hash
+}
+
+/// Монограмма обложки-заглушки: инициалы значимых слов, цифра
+/// из названия сохраняется («Dota 2» → D2, «The Witcher 3» → W3,
+/// «Counter-Strike 2» → CS). Одна буква выглядит бедно, полная
+/// монограмма — как логотип.
+pub(in crate::app) fn cover_monogram(title: &str) -> String {
+    const SKIP: [&str; 6] = ["the", "a", "an", "of", "and", "игра"];
+    let words: Vec<&str> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut letters: Vec<char> = words
+        .iter()
+        .filter(|w| !SKIP.contains(&w.to_lowercase().as_str()))
+        .filter_map(|w| w.chars().next())
+        .filter(|c| c.is_alphabetic())
+        .take(2)
+        .collect();
+    if letters.len() < 2 {
+        // Одна буква + цифра названия, если есть.
+        if let Some(digit) = words
+            .iter()
+            .filter(|w| w.chars().count() == 1)
+            .filter_map(|w| w.chars().next())
+            .find(|c| c.is_ascii_digit())
+        {
+            letters.push(digit);
+        }
+    }
+    if letters.is_empty() {
+        return "▶".to_string();
+    }
+    letters.iter().collect::<String>().to_uppercase()
+}
 
 /// Картинка «cover» на весь прямоугольник с Ken Burns и параллаксом
 /// (parallax — сдвиг центра в UV, см. parallax_offset).
@@ -50,21 +312,71 @@ pub(in crate::app) fn draw_cover_image(
     painter.add(Shape::mesh(mesh));
 }
 
+/// Градиент по четырём углам с дизерингом: сетка вершин с
+/// детерминированным дрожанием альфы ±3 ломает бэндинг плавных
+/// вуалей на тёмном фоне (полосы на 8-битной панели), не
+/// добавляя видимого зерна. Углы: [левый-верх, правый-верх,
+/// правый-низ, левый-низ].
 pub(in crate::app) fn gradient_rect(painter: &egui::Painter, rect: Rect, corners: [Color32; 4]) {
-    let mut mesh = egui::epaint::Mesh::default();
-    for (pos, color) in [
-        (rect.left_top(), corners[0]),
-        (rect.right_top(), corners[1]),
-        (rect.right_bottom(), corners[2]),
-        (rect.left_bottom(), corners[3]),
-    ] {
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos,
-            uv: Pos2::ZERO,
-            color,
-        });
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
     }
-    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    // Мелкие прямоугольники не нуждаются в плотной сетке.
+    let cols = ((rect.width() / 72.0) as usize).clamp(2, 28);
+    let rows = ((rect.height() / 56.0) as usize).clamp(2, 18);
+    let lerp = |a: Color32, b: Color32, t: f32| {
+        let c = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        Color32::from_rgba_unmultiplied(
+            c(a.r(), b.r()),
+            c(a.g(), b.g()),
+            c(a.b(), b.b()),
+            c(a.a(), b.a()),
+        )
+    };
+    let mut mesh = egui::epaint::Mesh::default();
+    for j in 0..=rows {
+        let fy = j as f32 / rows as f32;
+        for i in 0..=cols {
+            let fx = i as f32 / cols as f32;
+            let top = lerp(corners[0], corners[1], fx);
+            let bottom = lerp(corners[3], corners[2], fx);
+            let mut color = lerp(top, bottom, fy);
+            // Дрожание только внутри: края остаются точными,
+            // стыки соседних градиентов не расходятся.
+            if i > 0 && i < cols && j > 0 && j < rows && color.a() > 8 {
+                let mut h =
+                    (i as u32).wrapping_mul(0x9e37_79b1) ^ (j as u32).wrapping_mul(0x85eb_ca6b);
+                h ^= h >> 13;
+                h = h.wrapping_mul(0xc2b2_ae35);
+                h ^= h >> 16;
+                let jitter = (h % 7) as i16 - 3;
+                let a = (color.a() as i16 + jitter).clamp(0, 255) as u8;
+                color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a);
+            }
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(
+                    rect.left() + rect.width() * fx,
+                    rect.top() + rect.height() * fy,
+                ),
+                uv: Pos2::ZERO,
+                color,
+            });
+        }
+    }
+    let stride = (cols + 1) as u32;
+    for j in 0..rows as u32 {
+        for i in 0..cols as u32 {
+            let a = j * stride + i;
+            mesh.indices.extend_from_slice(&[
+                a,
+                a + 1,
+                a + stride + 1,
+                a,
+                a + stride + 1,
+                a + stride,
+            ]);
+        }
+    }
     painter.add(Shape::mesh(mesh));
 }
 
@@ -281,7 +593,23 @@ pub(in crate::app) fn source_glyph(source: &Source) -> &'static str {
     }
 }
 
-/// Круглый бейдж источника в углу карточки/заглушки.
+/// Фирменный оттенок источника для кольца бейджа: источник
+/// узнаётся по цвету и глифу, текст «Steam» на карточке не нужен.
+fn source_tint(source: &Source) -> Color32 {
+    match source {
+        Source::Steam | Source::SteamShortcut => Color32::from_rgb(102, 192, 244),
+        Source::Epic => Color32::from_rgb(230, 233, 240),
+        Source::Gog => Color32::from_rgb(196, 140, 255),
+        Source::Xbox => Color32::from_rgb(82, 214, 110),
+        Source::Local => Color32::from_rgb(255, 196, 92),
+        Source::Browser => Color32::from_rgb(92, 224, 208),
+    }
+}
+
+/// Круглый бейдж источника в углу карточки/заглушки: тёмное
+/// стекло, кольцо фирменного оттенка, глиф. На светлой теме
+/// стекло остаётся тёмным — бейдж живёт поверх обложки, а не
+/// поверх фона темы.
 pub(in crate::app) fn draw_source_badge(
     painter: &egui::Painter,
     center: Pos2,
@@ -289,23 +617,38 @@ pub(in crate::app) fn draw_source_badge(
     source: &Source,
     theme: Theme,
 ) {
-    painter.circle_filled(center, radius, alpha(theme.scrim, 165));
-    painter.circle_stroke(center, radius, Stroke::new(1.0_f32, alpha(theme.ink, 110)));
-    painter.text(
+    let _ = theme;
+    painter.circle_filled(
+        center + Vec2::new(0.0, 2.0),
+        radius,
+        alpha(Color32::BLACK, 90),
+    );
+    painter.circle_filled(center, radius, alpha(Color32::from_rgb(10, 13, 22), 178));
+    painter.circle_stroke(
         center,
+        radius - 0.75,
+        Stroke::new(1.5_f32, alpha(source_tint(source), 220)),
+    );
+    painter.text(
+        center + Vec2::new(0.0, 0.5),
         Align2::CENTER_CENTER,
         source_glyph(source),
-        extrabold(radius * 0.95),
-        theme.ink,
+        extrabold(radius * 0.92),
+        Color32::WHITE,
     );
 }
 
-/// Подложка под текстом поверх фона: полупрозрачная пилюля темы,
-/// чтобы текст читался на любом кадре.
+/// Подложка под текстом поверх фона: стеклянная пилюля
+/// поверхности темы с волосяной обводкой и мягкой тенью, чтобы
+/// текст читался на любом кадре и в обеих темах.
 pub(in crate::app) fn text_backdrop(painter: &egui::Painter, rect: Rect, theme: Theme, a: u8) {
-    painter.rect_filled(
+    let r = (rect.height() / 2.0).min(radius::CHIP);
+    soft_shadow(painter, rect, r, theme, 0.45);
+    painter.rect_filled(rect, radius::corner(r), alpha(theme.surface, a));
+    painter.rect_stroke(
         rect,
-        CornerRadius::same((rect.height() / 2.0).min(18.0) as u8),
-        alpha(theme.scrim, a),
+        radius::corner(r),
+        Stroke::new(1.0_f32, theme.border),
+        egui::StrokeKind::Inside,
     );
 }
