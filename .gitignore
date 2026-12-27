@@ -1,5 +1,7 @@
 /target
 *.pdb
 .DS_Store
-assets/fonts/Inter.ttf
+assets/fonts/Onest-*.ttf
 docs/screenshot.png
+docs/icon.png
+assets/icon.ico
