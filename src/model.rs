@@ -128,6 +128,10 @@ impl Library {
         Self::config_dir().join("covers")
     }
 
+    pub fn backdrops_dir() -> PathBuf {
+        Self::config_dir().join("backdrops")
+    }
+
     pub fn load() -> Self {
         let path = Self::file_path();
         match std::fs::read_to_string(&path) {
@@ -213,5 +217,60 @@ mod tests {
     fn browser_title_from_host() {
         let g = Game::browser("https://krunker.io/".into(), None);
         assert_eq!(g.title, "krunker.io");
+    }
+}
+
+/// Пользовательские настройки, `settings.json` в конфиг-папке.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    /// Открываться во весь экран (по умолчанию да, как приставка).
+    #[serde(default = "default_true")]
+    pub fullscreen: bool,
+    /// Анимация запуска с логотипом (по умолчанию включена).
+    #[serde(default = "default_true")]
+    pub boot_animation: bool,
+    /// Мёртвая зона левого стика, 0.05..0.8.
+    #[serde(default = "default_deadzone")]
+    pub deadzone: f32,
+    /// Переназначение кнопок: действие -> имя кнопки gilrs.
+    /// Пусто = стандартные назначения.
+    #[serde(default)]
+    pub bindings: std::collections::HashMap<String, String>,
+}
+
+fn default_deadzone() -> f32 {
+    0.35
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            fullscreen: true,
+            boot_animation: true,
+            deadzone: default_deadzone(),
+            bindings: Default::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let path = Library::config_dir().join("settings.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let dir = Library::config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(dir.join("settings.json"), text);
+        }
     }
 }
