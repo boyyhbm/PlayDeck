@@ -64,9 +64,317 @@ pub fn process_alive(processes: &[ProcInfo], pid: u32) -> bool {
     processes.iter().any(|p| p.pid == pid)
 }
 
-/// Список процессов ОС. Windows — Toolhelp32 snapshot (+ путь через
-/// QueryFullProcessImageNameW, где разрешено), Linux — /proc.
+// --- Несколько игр одновременно (B10) -------------------------------------
+//
+// Раньше приложение держало один detached_watch и один child:
+// запуск второй игры прерывал наблюдение за первой, а время
+// засчитывалось активному профилю на момент завершения, а не
+// запустившему. Реестры ниже держат любое число наблюдений, каждое
+// со своим profile_id; UI-этап переезжает на них, время пишется
+// через ProfilesFile::add_playtime_to_profile.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// Сколько ждём появления процесса detached-игры после запуска.
+#[allow(dead_code)] // потребитель — UX-этап (наблюдатель)
+pub const DETACHED_FIND_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // потребитель — UX-этап
+pub enum WatchEvent {
+    Found {
+        profile_id: String,
+        game_id: String,
+        title: String,
+        pid: u32,
+    },
+    Finished {
+        profile_id: String,
+        game_id: String,
+        title: String,
+        secs: u64,
+    },
+    /// Процесс так и не появился: время честно не засчитывается.
+    NotFound {
+        profile_id: String,
+        game_id: String,
+        title: String,
+    },
+}
+
+#[allow(dead_code)] // потребитель — UX-этап
+struct DetachedWatch {
+    profile_id: String,
+    game_id: String,
+    title: String,
+    target: String,
+    launched_at: Instant,
+    pid: Option<u32>,
+    found_at: Option<Instant>,
+    preexisting_pids: Vec<u32>,
+}
+
+/// Наблюдатель за detached-играми (Steam/Epic/ярлыки): несколько
+/// одновременно, каждая со своим профилем запустившего.
+#[derive(Default)]
+#[allow(dead_code)] // потребитель — UX-этап
+pub struct DetachedWatcher {
+    watches: HashMap<String, DetachedWatch>,
+}
+
+#[allow(dead_code)] // потребитель — UX-этап
+impl DetachedWatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_watching(&self, game_id: &str) -> bool {
+        self.watches.contains_key(game_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.watches.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.watches.is_empty()
+    }
+
+    /// Начать наблюдение. Повторный запуск той же игры не создаёт
+    /// второе наблюдение (guard запуска и так его запрещает).
+    pub fn add(
+        &mut self,
+        profile_id: String,
+        game_id: String,
+        title: String,
+        target: String,
+        preexisting_pids: Vec<u32>,
+        now: Instant,
+    ) -> bool {
+        if self.watches.contains_key(&game_id) {
+            return false;
+        }
+        self.watches.insert(
+            game_id.clone(),
+            DetachedWatch {
+                profile_id,
+                game_id,
+                title,
+                target,
+                launched_at: now,
+                pid: None,
+                found_at: None,
+                preexisting_pids,
+            },
+        );
+        true
+    }
+
+    pub fn remove(&mut self, game_id: &str) -> bool {
+        self.watches.remove(game_id).is_some()
+    }
+
+    /// Один опрос по свежему списку процессов. Завершённые и
+    /// ненайденные наблюдения убираются, события возвращаются
+    /// вызывающему (засчитать время профилю, снять guard).
+    pub fn poll(&mut self, processes: &[ProcInfo], now: Instant) -> Vec<WatchEvent> {
+        let mut events = Vec::new();
+        let mut finished = Vec::new();
+        for watch in self.watches.values_mut() {
+            match watch.pid {
+                None => {
+                    if now.duration_since(watch.launched_at) > DETACHED_FIND_TIMEOUT {
+                        events.push(WatchEvent::NotFound {
+                            profile_id: watch.profile_id.clone(),
+                            game_id: watch.game_id.clone(),
+                            title: watch.title.clone(),
+                        });
+                        finished.push(watch.game_id.clone());
+                    } else if let Some(found) =
+                        find_game_process(processes, &watch.target, &watch.preexisting_pids)
+                    {
+                        watch.pid = Some(found.pid);
+                        watch.found_at = Some(now);
+                        events.push(WatchEvent::Found {
+                            profile_id: watch.profile_id.clone(),
+                            game_id: watch.game_id.clone(),
+                            title: watch.title.clone(),
+                            pid: found.pid,
+                        });
+                    }
+                }
+                Some(pid) => {
+                    if !process_alive(processes, pid) {
+                        let secs = watch
+                            .found_at
+                            .map(|at| now.duration_since(at).as_secs())
+                            .unwrap_or(0);
+                        events.push(WatchEvent::Finished {
+                            profile_id: watch.profile_id.clone(),
+                            game_id: watch.game_id.clone(),
+                            title: watch.title.clone(),
+                            secs,
+                        });
+                        finished.push(watch.game_id.clone());
+                    }
+                }
+            }
+        }
+        for game_id in finished {
+            self.watches.remove(&game_id);
+        }
+        events
+    }
+}
+
+#[allow(dead_code)] // потребитель — UX-этап
+struct ChildWatch {
+    profile_id: String,
+    game_id: String,
+    title: String,
+    child: std::process::Child,
+    started_at: Instant,
+}
+
+/// Наблюдатель за локальными играми (дочерние процессы): тоже
+/// несколько одновременно, время — профилю запустившего.
+#[derive(Default)]
+#[allow(dead_code)] // потребитель — UX-этап
+pub struct ChildWatcher {
+    watches: HashMap<String, ChildWatch>,
+}
+
+#[allow(dead_code)] // потребитель — UX-этап
+impl ChildWatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_watching(&self, game_id: &str) -> bool {
+        self.watches.contains_key(game_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.watches.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.watches.is_empty()
+    }
+
+    pub fn add(
+        &mut self,
+        profile_id: String,
+        game_id: String,
+        title: String,
+        child: std::process::Child,
+        now: Instant,
+    ) -> bool {
+        if self.watches.contains_key(&game_id) {
+            return false;
+        }
+        self.watches.insert(
+            game_id.clone(),
+            ChildWatch {
+                profile_id,
+                game_id,
+                title,
+                child,
+                started_at: now,
+            },
+        );
+        true
+    }
+
+    /// Опрос завершений (try_wait, без блокировки UI).
+    pub fn poll(&mut self, now: Instant) -> Vec<WatchEvent> {
+        let mut events = Vec::new();
+        let mut finished = Vec::new();
+        for watch in self.watches.values_mut() {
+            match watch.child.try_wait() {
+                Ok(Some(_status)) => {
+                    events.push(WatchEvent::Finished {
+                        profile_id: watch.profile_id.clone(),
+                        game_id: watch.game_id.clone(),
+                        title: watch.title.clone(),
+                        secs: now.duration_since(watch.started_at).as_secs(),
+                    });
+                    finished.push(watch.game_id.clone());
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    crate::log::warn(format!(
+                        "наблюдение за игрой {}: try_wait не удался: {e}",
+                        watch.title
+                    ));
+                    events.push(WatchEvent::Finished {
+                        profile_id: watch.profile_id.clone(),
+                        game_id: watch.game_id.clone(),
+                        title: watch.title.clone(),
+                        secs: now.duration_since(watch.started_at).as_secs(),
+                    });
+                    finished.push(watch.game_id.clone());
+                }
+            }
+        }
+        for game_id in finished {
+            self.watches.remove(&game_id);
+        }
+        events
+    }
+}
+
+/// Список процессов ОС из кэша с фоновым обновлением: опрос
+/// наблюдателя из UI не должен обходить /proc / Toolhelp каждый
+/// раз синхронно. Значение может отставать на один цикл опроса
+/// (обновление стартует при возрасте >750 мс); для момента запуска
+/// игры, где нужны точные preexisting pid, — `list_processes_fresh`.
 pub fn list_processes() -> Vec<ProcInfo> {
+    struct ProcCache {
+        value: Vec<ProcInfo>,
+        updated: Option<Instant>,
+        refreshing: bool,
+    }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProcCache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new(ProcCache {
+            value: Vec::new(),
+            updated: None,
+            refreshing: false,
+        })
+    });
+    let mut guard = cache.lock().expect("proc cache poisoned");
+    let stale = guard
+        .updated
+        .map(|at| at.elapsed() > Duration::from_millis(750))
+        .unwrap_or(true);
+    if stale && !guard.refreshing {
+        if guard.updated.is_none() {
+            // Первый вызов: заполняем синхронно, иначе наблюдатель
+            // решит, что игра уже завершилась.
+            guard.value = list_processes_fresh();
+            guard.updated = Some(Instant::now());
+        } else {
+            guard.refreshing = true;
+            let _ = std::thread::Builder::new()
+                .name("playdeck-procs".into())
+                .spawn(move || {
+                    let fresh = list_processes_fresh();
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.value = fresh;
+                        guard.updated = Some(Instant::now());
+                        guard.refreshing = false;
+                    }
+                });
+        }
+    }
+    guard.value.clone()
+}
+
+/// Точный список процессов прямо сейчас (обход ОС). Блокирующая:
+/// момент запуска игры и фоновое обновление кэша.
+pub fn list_processes_fresh() -> Vec<ProcInfo> {
     #[cfg(windows)]
     {
         list_processes_windows()
@@ -242,6 +550,118 @@ mod tests {
         assert!(find_game_process(&processes, "", &[]).is_none());
         assert!(process_alive(&processes, 10));
         assert!(!process_alive(&processes, 99));
+    }
+
+    #[test]
+    fn detached_watcher_tracks_multiple_games_with_profiles() {
+        let t0 = Instant::now();
+        let mut watcher = DetachedWatcher::new();
+        assert!(watcher.add(
+            "profile-a".into(),
+            "steam:570".into(),
+            "Dota 2".into(),
+            r"D:\Games\dota2.exe".into(),
+            vec![],
+            t0,
+        ));
+        assert!(watcher.add(
+            "profile-b".into(),
+            "epic:fortnite".into(),
+            "Fortnite".into(),
+            r"D:\Games\FortniteClient.exe".into(),
+            vec![42], // уже работавшая копия не наша
+            t0,
+        ));
+        // Дубль той же игры не создаёт второе наблюдение.
+        assert!(!watcher.add(
+            "profile-a".into(),
+            "steam:570".into(),
+            "Dota 2".into(),
+            r"D:\Games\dota2.exe".into(),
+            vec![],
+            t0,
+        ));
+        assert_eq!(watcher.len(), 2);
+
+        let procs = vec![
+            proc(10, "dota2.exe", Some(r"D:\Games\dota2.exe")),
+            proc(
+                42,
+                "FortniteClient.exe",
+                Some(r"D:\Games\FortniteClient.exe"),
+            ),
+        ];
+        let events = watcher.poll(&procs, t0 + Duration::from_secs(5));
+        // Dota найдена; Fortnite — только чужая копия 42, ещё ищем.
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0], WatchEvent::Found { profile_id, game_id, pid: 10, .. }
+            if profile_id == "profile-a" && game_id == "steam:570")
+        );
+
+        // Наша копия Fortnite появилась через минуту.
+        let procs = vec![
+            proc(10, "dota2.exe", Some(r"D:\Games\dota2.exe")),
+            proc(
+                43,
+                "FortniteClient.exe",
+                Some(r"D:\Games\FortniteClient.exe"),
+            ),
+        ];
+        let events = watcher.poll(&procs, t0 + Duration::from_secs(60));
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0], WatchEvent::Found { profile_id, pid: 43, .. }
+            if profile_id == "profile-b")
+        );
+
+        // Dota завершилась через час после обнаружения.
+        let procs = vec![proc(
+            43,
+            "FortniteClient.exe",
+            Some(r"D:\Games\FortniteClient.exe"),
+        )];
+        let events = watcher.poll(&procs, t0 + Duration::from_secs(3605));
+        assert_eq!(events.len(), 1);
+        let finished = events.iter().find_map(|e| match e {
+            WatchEvent::Finished {
+                profile_id,
+                game_id,
+                secs,
+                ..
+            } => Some((profile_id.clone(), game_id.clone(), *secs)),
+            _ => None,
+        });
+        assert_eq!(
+            finished,
+            Some(("profile-a".into(), "steam:570".into(), 3600))
+        );
+        // Fortnite всё ещё наблюдается своим профилем.
+        assert_eq!(watcher.len(), 1);
+        assert!(watcher.is_watching("epic:fortnite"));
+
+        // Fortnite завершилась — время профилю B.
+        let events = watcher.poll(&[], t0 + Duration::from_secs(3660));
+        assert!(
+            matches!(&events[0], WatchEvent::Finished { profile_id, secs, .. }
+            if profile_id == "profile-b" && *secs == 3600)
+        );
+        assert!(watcher.is_empty());
+
+        // Не появившийся процесс — NotFound после таймаута.
+        assert!(watcher.add(
+            "profile-a".into(),
+            "steam:730".into(),
+            "CS2".into(),
+            r"D:\Games\cs2.exe".into(),
+            vec![],
+            t0,
+        ));
+        let events = watcher.poll(&[], t0 + DETACHED_FIND_TIMEOUT + Duration::from_secs(1));
+        assert!(
+            matches!(&events[0], WatchEvent::NotFound { game_id, .. } if game_id == "steam:730")
+        );
+        assert!(watcher.is_empty());
     }
 
     #[cfg(target_os = "linux")]
