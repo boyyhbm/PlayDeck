@@ -51,6 +51,23 @@ pub fn game_from_epic_manifest(text: &str) -> Option<Game> {
         url_encode_segment(&app_name)
     ));
     game.size_on_disk = json["InstallSize"].as_u64().filter(|&s| s > 0);
+    // Параметры запуска из манифеста: при запуске через Epic
+    // лаунчер применит их сам, PlayDeck показывает их в меню игры
+    // и не дублирует. Незавершённая установка честно помечается.
+    // Время в игре и статус облака Epic локально в манифесте не
+    // хранит — они остаются None, а не выдумываются; время в игре
+    // PlayDeck считает сам по процессу (см. proc_watch).
+    if let Some(command) = json["LaunchCommand"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        game.extra.launch_options = Some(command.to_string());
+        game.extra.launch_args = crate::launch::split_args(command);
+    }
+    if json["bIsIncompleteInstall"].as_bool().unwrap_or(false) {
+        game.extra.install_incomplete = true;
+    }
     Some(game)
 }
 
@@ -307,7 +324,9 @@ mod tests {
         "InstallLocation": "C:\\Program Files\\Epic Games\\Fortnite",
         "InstallSize": 45000000000,
         "AppName": "Fortnite",
-        "CatalogItemId": "4fe75bbc5a674f4f9b356b5c90567da5"
+        "CatalogItemId": "4fe75bbc5a674f4f9b356b5c90567da5",
+        "LaunchCommand": "-windowed -name \"My Hero\"",
+        "bIsIncompleteInstall": false
     }"#;
 
     #[test]
@@ -325,6 +344,22 @@ mod tests {
             .unwrap()
             .ends_with("FortniteClient-Win64-Shipping.exe"));
         assert_eq!(game.size_on_disk, Some(45000000000));
+        assert_eq!(
+            game.extra.launch_args,
+            vec!["-windowed", "-name", "My Hero"]
+        );
+        assert!(!game.extra.install_incomplete);
+        // Незавершённая установка помечается.
+        let incomplete = EPIC_MANIFEST.replace(
+            "\"bIsIncompleteInstall\": false",
+            "\"bIsIncompleteInstall\": true",
+        );
+        assert!(
+            game_from_epic_manifest(&incomplete)
+                .unwrap()
+                .extra
+                .install_incomplete
+        );
         // DLC без LaunchExecutable пропускается.
         let dlc = EPIC_MANIFEST.replace(
             "FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe",
