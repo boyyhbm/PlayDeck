@@ -14,6 +14,12 @@ pub enum UiSound {
     Back,
     /// Запуск игры.
     Launch,
+    /// Вход на экран (настройки, поиск, меню, профиль, игра).
+    Enter,
+    /// Выход с экрана обратно в библиотеку.
+    Exit,
+    /// Ошибка / недоступное действие.
+    Error,
 }
 
 const SAMPLE_RATE: u32 = 22_050;
@@ -24,6 +30,9 @@ fn notes(sound: UiSound) -> &'static [(f32, f32, f32)] {
         UiSound::Move => &[(740.0, 0.045, 0.0)],
         UiSound::Confirm => &[(660.0, 0.07, 0.0), (990.0, 0.09, 0.055)],
         UiSound::Back => &[(520.0, 0.07, 0.0), (360.0, 0.09, 0.055)],
+        UiSound::Enter => &[(523.25, 0.09, 0.0), (783.99, 0.12, 0.07)],
+        UiSound::Exit => &[(783.99, 0.09, 0.0), (523.25, 0.12, 0.07)],
+        UiSound::Error => &[(196.0, 0.14, 0.0), (185.0, 0.18, 0.10)],
         UiSound::Launch => &[
             (523.25, 0.12, 0.0),
             (659.25, 0.12, 0.09),
@@ -35,7 +44,13 @@ fn notes(sound: UiSound) -> &'static [(f32, f32, f32)] {
 
 /// Синтез 16-битного моно PCM: синус + лёгкая вторая гармоника,
 /// экспоненциальное затухание и мягкая атака без щелчков.
+#[cfg(test)]
 pub fn synth_pcm(sound: UiSound) -> Vec<i16> {
+    synth_pcm_volume(sound, 1.0)
+}
+
+/// Тот же синтез с громкостью 0..=1 (слайдер в настройках).
+pub fn synth_pcm_volume(sound: UiSound, volume: f32) -> Vec<i16> {
     let total = notes(sound)
         .iter()
         .map(|(_, dur, delay)| delay + dur)
@@ -57,13 +72,18 @@ pub fn synth_pcm(sound: UiSound) -> Vec<i16> {
         }
     }
     out.iter()
-        .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+        .map(|s| (s.clamp(-1.0, 1.0) * volume.clamp(0.0, 1.0) * i16::MAX as f32) as i16)
         .collect()
 }
 
 /// Готовый WAV (RIFF, PCM16 mono) для воспроизведения из памяти/stdin.
+#[cfg(test)]
 pub fn synth_wav(sound: UiSound) -> Vec<u8> {
-    let pcm = synth_pcm(sound);
+    synth_wav_volume(sound, 1.0)
+}
+
+pub fn synth_wav_volume(sound: UiSound, volume: f32) -> Vec<u8> {
+    let pcm = synth_pcm_volume(sound, volume);
     let data_len = (pcm.len() * 2) as u32;
     let mut wav = Vec::with_capacity(44 + data_len as usize);
     wav.extend_from_slice(b"RIFF");
@@ -84,26 +104,125 @@ pub fn synth_wav(sound: UiSound) -> Vec<u8> {
     wav
 }
 
-/// Проиграть звук, не блокируя UI. Ошибки молча игнорируются:
-/// звук — украшение, а не повод падать.
-pub fn play(sound: UiSound) {
+/// Проиграть звук с громкостью из настроек, не блокируя UI.
+/// Ошибки молча игнорируются: звук — украшение, а не повод падать.
+pub fn play_volume(sound: UiSound, volume: f32) {
+    if volume <= 0.001 {
+        return;
+    }
     #[cfg(windows)]
     {
-        windows::play(sound);
+        windows::play(sound, volume);
     }
     #[cfg(target_os = "linux")]
     {
-        linux::play(sound);
+        linux::play(sound, volume);
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = sound;
+        let _ = (sound, volume);
     }
+}
+
+// --- Амбиент меню -------------------------------------------------------
+// Тихий синтезированный пэд: медленный аккорд Am9 с дыханием
+// громкости, зацикленный. Внешних файлов нет. На Windows PlaySound
+// один канал: UI-звук прерывает амбиент, приложение перезапускает
+// его через ensure_ambient() после паузы — честное ограничение
+// без тяжёлого аудиодвижка, задокументировано в README.
+
+/// Длина одного цикла амбиента, секунд.
+pub const AMBIENT_SECS: f32 = 16.0;
+
+/// PCM амбиента: аккорд A2-E3-B3-C#4... точнее Am9 (A, E, G, B)
+/// синусами с медленным тремоло и кроссфейдом краёв цикла.
+pub fn synth_ambient_pcm(volume: f32) -> Vec<i16> {
+    let count = (AMBIENT_SECS * SAMPLE_RATE as f32) as usize;
+    let freqs = [110.0f32, 164.81, 196.0, 246.94, 329.63];
+    let mut out = vec![0f32; count];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        // Дыхание: два медленных LFO разной частоты.
+        let breath = 0.62
+            + 0.22 * (2.0 * std::f32::consts::PI * 0.07 * t).sin()
+            + 0.16 * (2.0 * std::f32::consts::PI * 0.043 * t + 1.7).sin();
+        // Кроссфейд краёв: цикл сшивается без щелчка.
+        let edge = (t / 1.5).min(1.0).min((AMBIENT_SECS - t) / 1.5).max(0.0);
+        let mut sample = 0.0;
+        for (k, freq) in freqs.iter().enumerate() {
+            let drift = 1.0 + 0.0006 * (2.0 * std::f32::consts::PI * 0.05 * t + k as f32).sin();
+            sample +=
+                (2.0 * std::f32::consts::PI * freq * drift * t).sin() / (1.6 + k as f32 * 0.9);
+        }
+        *slot = sample * breath * edge * 0.16 * volume.clamp(0.0, 1.0);
+    }
+    out.iter()
+        .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+        .collect()
+}
+
+fn wav_from_pcm(pcm: &[i16]) -> Vec<u8> {
+    let data_len = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for sample in pcm {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+pub fn synth_ambient_wav(volume: f32) -> Vec<u8> {
+    wav_from_pcm(&synth_ambient_pcm(volume))
+}
+
+use std::sync::atomic::{AtomicBool, Ordering};
+static AMBIENT_ON: AtomicBool = AtomicBool::new(false);
+
+/// Включить/выключить амбиент. Повторный вызов с тем же состоянием
+/// ничего не делает; приложение зовёт ensure_ambient() периодически.
+pub fn set_ambient(enabled: bool, volume: f32) {
+    if enabled == AMBIENT_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    AMBIENT_ON.store(enabled, Ordering::Relaxed);
+    #[cfg(windows)]
+    {
+        if enabled {
+            windows::play_ambient(volume);
+        } else {
+            windows::stop();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if enabled {
+            linux::play_ambient(volume);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = volume;
+    }
+}
+
+pub fn ambient_on() -> bool {
+    AMBIENT_ON.load(Ordering::Relaxed)
 }
 
 #[cfg(windows)]
 mod windows {
-    use super::{synth_wav, UiSound};
+    use super::{synth_ambient_wav, synth_wav_volume, UiSound};
     use std::sync::Mutex;
 
     // PlaySound с SND_MEMORY читает буфер асинхронно: держим последний
@@ -115,7 +234,7 @@ mod windows {
         fn PlaySoundW(sound: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
     }
 
-    pub fn play(sound: UiSound) {
+    pub fn play(sound: UiSound, volume: f32) {
         const SND_ASYNC: u32 = 0x0001;
         const SND_MEMORY: u32 = 0x0004;
         const SND_NODEFAULT: u32 = 0x0002;
@@ -130,11 +249,35 @@ mod windows {
             }
         }
     }
+
+    /// Амбиент зациклен (SND_LOOP); буфер живёт в CURRENT.
+    pub fn play_ambient(volume: f32) {
+        const SND_ASYNC: u32 = 0x0001;
+        const SND_MEMORY: u32 = 0x0004;
+        const SND_NODEFAULT: u32 = 0x0002;
+        const SND_LOOP: u32 = 0x0008;
+        if let Ok(mut current) = CURRENT.lock() {
+            *current = synth_ambient_wav(volume);
+            unsafe {
+                PlaySoundW(
+                    current.as_ptr(),
+                    std::ptr::null_mut(),
+                    SND_ASYNC | SND_MEMORY | SND_NODEFAULT | SND_LOOP,
+                );
+            }
+        }
+    }
+
+    pub fn stop() {
+        unsafe {
+            PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{synth_wav, UiSound};
+    use super::{ambient_on, synth_ambient_wav, synth_wav_volume, UiSound};
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -154,13 +297,13 @@ mod linux {
         })
     }
 
-    pub fn play(sound: UiSound) {
+    pub fn play(sound: UiSound, volume: f32) {
         let Some(player) = player_available() else {
             return; // нет плеера — тихий фолбэк без спавна потоков
         };
         // Отдельный поток: спавн плеера не должен тормозить кадр.
         std::thread::spawn(move || {
-            let wav = synth_wav(sound);
+            let wav = synth_wav_volume(sound, volume);
             let child = Command::new(player)
                 .args(if player == "aplay" {
                     vec!["-q", "-"]
@@ -180,6 +323,39 @@ mod linux {
             // Плеер не запустился — тихо, без ошибок в UI.
         });
     }
+
+    /// Амбиент: поток повторно играет цикл, пока флаг включён.
+    /// Выключение дожидается конца текущего цикла (до 16 с) —
+    /// честное ограничение внешнего плеера без управления им.
+    pub fn play_ambient(volume: f32) {
+        let Some(player) = player_available() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let wav = synth_ambient_wav(volume);
+            while ambient_on() {
+                let child = Command::new(player)
+                    .args(if player == "aplay" {
+                        vec!["-q", "-"]
+                    } else {
+                        vec![]
+                    })
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                match child {
+                    Ok(mut child) => {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(&wav);
+                        }
+                        let _ = child.wait();
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +369,9 @@ mod tests {
             UiSound::Confirm,
             UiSound::Back,
             UiSound::Launch,
+            UiSound::Enter,
+            UiSound::Exit,
+            UiSound::Error,
         ] {
             let wav = synth_wav(sound);
             assert_eq!(&wav[0..4], b"RIFF");
@@ -210,5 +389,33 @@ mod tests {
         }
         // Запуск длиннее перемещения фокуса.
         assert!(synth_pcm(UiSound::Launch).len() > synth_pcm(UiSound::Move).len());
+        // Громкость реально масштабирует амплитуду.
+        let loud = synth_pcm_volume(UiSound::Confirm, 1.0)
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap();
+        let quiet = synth_pcm_volume(UiSound::Confirm, 0.25)
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(quiet < loud / 3, "тихо {quiet} против громко {loud}");
+        assert!(synth_pcm_volume(UiSound::Confirm, 0.0)
+            .iter()
+            .all(|s| *s == 0));
+    }
+    #[test]
+    fn ambient_is_quiet_loopable_and_not_silent() {
+        let pcm = synth_ambient_pcm(0.8);
+        assert_eq!(pcm.len(), (AMBIENT_SECS * SAMPLE_RATE as f32) as usize);
+        let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        // Амбиент тихий (пик заметно ниже UI-звуков), но не тишина.
+        assert!(peak > 500 && peak < 12_000, "пик амбиента {peak}");
+        // Края цикла почти в нуле — сшивка без щелчка.
+        assert!(pcm[0].unsigned_abs() < 200);
+        assert!(pcm[pcm.len() - 1].unsigned_abs() < 200);
+        let wav = synth_ambient_wav(0.8);
+        assert_eq!(&wav[0..4], b"RIFF");
     }
 }
