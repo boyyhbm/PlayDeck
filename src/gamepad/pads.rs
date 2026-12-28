@@ -61,6 +61,8 @@ pub struct Gamepads {
     /// подключённый до запуска, виден в статус-баре, а не тостом.
     baseline_done: bool,
     last_power_poll: Option<Instant>,
+    /// Последняя синхронизация списка подключённых (не каждый кадр).
+    last_sync: Option<Instant>,
     /// Ошибка вибрации уже записана в лог (не спамить каждый тик).
     ff_error_logged: bool,
     /// Живые эффекты вибрации с дедлайнами (B9): gilrs Effect
@@ -107,6 +109,7 @@ impl Gamepads {
             known: HashMap::new(),
             baseline_done: false,
             last_power_poll: None,
+            last_sync: None,
             ff_error_logged: false,
             active_effects: Vec::new(),
             next_init_retry,
@@ -264,13 +267,24 @@ impl Gamepads {
 
     /// Опрос событий каждый кадр. dt — секунды с прошлого кадра.
     pub fn poll(&mut self, dt: f32, settings: &Settings, capture: Capture) -> Vec<Nav> {
-        let mut actions = Vec::new();
+        let actions = Vec::new();
         self.prune_effects();
         self.retry_init_if_due();
         let Some(gilrs) = &mut self.gilrs else {
             return actions;
         };
-        // Сначала синхронизируем список подключённых геймпадов.
+        // Синхронизация списка подключённых — раз в 500 мс, а не
+        // каждый кадр: gilrs.gamepads() + клоны имён + HashMap на
+        // кадр были чистой аллокационной работой. События кнопок
+        // и осей ниже опрашиваются каждый кадр как раньше.
+        let sync_due = self
+            .last_sync
+            .map(|at| at.elapsed() > std::time::Duration::from_millis(500))
+            .unwrap_or(true);
+        if !sync_due {
+            return self.poll_events(dt, settings, capture);
+        }
+        self.last_sync = Some(Instant::now());
         let mut connected: HashMap<GamepadId, (String, bool)> = HashMap::new();
         for (id, pad) in gilrs.gamepads() {
             if pad.is_connected() {
@@ -340,6 +354,16 @@ impl Gamepads {
             self.last_active = connected.keys().next().copied();
         }
 
+        self.poll_events(dt, settings, capture)
+    }
+
+    /// События кнопок/осей и повторители — каждый кадр, без
+    /// синхронизации списка подключённых.
+    fn poll_events(&mut self, dt: f32, settings: &Settings, capture: Capture) -> Vec<Nav> {
+        let mut actions = Vec::new();
+        let Some(gilrs) = &mut self.gilrs else {
+            return actions;
+        };
         while let Some(event) = gilrs.next_event() {
             let id = event.id;
             if !self.pads.contains_key(&id) {
