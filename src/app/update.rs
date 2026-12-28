@@ -340,12 +340,52 @@ impl eframe::App for PlayDeck {
         } else {
             self.fast_frames = 0;
         }
-        match self.repaint_interval(focused) {
+        // Режим repaint — явная машина состояний (nav.rs):
+        // переходы в лог, чтобы по playdeck.log было видно, не
+        // застрял ли интерфейс в троттлинге после игры.
+        let mode = self.repaint_mode(focused);
+        if mode != self.repaint_mode {
+            crate::log::info(format!(
+                "repaint: {} -> {} (focused={focused}, игра запущена={}, вооружена кнопка PS={})",
+                self.repaint_mode.label(),
+                mode.label(),
+                self.any_game_running(),
+                self.home_armed_game.is_some()
+            ));
+            self.repaint_mode = mode;
+        }
+        match mode.interval() {
             None if self.repaint_floor => {
                 ctx.request_repaint_after(Duration::from_millis(3));
             }
             None => ctx.request_repaint(),
             Some(interval) => ctx.request_repaint_after(interval),
+        }
+        // Watchdog возврата фокуса после игры: игра закрылась
+        // вручную, а ОС фокус окну PlayDeck не отдала — без этого
+        // окно оставалось без фокуса и интерфейс жил в троттлинге
+        // (v0.6.7: ~2-3 fps после FC 27). Пока фокус не вернулся
+        // и не прошло окно попыток, периодически поднимаем окно
+        // в fullscreen на передний план.
+        if focused {
+            if self.return_focus_pending_since.take().is_some() {
+                crate::log::info("окно: фокус после игры возвращён, активный режим");
+            }
+        } else if let Some(since) = self.return_focus_pending_since {
+            if since.elapsed() > Duration::from_secs(30) {
+                self.return_focus_pending_since = None;
+                crate::log::warn(
+                    "окно: фокус после игры не вернулся за 30 с, прекращаем попытки; \
+                     интерфейс останется активным по вводу",
+                );
+            } else if self
+                .last_focus_reclaim
+                .is_none_or(|at| at.elapsed() > Duration::from_secs(2))
+            {
+                self.last_focus_reclaim = Some(Instant::now());
+                crate::log::info("окно: возвращаем фокус и fullscreen после игры");
+                self.bring_to_front(ctx);
+            }
         }
 
         // Мышь: ховер выбирает элемент, только если мышь реально
@@ -767,7 +807,7 @@ impl eframe::App for PlayDeck {
 
         // Время игры: наблюдатели запущенных игр (несколько
         // одновременно, время — профилю запустившего).
-        self.poll_watchers();
+        self.poll_watchers(ctx, focused);
         self.poll_store();
         self.poll_remote(ctx);
         // Родительский лимит сессии: предупреждение за 5 минут,
@@ -877,7 +917,11 @@ impl eframe::App for PlayDeck {
         // и становится деталями.
         let mut direct_actions: Vec<DirectAction> = Vec::new();
         {
-            let pressed_now = self.pads.pressed.clone();
+            // Edge по объединению кнопок всех геймпадов, а не
+            // только последнего активного: при двух геймпадах
+            // last_active переключался и удерживаемая кнопка
+            // «нажималась» заново каждый такой кадр.
+            let pressed_now = self.pads.pressed_any.clone();
             let confirm_button = bound_button(self.lib.settings(), "confirm");
             let context_button = bound_button(self.lib.settings(), "context");
             let edge = |button: Option<Button>| {
@@ -1129,7 +1173,66 @@ impl eframe::App for PlayDeck {
                     self.open_settings();
                 }
             }
+            // Лаги копят очередь событий ввода: кадр после
+            // паузы >300 мс не должен обрабатывать накопленное
+            // как серию команд (листание + Confirm открывали
+            // игры подряд). Сбрасываем очередь, кроме Back.
+            if perf_interval_ms > 300.0 && (!navs.is_empty() || !key_navs.is_empty()) {
+                crate::log::warn(format!(
+                    "ввод: кадр после паузы {perf_interval_ms:.0} мс, сбрасываем накопленную очередь ({} событий), чтобы лаги не открывали игры подряд",
+                    navs.len() + key_navs.len()
+                ));
+                navs.retain(|nav| *nav == Nav::Back);
+                key_navs.retain(|nav| *nav == Nav::Back);
+                direct_actions.clear();
+            }
+            // Защёлка запуска: после запуска игры Confirm мёртв,
+            // пока кнопку геймпада и Enter полностью не отпустят.
+            if self.confirm_launch_latched {
+                let confirm_button = bound_button(self.lib.settings(), "confirm");
+                let pad_held =
+                    confirm_button.is_some_and(|button| self.pads.pressed_any.contains(&button));
+                let enter_held = ctx.input(|i| i.keys_down.contains(&egui::Key::Enter));
+                if !pad_held && !enter_held {
+                    self.confirm_launch_latched = false;
+                    crate::log::info("ввод: Confirm отпущен, защёлка запуска снята");
+                } else {
+                    let dropped = navs
+                        .iter()
+                        .chain(key_navs.iter())
+                        .filter(|nav| **nav == Nav::Confirm)
+                        .count();
+                    if dropped > 0 {
+                        crate::log::warn(format!(
+                            "ввод: {dropped} повторных Confirm после запуска игры проигнорировано (кнопка ещё не отпущена)"
+                        ));
+                    }
+                    navs.retain(|nav| *nav != Nav::Confirm);
+                    key_navs.retain(|nav| *nav != Nav::Confirm);
+                }
+            }
+            // Санитайзер очереди кадра: не больше одного Confirm
+            // и без дублей направлений подряд.
+            let mut seen_confirm = false;
+            let mut sanitized: Vec<Nav> = Vec::with_capacity(navs.len() + key_navs.len());
             for nav in navs.into_iter().chain(key_navs) {
+                if nav == Nav::Confirm {
+                    if seen_confirm {
+                        continue;
+                    }
+                    seen_confirm = true;
+                }
+                if sanitized.last() == Some(&nav)
+                    && matches!(nav, Nav::Left | Nav::Right | Nav::Up | Nav::Down)
+                {
+                    continue;
+                }
+                sanitized.push(nav);
+            }
+            for nav in sanitized {
+                if nav == Nav::Confirm {
+                    self.pending_launch_cause = "confirm (геймпад/клавиатура)";
+                }
                 self.handle_nav(nav, ctx);
             }
             for action in direct_actions {
