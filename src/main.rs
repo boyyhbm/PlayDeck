@@ -10,6 +10,7 @@ mod cache;
 mod discord;
 mod exe_icon;
 mod gallery;
+mod game_close;
 mod gamepad;
 mod i18n;
 mod icon;

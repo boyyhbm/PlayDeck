@@ -25,6 +25,9 @@ pub struct ProcInfo {
     pub exe_name: String,
     /// Полный путь, если удалось получить.
     pub exe_path: Option<String>,
+    /// Родительский pid (0 — неизвестен): дерево процессов игры
+    /// для мягкого/жёсткого закрытия (game_close.rs).
+    pub parent_pid: u32,
 }
 
 /// Найти процесс игры по целевому пути exe. Сначала точное
@@ -175,6 +178,15 @@ impl DetachedWatcher {
         self.watches.remove(game_id).is_some()
     }
 
+    /// Запущенные игры с известным pid: (game_id, title, pid,
+    /// момент запуска). Процесс ещё не найден — pid None.
+    pub fn running(&self) -> Vec<(String, String, Option<u32>, Instant)> {
+        self.watches
+            .values()
+            .map(|w| (w.game_id.clone(), w.title.clone(), w.pid, w.launched_at))
+            .collect()
+    }
+
     /// Один опрос по свежему списку процессов. Завершённые и
     /// ненайденные наблюдения убираются, события возвращаются
     /// вызывающему (засчитать время профилю, снять guard).
@@ -285,6 +297,21 @@ impl ChildWatcher {
             },
         );
         true
+    }
+
+    /// Запущенные локальные игры: (game_id, title, pid, старт).
+    pub fn running(&self) -> Vec<(String, String, Option<u32>, Instant)> {
+        self.watches
+            .values()
+            .map(|w| {
+                (
+                    w.game_id.clone(),
+                    w.title.clone(),
+                    Some(w.child.id()),
+                    w.started_at,
+                )
+            })
+            .collect()
     }
 
     /// Опрос завершений (try_wait, без блокировки UI).
@@ -415,10 +442,21 @@ fn list_processes_linux() -> Vec<ProcInfo> {
             })
             .unwrap_or_default();
         if !exe_name.is_empty() {
+            // ppid — 4-е поле /proc/<pid>/stat; comm в скобках
+            // может содержать пробелы, поэтому режем после ')'.
+            let parent_pid = std::fs::read_to_string(entry.path().join("stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                        .and_then(|ppid| ppid.parse::<u32>().ok())
+                })
+                .unwrap_or(0);
             out.push(ProcInfo {
                 pid,
                 exe_name,
                 exe_path,
+                parent_pid,
             });
         }
     }
@@ -505,6 +543,7 @@ fn list_processes_windows() -> Vec<ProcInfo> {
                 pid: entry.process_id,
                 exe_name,
                 exe_path,
+                parent_pid: entry.parent_process_id,
             });
         }
         entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
@@ -525,6 +564,7 @@ mod tests {
             pid,
             exe_name: name.into(),
             exe_path: path.map(str::to_string),
+            parent_pid: 0,
         }
     }
 

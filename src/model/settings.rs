@@ -136,6 +136,34 @@ pub struct Settings {
     /// включает сам в настройках рядов.
     #[serde(default = "crate::rows::default_library_rows")]
     pub library_rows: Vec<String>,
+    /// «Кнопка PS»: удержание Guide (или Select+Start) во время
+    /// игры закрывает игру и возвращает PlayDeck. По умолчанию
+    /// включено, как на приставке.
+    #[serde(default = "default_true")]
+    pub home_button: bool,
+    /// Комбинация возврата: "guide" | "select_start" |
+    /// "guide_or_select_start" (дефолт: Guide, запасная
+    /// Select+Start, если Guide перехватывает Windows/Steam).
+    #[serde(default = "default_home_combo")]
+    pub home_combo: String,
+    /// Поведение при срабатывании: "close" — сразу закрыть игру
+    /// (дефолт), "confirm" — вернуть PlayDeck с диалогом
+    /// «Закрыть игру?».
+    #[serde(default = "default_home_action")]
+    pub home_action: String,
+    /// Скрывать курсор мыши при подключённом геймпаде: курсор
+    /// виден только пока мышь реально двигается, использование
+    /// геймпада прячет его сразу. По умолчанию включено.
+    #[serde(default = "default_true")]
+    pub hide_cursor_with_pad: bool,
+}
+
+fn default_home_combo() -> String {
+    "guide_or_select_start".into()
+}
+
+fn default_home_action() -> String {
+    "close".into()
 }
 
 fn default_backdrop_style() -> String {
@@ -231,6 +259,10 @@ impl Default for Settings {
             backdrop_style: default_backdrop_style(),
             custom_backdrop: None,
             library_rows: crate::rows::default_library_rows(),
+            home_button: true,
+            home_combo: default_home_combo(),
+            home_action: default_home_action(),
+            hide_cursor_with_pad: true,
         }
     }
 }
@@ -277,6 +309,15 @@ impl Settings {
         self.sound_volume = self.sound_volume.clamp(0.0, 1.0);
         if !matches!(self.backdrop_style.as_str(), "accent" | "full" | "none") {
             self.backdrop_style = default_backdrop_style();
+        }
+        if !matches!(
+            self.home_combo.as_str(),
+            "guide" | "select_start" | "guide_or_select_start"
+        ) {
+            self.home_combo = default_home_combo();
+        }
+        if !matches!(self.home_action.as_str(), "close" | "confirm") {
+            self.home_action = default_home_action();
         }
         if !matches!(self.hold_mode.as_str(), "hold" | "double" | "confirm") {
             self.hold_mode = default_hold_mode();
