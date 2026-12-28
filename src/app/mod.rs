@@ -435,6 +435,7 @@ enum SettingsRow {
     Close,
     Theme,
     Accent,
+    BackdropStyle,
     Volume,
     Ambient,
     Onboarding,

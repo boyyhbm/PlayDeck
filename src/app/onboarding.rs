@@ -135,6 +135,18 @@ impl PlayDeck {
         self.feedback(UiSound::Move);
     }
 
+    pub(super) fn cycle_backdrop_style(&mut self, delta: isize) {
+        const STYLES: [&str; 3] = ["accent", "full", "none"];
+        let current = STYLES
+            .iter()
+            .position(|s| *s == self.lib.settings().backdrop_style)
+            .unwrap_or(0);
+        let next = (current as isize + delta).rem_euclid(STYLES.len() as isize) as usize;
+        self.lib.settings_mut().backdrop_style = STYLES[next].to_string();
+        self.save_settings_now();
+        self.feedback(UiSound::Move);
+    }
+
     pub(super) fn cycle_accent(&mut self, delta: isize) {
         let index = crate::theme::accent_index(&self.lib.settings().accent);
         let next = (index as isize + delta).rem_euclid(crate::theme::ACCENTS.len() as isize);
