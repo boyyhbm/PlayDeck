@@ -829,6 +829,22 @@ impl eframe::App for PlayDeck {
             Capture::Normal
         };
         let mut navs = self.pads.poll(dt, self.lib.settings(), capture);
+        // «Кнопка PS» в игре: удержание Guide/Select+Start.
+        self.poll_home_button(ctx);
+        // Любое использование геймпада (кнопка или стик за мёртвой
+        // зоной) делает его последним вводом: курсор при
+        // подключённом геймпаде прячется сразу, уводить мышь за
+        // экран не нужно.
+        {
+            let deadzone = self.lib.settings().deadzone;
+            let stick_active = [self.pads.left_stick, self.pads.right_stick]
+                .iter()
+                .any(|(x, y)| x.abs() > deadzone || y.abs() > deadzone);
+            if !self.pads.pressed.is_empty() || stick_active {
+                self.last_input_kind = InputKind::Pad;
+                self.last_pad_nav = Instant::now();
+            }
+        }
         // Геймпад подключили/отключили на ходу: тост, а подсказки
         // уже следуют за последним активным (pads.kind/name).
         for event in self.pads.take_events() {
@@ -1245,8 +1261,18 @@ impl eframe::App for PlayDeck {
         // Курсор: скрыт при старте до первого реального движения
         // мыши (mouse_seen), дальше — обычное скрытие после 3.5 с
         // бездействия; движение возвращает его в том же кадре.
+        // При подключённом геймпаде (настройка включена) курсор
+        // скрыт всегда, пока мышь реально не двинется: последнее
+        // использование геймпада прячет его сразу, неподвижная
+        // мышь — через те же 3.5 с. Без геймпада — как раньше.
         // Ставится последним, чтобы виджеты не перекрыли иконку.
-        if !self.mouse_seen || self.last_mouse_move.elapsed() > Duration::from_millis(3500) {
+        let pad_cursor_hidden = self.lib.settings().hide_cursor_with_pad
+            && self.pads.connected_count > 0
+            && self.last_input_kind == InputKind::Pad;
+        if !self.mouse_seen
+            || pad_cursor_hidden
+            || self.last_mouse_move.elapsed() > Duration::from_millis(3500)
+        {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         // Профилировщик кадра: фазы подготовка/ввод/отрисовка.

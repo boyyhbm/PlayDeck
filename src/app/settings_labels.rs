@@ -139,6 +139,35 @@ impl PlayDeck {
                 self.t("set_swap_axes").into(),
                 on_off(self.lib.settings().swap_pad_axes),
             ),
+            SettingsRow::HomeButton => (
+                self.t("set_home_button").into(),
+                on_off(self.lib.settings().home_button),
+            ),
+            SettingsRow::HomeCombo => (
+                self.t("set_home_combo").into(),
+                format!(
+                    "{}  ›",
+                    self.t(match self.lib.settings().home_combo.as_str() {
+                        "guide" => "home_combo_guide",
+                        "select_start" => "home_combo_select_start",
+                        _ => "home_combo_both",
+                    })
+                ),
+            ),
+            SettingsRow::HomeAction => (
+                self.t("set_home_action").into(),
+                format!(
+                    "{}  ›",
+                    self.t(match self.lib.settings().home_action.as_str() {
+                        "confirm" => "home_action_confirm",
+                        _ => "home_action_close",
+                    })
+                ),
+            ),
+            SettingsRow::HideCursorPad => (
+                self.t("set_hide_cursor_pad").into(),
+                on_off(self.lib.settings().hide_cursor_with_pad),
+            ),
             SettingsRow::CacheLimit => {
                 let limit = self.lib.settings().art_cache_limit_mb;
                 (
@@ -299,6 +328,8 @@ impl PlayDeck {
             SettingsRow::InvertStickX => settings.invert_stick_x,
             SettingsRow::InvertStickY => settings.invert_stick_y,
             SettingsRow::SwapPadAxes => settings.swap_pad_axes,
+            SettingsRow::HomeButton => settings.home_button,
+            SettingsRow::HideCursorPad => settings.hide_cursor_with_pad,
             _ => return None,
         })
     }
