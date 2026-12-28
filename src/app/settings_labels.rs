@@ -177,12 +177,13 @@ impl PlayDeck {
             SettingsRow::UpdateCheck => {
                 let value = if self.updates.is_checking() {
                     "…".to_string()
-                } else if let Some(info) = self.updates.info() {
-                    if info.is_newer {
-                        self.tf("update_available_value", &[("v", &info.latest)])
-                    } else {
-                        "›".into()
-                    }
+                } else if let Some(info) = self.updates.info().filter(|info| info.is_newer) {
+                    self.tf("update_available_value", &[("v", &info.latest)])
+                } else if self.updates.last_error().is_some() {
+                    // Последняя проверка не удалась: причина была в
+                    // тосте и логе, здесь — честный след, а не «›»,
+                    // как будто обновлений просто нет.
+                    format!("{}  ›", self.t("update_check_failed_value"))
                 } else {
                     "›".into()
                 };
@@ -190,7 +191,10 @@ impl PlayDeck {
             }
             SettingsRow::Version => (
                 self.t("set_version").into(),
-                format!("{}  ›", env!("CARGO_PKG_VERSION")),
+                format!(
+                    "{}  ›",
+                    crate::updates::current_build().display(self.lang() == Lang::Ru)
+                ),
             ),
             SettingsRow::Theme => (
                 self.t("set_theme").into(),
@@ -240,6 +244,16 @@ impl PlayDeck {
             SettingsRow::Ambient => (
                 self.t("set_ambient").into(),
                 on_off(self.lib.settings().ambient),
+            ),
+            SettingsRow::LibraryRows => (
+                self.t("set_library_rows").into(),
+                format!(
+                    "{}  ›",
+                    self.tf(
+                        "rows_enabled_value",
+                        &[("n", &self.lib.settings().library_rows.len().to_string())]
+                    )
+                ),
             ),
             SettingsRow::Onboarding => (self.t("set_onboarding").into(), "›".into()),
             SettingsRow::Rescan => (self.t("set_rescan").into(), "›".into()),

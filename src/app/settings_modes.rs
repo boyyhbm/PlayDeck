@@ -10,6 +10,17 @@ impl PlayDeck {
                 .color(self.theme.muted)
                 .size(type_scale::BODY),
         );
+        // Пока стики не побывали в центре после подключения,
+        // навигация их не видит — говорим об этом прямо, а не
+        // показываем неподвижную точку без объяснений.
+        if self.pads.connected_count > 0 && !self.pads.sticks_calibrated {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(self.t("stick_calibrating"))
+                    .color(self.theme.accent)
+                    .size(type_scale::BODY),
+            );
+        }
         ui.add_space(28.0);
         let lang = self.lang();
         let dz = self.lib.settings().deadzone;
@@ -17,22 +28,22 @@ impl PlayDeck {
             ui.add_space(40.0);
             stick_visualizer(
                 ui,
-                lang,
                 self.t("stick_left"),
+                &format_stick(lang, self.pads.left_stick, dz),
                 self.pads.left_stick,
+                self.pads.raw_left_stick,
                 dz,
                 self.theme,
-                250.0,
             );
             ui.add_space(64.0);
             stick_visualizer(
                 ui,
-                lang,
                 self.t("stick_right"),
+                &format_stick(lang, self.pads.right_stick, dz),
                 self.pads.right_stick,
+                self.pads.raw_right_stick,
                 dz,
                 self.theme,
-                250.0,
             );
             ui.add_space(64.0);
             ui.vertical(|ui| {
@@ -269,16 +280,18 @@ impl PlayDeck {
         }
         // Стики внизу слева и справа: круг, точка, L3/R3, подпись.
         let lang = self.lang();
-        for (center, value, thumb, title) in [
+        for (center, value, raw, thumb, title) in [
             (
                 Pos2::new(left + 230.0, area.bottom() - 118.0),
                 self.pads.left_stick,
+                self.pads.raw_left_stick,
                 Button::LeftThumb,
                 self.t("stick_left"),
             ),
             (
                 Pos2::new(right - 230.0, area.bottom() - 118.0),
                 self.pads.right_stick,
+                self.pads.raw_right_stick,
                 Button::RightThumb,
                 self.t("stick_right"),
             ),
@@ -308,6 +321,15 @@ impl PlayDeck {
                 radius * dz.clamp(0.0, 1.0),
                 Stroke::new(2.5_f32, alpha(self.theme.accent, 220)),
             );
+            // Сырое значение — бледная точка: калибровка центра
+            // не должна прятать дрейф стика от тестера.
+            if (raw.0 - value.0).abs() > 0.01 || (raw.1 - value.1).abs() > 0.01 {
+                let raw_dot = Pos2::new(
+                    center.x + raw.0.clamp(-1.0, 1.0) * radius,
+                    center.y - raw.1.clamp(-1.0, 1.0) * radius,
+                );
+                painter.circle_filled(raw_dot, 8.0, alpha(self.theme.ink, 70));
+            }
             let dot = Pos2::new(
                 center.x + value.0.clamp(-1.0, 1.0) * radius,
                 center.y - value.1.clamp(-1.0, 1.0) * radius,

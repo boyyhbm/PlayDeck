@@ -107,6 +107,7 @@ impl PlayDeck {
                 SettingsRow::Ambient,
             ],
             SettingsSection::Libraries => vec![
+                SettingsRow::LibraryRows,
                 SettingsRow::Rescan,
                 SettingsRow::Unhide,
                 SettingsRow::AddGame,
@@ -184,6 +185,7 @@ impl PlayDeck {
             SettingsRow::Vibrate => "desc_vibrate",
             SettingsRow::RepeatSpeed => "desc_repeat_speed",
             SettingsRow::InvertStickX | SettingsRow::InvertStickY => "desc_invert",
+            SettingsRow::LibraryRows => "desc_library_rows",
             SettingsRow::Unhide => "desc_unhide",
             SettingsRow::Rescan => "desc_rescan",
             SettingsRow::AddGame => "desc_add_game",
@@ -384,6 +386,12 @@ impl PlayDeck {
             }
             SettingsRow::Diagnostics => {
                 self.settings_mode = SettingsMode::Diagnostics;
+                self.pads.last_pressed = None;
+            }
+            SettingsRow::LibraryRows => {
+                self.settings_mode = SettingsMode::Rows;
+                self.rows_focus = 0;
+                self.rows_scroll_pending = true;
                 self.pads.last_pressed = None;
             }
             SettingsRow::Fullscreen => self.toggle_fullscreen(ctx),
