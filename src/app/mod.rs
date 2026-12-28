@@ -47,8 +47,18 @@ fn semibold(size: f32) -> FontId {
 fn extrabold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("extrabold".into()))
 }
-/// Табличные цифры для часов и статистики: моноширинное семейство
-/// (Onest первым в нём, см. main::install_fonts) — цифры не прыгают.
+/// Дисплейный Unbounded Bold: только hero-заголовок, название на
+/// экране игры и логотип. Он заметно шире и выше Inter Tight при том
+/// же кегле, поэтому размер ужимается до визуально равной высоты
+/// прописных — длинные названия не уезжают в многоточие раньше, чем
+/// с интерфейсным шрифтом.
+fn display(size: f32) -> FontId {
+    FontId::new(size * 0.92, FontFamily::Name("display".into()))
+}
+/// Цифры часов и статистики: моноширинное семейство (Inter Tight
+/// первым в нём, см. main::install_fonts). Цифры у шрифта
+/// пропорциональные, но часы и статистика рисуются в полях
+/// фиксированной ширины с выравниванием по краю — вёрстка не прыгает.
 fn tabular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
@@ -200,6 +210,9 @@ enum FocusZone {
 /// сортировки/фильтра и изменении библиотеки (library_revision).
 struct AllGames {
     focus: usize,
+    /// Фокус на чипах сортировки/фильтров (ховер мышью или
+    /// вверх из первого ряда сетки); None — фокус на сетке.
+    chip_focus: Option<usize>,
     sort: AllSort,
     source: Option<Source>,
     /// Фильтр коллекции (id) и тега поверх источника (v0.6).
@@ -222,6 +235,9 @@ enum PendingTexture {
         game_id: String,
         full: bool,
         frames: VecDeque<crate::images::ProcessedFrame>,
+        /// Blur+яркость кадра, чьё изображение уже загружено:
+        /// грузится следующим кадром, а не тем же (спайк кадра).
+        half: Option<(egui::ColorImage, f32)>,
         loaded_frames: Vec<TextureHandle>,
         loaded_blurred: Vec<TextureHandle>,
         brightness: Vec<f32>,
@@ -354,6 +370,8 @@ struct CollectionPicker {
 #[derive(Clone, PartialEq, Eq)]
 enum SettingsMode {
     List,
+    /// Подэкран рядов библиотеки: переключатели и порядок.
+    Rows,
     Deadzone,
     Tester,
     Remap(String),
@@ -441,6 +459,7 @@ enum SettingsRow {
     Onboarding,
     Hub,
     Screensaver,
+    LibraryRows,
     Rescan,
     AddGame,
     AddBrowser,
@@ -614,6 +633,13 @@ pub struct PlayDeck {
     settings_mode: SettingsMode,
     settings_focus: usize,
     settings_scroll_pending: bool,
+    /// Фокус подэкрана рядов библиотеки (индекс кандидата).
+    rows_focus: usize,
+    rows_scroll_pending: bool,
+    /// Кэш кандидатов экрана рядов: (ревизия библиотеки,
+    /// конфиг рядов, кандидаты). Пересборка всех рядов каждый
+    /// кадр — лишние аллокации на большой библиотеке.
+    rows_candidates_cache: Option<(u64, Vec<String>, Vec<crate::rows::RowCandidate>)>,
     remap_error: Option<String>,
     dialog: Option<Dialog>,
     dialog_yes: bool,
@@ -637,8 +663,9 @@ pub struct PlayDeck {
     started: Instant,
     last_input: Instant,
     last_pad_nav: Instant,
-    last_mouse_pos: Option<Pos2>,
-    mouse_moved: bool,
+    /// Детект реального движения мыши накоплением от опоры
+    /// (hover.rs): неподвижный курсор фокус не крадёт.
+    mouse_tracker: MouseTracker,
     /// Мышь уже реально двигалась/кликала в этом запуске: до этого
     /// курсор скрыт (при старте он висит по центру экрана и не
     /// должен показываться, пока пользователь не тронул мышь).
@@ -663,7 +690,16 @@ pub struct PlayDeck {
     /// Профилировщик кадра (диагностика + лог медленных кадров).
     perf: crate::perf::Perf,
     /// Последняя сводка perf в лог (dev-замеры PLAYDECK_PERF).
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     perf_log_at: Instant,
+    /// Vsync не пейсит кадры (интервалы <2.6 мс подряд):
+    /// активный repaint получает пол 3 мс вместо busy-loop.
+    repaint_floor: bool,
+    /// Сколько кадров подряд пришло быстрее 2.6 мс.
+    fast_frames: u32,
+    /// Dev-замеры: кольцо perf сброшено после прогрева.
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    perf_warmed: bool,
     /// Guard единственного экземпляра; `None` в тестах. Дропается
     /// перед перезапуском после самообновления.
     instance_guard: Option<crate::single_instance::Guard>,
@@ -736,6 +772,9 @@ pub struct PlayDeck {
     theme_cache_key: Option<(String, String, u32, bool, Option<bool>)>,
     /// Кэш системной темы Windows (реестр не читаем каждый кадр).
     system_light_cache: Option<(Instant, Option<bool>)>,
+    /// Час для авто-темы: chrono::Local::now() не дёргаем каждый
+    /// кадр (на Windows это запрос часового пояса), раз в 30 с.
+    theme_hour_cache: Option<(Instant, u32)>,
     /// Идущая фоновая очистка кэша арта.
     cache_clear_rx: Option<std::sync::mpsc::Receiver<crate::cache::PruneReport>>,
     /// Поколение кэша арта, уже учтённое UI (cache::cache_epoch).
@@ -784,6 +823,7 @@ mod core;
 mod dialogs;
 mod draw;
 mod game_screen;
+mod hover;
 mod hub;
 mod hub_actions;
 mod hub_draw;
@@ -799,6 +839,7 @@ mod services;
 mod settings;
 mod settings_labels;
 mod settings_modes;
+mod settings_rows;
 mod settings_ui;
 mod transitions;
 mod update;
@@ -806,6 +847,7 @@ mod util;
 
 use dialogs::draw_power_glyph;
 use draw::widgets::*;
+use hover::MouseTracker;
 use services::{
     ArtEvent, ArtService, LibraryService, LoadedBackdrop, ScanService, SelfUpdateState,
     UpdateService,
