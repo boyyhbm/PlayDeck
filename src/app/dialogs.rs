@@ -120,7 +120,8 @@ impl PlayDeck {
                     action: ConfirmAction::DeleteCollection(_)
                         | ConfirmAction::DeleteTag(_)
                         | ConfirmAction::SteamUninstall(_)
-                        | ConfirmAction::DeleteApp(_),
+                        | ConfirmAction::DeleteApp(_)
+                        | ConfirmAction::CloseGame { .. },
                     ..
                 }
             );

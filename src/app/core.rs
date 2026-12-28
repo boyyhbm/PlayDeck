@@ -137,6 +137,8 @@ impl PlayDeck {
             last_click: None,
             child_watcher: crate::proc_watch::ChildWatcher::new(),
             detached_watcher: crate::proc_watch::DetachedWatcher::new(),
+            home_detector: HomeHoldDetector::new(),
+            home_close_rx: None,
             launch_guard: LaunchGuard::new(),
             started: Instant::now(),
             last_input: Instant::now(),
