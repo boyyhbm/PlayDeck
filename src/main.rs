@@ -20,6 +20,7 @@ mod launch;
 mod log;
 mod model;
 mod net;
+mod perf;
 mod proc_watch;
 mod product;
 mod profiles;
