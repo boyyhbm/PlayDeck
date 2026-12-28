@@ -1,6 +1,10 @@
-//! Ряды библиотеки как на PS5: «Продолжить», «Избранное», затем
-//! ряды по источникам. Пустые ряды скрываются. Чистая логика без UI,
-//! покрыта тестами; навигация и отрисовка — в app.rs.
+//! Ряды библиотеки как на PS5. Какие ряды видны и в каком
+//! порядке — выбор пользователя (`Settings.library_rows`, список
+//! id); по умолчанию только «Все игры» и «Избранное», остальное
+//! (продолжить, умные, жанровые, по источникам, коллекции,
+//! приложения) включается в настройках. Пустые включённые ряды
+//! скрываются. Чистая логика без UI, покрыта тестами; навигация
+//! и отрисовка — в app.rs.
 
 #[cfg(test)]
 use crate::model::now_unix;
@@ -8,6 +12,7 @@ use crate::model::{Collection, Game, Source};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
+    All,
     Continue,
     Favorites,
     Collection,
@@ -29,6 +34,7 @@ impl RowKind {
     /// Стабильный id ряда (запоминание между запусками).
     pub fn id(&self) -> &'static str {
         match self {
+            RowKind::All => "all",
             RowKind::Continue => "continue",
             RowKind::Favorites => "favorites",
             RowKind::Collection => "collection",
@@ -49,6 +55,7 @@ impl RowKind {
 
     pub fn from_id(id: &str) -> Option<RowKind> {
         [
+            RowKind::All,
             RowKind::Continue,
             RowKind::Favorites,
             RowKind::Apps,
@@ -70,6 +77,7 @@ impl RowKind {
     /// Ключ перевода заголовка ряда (i18n).
     pub fn title_key(&self) -> &'static str {
         match self {
+            RowKind::All => "row_all",
             RowKind::Continue => "row_continue",
             RowKind::Favorites => "row_favorites",
             RowKind::Collection => "row_collection",
@@ -122,6 +130,260 @@ impl Row {
     }
 }
 
+/// Ряды по умолчанию (требование v0.6.3): только «Все игры» и
+/// «Избранное». Никакого автоматического распределения, пока
+/// пользователь сам не включит ряды в настройках. Старые профили
+/// без поля `library_rows` получают ровно этот дефолт.
+pub const DEFAULT_LIBRARY_ROWS: [&str; 2] = ["all", "favorites"];
+
+pub fn default_library_rows() -> Vec<String> {
+    DEFAULT_LIBRARY_ROWS
+        .iter()
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// Встроенные ряды в каноническом порядке: так они идут в
+/// настройках среди выключенных и так строятся до фильтрации.
+/// Коллекции (`collection:<id>`) и жанры (`genre:<имя>`) —
+/// динамические, в список не входят.
+pub const BUILTIN_ROW_IDS: [&str; 14] = [
+    "all",
+    "favorites",
+    "continue",
+    "apps",
+    "forgotten",
+    "almost_done",
+    "backlog",
+    "coop",
+    "steam",
+    "epic",
+    "gog",
+    "xbox",
+    "local",
+    "browser",
+];
+
+/// Потолок списка включённых рядов: защита от раздутого файла
+/// настроек, реальный максимум (встроенные + коллекции + жанры)
+/// заметно ниже.
+const MAX_LIBRARY_ROWS: usize = 64;
+
+/// Привести список включённых рядов из файла к разумному виду:
+/// дубли и мусор убрать, id жанров нормализовать к нижнему
+/// регистру (так их строит сборка), порядок сохранить. Пустой
+/// результат — fallback «Все игры»: библиотека без единого ряда
+/// при непустой библиотеке недопустима.
+pub fn sanitize_library_rows(rows: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in rows {
+        let id = raw.trim();
+        let normalized = if BUILTIN_ROW_IDS.contains(&id) {
+            Some(id.to_string())
+        } else if let Some(rest) = id.strip_prefix("collection:") {
+            (!rest.is_empty()).then(|| id.to_string())
+        } else if let Some(rest) = id.strip_prefix("genre:") {
+            let genre = rest.trim().to_lowercase();
+            (!genre.is_empty()).then(|| format!("genre:{genre}"))
+        } else {
+            None
+        };
+        if let Some(id) = normalized {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        if out.len() >= MAX_LIBRARY_ROWS {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push("all".to_string());
+    }
+    out
+}
+
+/// Включить/выключить ряд. Включение добавляет ряд в конец
+/// списка (порядок в настройках = порядок в библиотеке),
+/// выключение убирает. `None` — выключить нельзя: это последний
+/// включённый ряд, библиотека не должна остаться без рядов.
+pub fn toggle_library_row(visible: &[String], id: &str) -> Option<Vec<String>> {
+    if visible.iter().any(|row| row == id) {
+        if visible.len() <= 1 {
+            return None;
+        }
+        Some(visible.iter().filter(|row| *row != id).cloned().collect())
+    } else {
+        let mut next = visible.to_vec();
+        next.push(id.to_string());
+        Some(next)
+    }
+}
+
+/// Сдвинуть включённый ряд вверх/вниз на одну позицию.
+/// Выключенный ряд и края списка — без изменений.
+pub fn move_library_row(visible: &[String], id: &str, delta: isize) -> Vec<String> {
+    let mut next = visible.to_vec();
+    if let Some(pos) = next.iter().position(|row| row == id) {
+        let target = pos as isize + delta;
+        if target >= 0 && (target as usize) < next.len() {
+            next.swap(pos, target as usize);
+        }
+    }
+    next
+}
+
+/// Ряд-кандидат для экрана настроек: все встроенные, все
+/// коллекции и жанры, которые реально строятся, плюс ранее
+/// включённые жанры, даже если сейчас они пусты/не в топе.
+/// Новые коллекции по умолчанию выключены — в `visible` их нет.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowCandidate {
+    pub id: String,
+    pub kind: RowKind,
+    /// Своё название (коллекция/жанр); `None` — i18n по kind.
+    pub title: Option<String>,
+    /// Сколько игр сейчас в ряду (0 — ряд пуст и в библиотеке скрыт).
+    pub count: usize,
+    pub enabled: bool,
+}
+
+/// Кандидаты в порядке экрана настроек: сначала включённые в
+/// порядке библиотеки, затем выключенные в каноническом порядке
+/// (встроенные, коллекции, жанры).
+pub fn row_candidates(
+    games: &[Game],
+    collections: &[Collection],
+    now: i64,
+    visible: &[String],
+) -> Vec<RowCandidate> {
+    let built = build_all_rows(games, collections, now);
+    let built_by_id = |id: &str| built.iter().find(|row| row.id == id);
+    let mut candidates: Vec<RowCandidate> = Vec::new();
+    let push = |candidate: RowCandidate, candidates: &mut Vec<RowCandidate>| {
+        if !candidates.iter().any(|c| c.id == candidate.id) {
+            candidates.push(candidate);
+        }
+    };
+    // Включённые — в заданном пользователем порядке.
+    for id in visible {
+        if let Some(row) = built_by_id(id) {
+            push(
+                RowCandidate {
+                    id: row.id.clone(),
+                    kind: row.kind,
+                    title: row.title.clone(),
+                    count: row.indices.len(),
+                    enabled: true,
+                },
+                &mut candidates,
+            );
+        } else if let Some(kind) = RowKind::from_id(id) {
+            // Встроенный ряд сейчас пуст — кандидат с нулём.
+            push(
+                RowCandidate {
+                    id: id.clone(),
+                    kind,
+                    title: None,
+                    count: 0,
+                    enabled: true,
+                },
+                &mut candidates,
+            );
+        } else if let Some(collection_id) = id.strip_prefix("collection:") {
+            // Удалённую коллекцию не показываем: её id вычистит
+            // rebuild_rows. Существующая, но пустая — с нулём.
+            if let Some(collection) = collections.iter().find(|c| c.id == collection_id) {
+                push(
+                    RowCandidate {
+                        id: id.clone(),
+                        kind: RowKind::Collection,
+                        title: Some(collection.name.clone()),
+                        count: 0,
+                        enabled: true,
+                    },
+                    &mut candidates,
+                );
+            }
+        } else if let Some(genre) = id.strip_prefix("genre:") {
+            // Включённый жанр вне топа/пустой: честный счётчик по
+            // членству, название — из id (оригинальный регистр
+            // жанра в id не хранится).
+            let count = games
+                .iter()
+                .filter(|g| {
+                    !g.is_app
+                        && g.extra
+                            .genres
+                            .iter()
+                            .any(|name| name.to_lowercase() == genre)
+                })
+                .count();
+            push(
+                RowCandidate {
+                    id: id.clone(),
+                    kind: RowKind::Genre,
+                    title: Some(genre.to_string()),
+                    count,
+                    enabled: true,
+                },
+                &mut candidates,
+            );
+        }
+    }
+    // Выключенные: встроенные в каноническом порядке.
+    for id in BUILTIN_ROW_IDS {
+        if visible.iter().any(|row| row == id) {
+            continue;
+        }
+        let kind = RowKind::from_id(id).expect("встроенный id");
+        push(
+            RowCandidate {
+                id: id.to_string(),
+                kind,
+                title: None,
+                count: built_by_id(id).map(|row| row.indices.len()).unwrap_or(0),
+                enabled: false,
+            },
+            &mut candidates,
+        );
+    }
+    // Выключенные коллекции — в порядке коллекций.
+    for collection in collections {
+        let id = format!("collection:{}", collection.id);
+        if visible.contains(&id) {
+            continue;
+        }
+        push(
+            RowCandidate {
+                count: built_by_id(&id).map(|row| row.indices.len()).unwrap_or(0),
+                id,
+                kind: RowKind::Collection,
+                title: Some(collection.name.clone()),
+                enabled: false,
+            },
+            &mut candidates,
+        );
+    }
+    // Выключенные жанры — только те, что реально строятся (топ).
+    for row in built.iter().filter(|row| row.kind == RowKind::Genre) {
+        if visible.contains(&row.id) {
+            continue;
+        }
+        push(
+            RowCandidate {
+                id: row.id.clone(),
+                kind: RowKind::Genre,
+                title: row.title.clone(),
+                count: row.indices.len(),
+                enabled: false,
+            },
+            &mut candidates,
+        );
+    }
+    candidates
+}
+
 /// Категория Steam означает игру вдвоём на одном экране?
 /// Категории приходят локализованными (appdetails l=russian),
 /// поэтому матчим и английские, и русские формулировки.
@@ -159,20 +421,50 @@ pub fn all_tags(games: &[Game]) -> Vec<String> {
 /// Сколько игр максимум в ряду «Продолжить».
 pub const CONTINUE_LIMIT: usize = 15;
 
-/// Построить ряды. Порядок внутри рядов источников — как в библиотеке
-/// (sort_console: недавно игравшиеся первыми), «Продолжить» — строго
-/// по последнему запуску, «Избранное» — сначала недавние, затем по алфавиту.
+/// Построить ряды с дефолтным набором («Все игры» + «Избранное»).
 #[cfg(test)]
 pub fn build_rows(games: &[Game]) -> Vec<Row> {
-    build_rows_at(games, &[], now_unix())
+    build_rows_at(games, &[], now_unix(), &default_library_rows())
 }
 
-/// Полная сборка рядов v0.6: продолжить, избранное, свои
-/// коллекции, закреплённые приложения, умные ряды (забытые /
-/// почти пройдено / бэклог), вдвоём на одном экране, топ жанров,
-/// затем ряды источников. Пустые ряды скрываются; приложения
-/// (is_app) живут только в своём ряду.
-pub fn build_rows_at(games: &[Game], collections: &[Collection], now: i64) -> Vec<Row> {
+/// Ряды библиотеки по конфигу пользователя: только включённые
+/// (`visible` — id в порядке показа), пустые включённые скрыты
+/// (в т.ч. пустое «Избранное»: подсказка живёт в настройках
+/// рядов, навигация и hero от пустого ряда не страдают).
+/// Fallback: если при непустой библиотеке не осталось ни одного
+/// ряда (все включённые пусты), показываем «Все игры», а если и
+/// он пуст (в библиотеке только приложения) — «Приложения».
+pub fn build_rows_at(
+    games: &[Game],
+    collections: &[Collection],
+    now: i64,
+    visible: &[String],
+) -> Vec<Row> {
+    let built = build_all_rows(games, collections, now);
+    let mut rows: Vec<Row> = visible
+        .iter()
+        .filter_map(|id| built.iter().find(|row| &row.id == id).cloned())
+        .collect();
+    if rows.is_empty() && !games.is_empty() {
+        if let Some(row) = built
+            .iter()
+            .find(|row| row.kind == RowKind::All)
+            .or_else(|| built.iter().find(|row| row.kind == RowKind::Apps))
+        {
+            rows.push(row.clone());
+        }
+    }
+    rows
+}
+
+/// Все непустые ряды в каноническом порядке, без фильтра по
+/// конфигу: все игры, продолжить, избранное, свои коллекции,
+/// закреплённые приложения, умные ряды (забытые / почти
+/// пройдено / бэклог), вдвоём на одном экране, топ жанров,
+/// затем ряды источников. Приложения (is_app) живут только в
+/// своём ряду. Порядок внутри рядов источников — как в
+/// библиотеке (sort_console: недавно игравшиеся первыми).
+fn build_all_rows(games: &[Game], collections: &[Collection], now: i64) -> Vec<Row> {
     let mut rows = Vec::new();
     let alpha = |a: &usize, b: &usize| {
         games[*a]
@@ -180,6 +472,16 @@ pub fn build_rows_at(games: &[Game], collections: &[Collection], now: i64) -> Ve
             .to_lowercase()
             .cmp(&games[*b].title.to_lowercase())
     };
+
+    // «Все игры»: недавно игравшиеся первыми, ни разу не
+    // запускавшиеся — следом по алфавиту (AllSort::LastPlayed,
+    // как сортировка экрана «Все игры»; сам экран-сетка остаётся
+    // со своим дефолтом по алфавиту). Для горизонтального ряда
+    // недавние важнее алфавита: актуальное — слева без листания.
+    let all = all_games_indices_filtered(games, AllSort::LastPlayed, None, None, None);
+    if !all.is_empty() {
+        rows.push(Row::new(RowKind::All, all));
+    }
 
     let mut continue_indices: Vec<usize> = games
         .iter()
@@ -740,29 +1042,120 @@ mod tests {
         vec![cyber, dota, hades, local, browser, epic, shortcut]
     }
 
+    fn ids(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|r| r.id.as_str()).collect()
+    }
+
     #[test]
-    fn rows_hide_empty_and_order_continue_by_recency() {
+    fn default_rows_are_all_and_favorites_only() {
         let games = library();
+        // Дефолт v0.6.3: только «Все игры» и «Избранное», без
+        // автоматического распределения по источникам/умным рядам.
         let rows = build_rows(&games);
-        let kinds: Vec<RowKind> = rows.iter().map(|r| r.kind).collect();
-        // GOG и Xbox пусты — рядов нет.
+        assert_eq!(ids(&rows), vec!["all", "favorites"]);
+        // «Все игры»: недавно игравшиеся первыми (Dota 500,
+        // Cyberpunk 300, Apex 100), не запускавшиеся — по алфавиту.
+        assert_eq!(rows[0].indices, vec![1, 0, 3, 6, 5, 2, 4]);
+        assert_eq!(rows[1].indices, vec![0]);
+    }
+
+    #[test]
+    fn enabled_rows_follow_config_order_and_hide_empty() {
+        let games = library();
+        // Порядок конфига = порядок в библиотеке, пустые (GOG,
+        // Xbox) скрыты даже будучи включёнными.
+        let visible: Vec<String> = [
+            "browser",
+            "continue",
+            "gog",
+            "favorites",
+            "backlog",
+            "steam",
+            "xbox",
+            "epic",
+            "local",
+        ]
+        .iter()
+        .map(|id| id.to_string())
+        .collect();
+        let rows = build_rows_at(&games, &[], 0, &visible);
         assert_eq!(
-            kinds,
+            ids(&rows),
             vec![
-                RowKind::Continue,
-                RowKind::Favorites,
-                RowKind::Backlog,
-                RowKind::Steam,
-                RowKind::Epic,
-                RowKind::Local,
-                RowKind::Browser
+                "browser",
+                "continue",
+                "favorites",
+                "backlog",
+                "steam",
+                "epic",
+                "local"
             ]
         );
         // Продолжить: Dota (500), Cyberpunk (300), Apex (100).
-        assert_eq!(rows[0].indices, vec![1, 0, 3]);
-        assert_eq!(rows[1].indices, vec![0]);
+        assert_eq!(rows[1].indices, vec![1, 0, 3]);
         // Steam-ряд включает не-Steam ярлык.
-        assert_eq!(rows[3].indices, vec![0, 1, 2, 6]);
+        assert_eq!(rows[4].indices, vec![0, 1, 2, 6]);
+    }
+
+    #[test]
+    fn empty_favorites_hidden_and_fallback_keeps_a_row() {
+        let mut games = library();
+        games[0].favorite = false;
+        // Пустое включённое «Избранное» скрыто, остаётся один ряд.
+        let rows = build_rows(&games);
+        assert_eq!(ids(&rows), vec!["all"]);
+        // Включено только пустое избранное — fallback «Все игры»,
+        // библиотека без рядов не остаётся.
+        let rows = build_rows_at(&games, &[], 0, &["favorites".to_string()]);
+        assert_eq!(ids(&rows), vec!["all"]);
+        // В библиотеке только приложения: «Все игры» пуст,
+        // fallback — ряд приложений.
+        let mut app = Game::local(PathBuf::from("/apps/discord.exe"));
+        app.title = "Discord".into();
+        app.is_app = true;
+        let rows = build_rows(&[app]);
+        assert_eq!(ids(&rows), vec!["apps"]);
+        // Совсем пустая библиотека — рядов нет.
+        assert!(build_rows(&[]).is_empty());
+    }
+
+    #[test]
+    fn sanitize_toggle_and_move_library_rows() {
+        // Дубли/мусор убраны, жанр нормализован, порядок сохранён.
+        assert_eq!(
+            sanitize_library_rows(vec![
+                " steam ".into(),
+                "steam".into(),
+                "мусор".into(),
+                "genre:RPG".into(),
+                "collection:".into(),
+                "collection:c1".into(),
+                "genre:".into(),
+            ]),
+            vec!["steam", "genre:rpg", "collection:c1"]
+        );
+        // Пустой/полностью мусорный список — fallback «Все игры».
+        assert_eq!(sanitize_library_rows(vec![]), vec!["all"]);
+        assert_eq!(sanitize_library_rows(vec!["нет".into()]), vec!["all"]);
+        // Toggle: включение — в конец, последний ряд не выключить.
+        let visible = default_library_rows();
+        assert_eq!(
+            toggle_library_row(&visible, "steam").unwrap(),
+            vec!["all", "favorites", "steam"]
+        );
+        assert_eq!(
+            toggle_library_row(&visible, "all").unwrap(),
+            vec!["favorites"]
+        );
+        assert_eq!(toggle_library_row(&["all".to_string()], "all"), None);
+        // Move: своп с соседом, края и выключенные — без изменений.
+        let visible: Vec<String> = ["all", "favorites", "steam"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        assert_eq!(move_library_row(&visible, "steam", -1)[1], "steam");
+        assert_eq!(move_library_row(&visible, "all", -1), visible);
+        assert_eq!(move_library_row(&visible, "epic", 1), visible);
     }
 
     #[test]
@@ -801,7 +1194,7 @@ mod tests {
             game.last_played = Some(i as i64);
             games.push(game);
         }
-        let rows = build_rows(&games);
+        let rows = build_rows_at(&games, &[], 0, &["continue".to_string()]);
         assert_eq!(rows[0].kind, RowKind::Continue);
         assert_eq!(rows[0].indices.len(), CONTINUE_LIMIT);
         // Самая недавняя — первая.
@@ -852,6 +1245,7 @@ mod tests {
     #[test]
     fn row_ids_round_trip() {
         for kind in [
+            RowKind::All,
             RowKind::Continue,
             RowKind::Favorites,
             RowKind::Apps,
@@ -895,7 +1289,24 @@ mod tests {
             name: "Вечером".into(),
             game_ids: vec!["steam:2".into(), "steam:1".into()],
         }];
-        let rows = build_rows_at(&games, &collections, now);
+        // Коллекция по умолчанию выключена: в дефолтных рядах её нет.
+        let default_rows = build_rows_at(&games, &collections, now, &default_library_rows());
+        assert!(default_rows.iter().all(|r| r.id != "collection:c1"));
+        // Включённые явно — все умные/коллекция/приложения/жанр.
+        let visible: Vec<String> = [
+            "collection:c1",
+            "apps",
+            "forgotten",
+            "almost_done",
+            "backlog",
+            "coop",
+            "genre:rpg",
+            "local",
+        ]
+        .iter()
+        .map(|id| id.to_string())
+        .collect();
+        let rows = build_rows_at(&games, &collections, now, &visible);
         let by_id = |id: &str| rows.iter().find(|r| r.id == id).map(|r| r.indices.clone());
         assert_eq!(by_id("collection:c1"), Some(vec![1, 0]));
         assert_eq!(by_id("apps"), Some(vec![3]));
@@ -921,5 +1332,41 @@ mod tests {
         );
         assert!(is_coop_category("Кооператив"));
         assert!(!is_coop_category("Single-player"));
+    }
+
+    #[test]
+    fn candidates_enabled_first_then_disabled_canonical() {
+        let games = library();
+        let collections = vec![Collection {
+            id: "c1".into(),
+            name: "Вечером".into(),
+            game_ids: vec!["steam:570".into()],
+        }];
+        // Включены избранное + жанр, которого сейчас нет:
+        // жанр остаётся кандидатом с нулём, коллекция выключена
+        // по умолчанию, встроенные — все, даже пустые (GOG).
+        let visible: Vec<String> = ["favorites", "genre:стратегия"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let candidates = row_candidates(&games, &collections, 0, &visible);
+        assert_eq!(candidates[0].id, "favorites");
+        assert!(candidates[0].enabled && candidates[0].count == 1);
+        assert_eq!(candidates[1].id, "genre:стратегия");
+        assert!(candidates[1].enabled && candidates[1].count == 0);
+        assert_eq!(candidates[2].id, "all");
+        assert!(!candidates[2].enabled);
+        let collection = candidates
+            .iter()
+            .find(|c| c.id == "collection:c1")
+            .expect("коллекция в кандидатах");
+        assert!(!collection.enabled && collection.count == 1);
+        assert_eq!(collection.title.as_deref(), Some("Вечером"));
+        let gog = candidates.iter().find(|c| c.id == "gog").unwrap();
+        assert!(!gog.enabled && gog.count == 0);
+        // Удалённая коллекция в кандидаты не попадает.
+        let visible = vec!["collection:gone".to_string(), "all".to_string()];
+        let candidates = row_candidates(&games, &collections, 0, &visible);
+        assert!(candidates.iter().all(|c| c.id != "collection:gone"));
     }
 }
