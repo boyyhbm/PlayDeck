@@ -65,6 +65,11 @@ pub struct Settings {
     /// Инверсия вертикальной оси стиков навигации.
     #[serde(default)]
     pub invert_stick_y: bool,
+    /// Обмен осей геймпада местами (стик и крестовина): для
+    /// драйверов/Steam Input, которые отдают X как Y и наоборот
+    /// (вправо листает вверх). Клавиатура не затрагивается.
+    #[serde(default)]
+    pub swap_pad_axes: bool,
     /// Лимит кэша арта (обложки + фоны), МБ. 0 — без лимита.
     #[serde(default = "default_art_cache_limit_mb")]
     pub art_cache_limit_mb: u64,
@@ -209,6 +214,7 @@ impl Default for Settings {
             repeat_interval_ms: default_repeat_interval_ms(),
             invert_stick_x: false,
             invert_stick_y: false,
+            swap_pad_axes: false,
             art_cache_limit_mb: default_art_cache_limit_mb(),
             theme_mode: default_theme_mode(),
             accent: default_accent(),
