@@ -412,6 +412,7 @@ impl PlayDeck {
                     self.focus_zone = FocusZone::Library;
                     self.last_click = Some((game_idx, now));
                     if double {
+                        self.pending_launch_cause = "двойной клик мыши";
                         self.launch_selected();
                     } else if was_selected {
                         // Клик по выбранной карточке — экран игры.
