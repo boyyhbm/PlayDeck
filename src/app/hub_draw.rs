@@ -76,7 +76,7 @@ impl PlayDeck {
                     .unwrap_or(false);
                 (hovered, hovered && input.pointer.primary_clicked())
             });
-            if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if hovered && self.hover_select() {
                 if let Some(hub) = &mut self.hub {
                     hub.section = *item_section;
                     hub.focus_sections = true;
@@ -217,7 +217,7 @@ impl PlayDeck {
                     .unwrap_or(false);
                 (hovered, hovered && input.pointer.primary_clicked())
             });
-            if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if hovered && self.hover_select() {
                 if let Some(hub) = &mut self.hub {
                     hub.focus = index;
                     hub.focus_sections = false;
@@ -409,6 +409,30 @@ impl PlayDeck {
                     tex
                 }
             };
+            // Мышь в галерее: ховер выбирает снимок, клик
+            // открывает просмотр (как Confirm с геймпада).
+            let (hovered, clicked) = ctx.input(|input| {
+                let hovered = input
+                    .pointer
+                    .latest_pos()
+                    .map(|pos| rect.contains(pos))
+                    .unwrap_or(false);
+                (hovered, hovered && input.pointer.primary_clicked())
+            });
+            if hovered && self.hover_select() && index != focus {
+                if let Some(hub) = &mut self.hub {
+                    hub.focus = index;
+                    hub.focus_sections = false;
+                }
+            }
+            if clicked {
+                if let Some(hub) = &mut self.hub {
+                    hub.focus = index;
+                    hub.focus_sections = false;
+                    hub.gallery_view = Some(index);
+                    hub.gallery_tex = None;
+                }
+            }
             if index == focus {
                 focus_ring(painter, rect, 14, self.theme);
             }
@@ -469,7 +493,7 @@ impl PlayDeck {
                     .unwrap_or(false);
                 (hovered, hovered && input.pointer.primary_clicked())
             });
-            if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if hovered && self.hover_select() {
                 if let Some(menu) = &mut self.power_menu {
                     menu.focus = index;
                 }
@@ -566,13 +590,19 @@ impl PlayDeck {
                 Vec2::new(card_w - 56.0, item_h),
             );
             let focused = index == focus;
-            let clicked = ctx.input(|input| {
-                input
+            let (hovered, clicked) = ctx.input(|input| {
+                let hovered = input
                     .pointer
                     .latest_pos()
-                    .map(|pos| rect.contains(pos) && input.pointer.primary_clicked())
-                    .unwrap_or(false)
+                    .map(|pos| rect.contains(pos))
+                    .unwrap_or(false);
+                (hovered, hovered && input.pointer.primary_clicked())
             });
+            if hovered && self.hover_select() && index != focus {
+                if let Some(picker) = &mut self.collection_picker {
+                    picker.focus = index;
+                }
+            }
             if clicked {
                 clicked_index = Some(index);
             }
