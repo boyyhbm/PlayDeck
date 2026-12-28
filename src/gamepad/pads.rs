@@ -2,7 +2,7 @@
 
 use super::bindings::{button_name, default_binding, ACTIONS};
 use super::calibration::PadCalibration;
-use super::home::HomeCombo;
+use super::dualsense::{self, DualSenseState};
 use super::repeater::{stick_direction, DirectionRepeater};
 use super::{Capture, Nav, PadEvent, PadKind, PadPower};
 use crate::model::Settings;
@@ -47,6 +47,14 @@ impl PadState {
     }
 }
 
+/// Ключ физического геймпада: gilrs или HID-бэкенд DualSense
+/// (WGI по Bluetooth его часто не видит, dualsense.rs).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PadKey {
+    Gilrs(GamepadId),
+    HidDualSense,
+}
+
 /// Сколько держать Confirm, чтобы открылось меню игры вместо запуска.
 pub const CONFIRM_HOLD_SECS: f32 = 0.55;
 /// Порог триггера для быстрой прокрутки.
@@ -77,8 +85,8 @@ pub struct Gamepads {
     /// Последняя нажатая кнопка — для переназначения.
     pub last_pressed: Option<Button>,
     pub ff_supported: bool,
-    pads: HashMap<GamepadId, PadState>,
-    last_active: Option<GamepadId>,
+    pads: HashMap<PadKey, PadState>,
+    last_active: Option<PadKey>,
     /// Сколько геймпадов подключено сейчас.
     pub connected_count: usize,
     /// Заряд/подключение последнего активного (`None` — gilrs не знает).
@@ -86,7 +94,7 @@ pub struct Gamepads {
     /// События подключения/отключения с прошлого опроса.
     events: Vec<PadEvent>,
     /// Известные геймпады прошлого опроса: id -> (имя, вид).
-    known: HashMap<GamepadId, (String, PadKind)>,
+    known: HashMap<PadKey, (String, PadKind)>,
     /// Первый опрос задаёт базовый набор без тостов: геймпад,
     /// подключённый до запуска, виден в статус-баре, а не тостом.
     baseline_done: bool,
@@ -99,6 +107,13 @@ pub struct Gamepads {
     /// должен жить до конца паттерна, иначе драйвер может оборвать
     /// импульс при Drop. Чистятся по дедлайну в poll/vibrate.
     active_effects: Vec<(gilrs::ff::Effect, Instant)>,
+    /// Снимки DualSense из HID-бэкенда (Windows; на других
+    /// платформах канал молчит, gilrs видит DualSense сам).
+    hid_rx: std::sync::mpsc::Receiver<Option<DualSenseState>>,
+    /// HID-DualSense сейчас присутствует (для дедупа с gilrs).
+    hid_present: bool,
+    /// Дедуп уже залогирован (не спамить каждую синхронизацию).
+    hid_dedup_logged: bool,
     /// Повторные попытки инициализации gilrs, если первая упала
     /// (драйвер/служба могли стартовать позже приложения).
     next_init_retry: Option<Instant>,
@@ -145,6 +160,9 @@ impl Gamepads {
             last_sync: None,
             ff_error_logged: false,
             active_effects: Vec::new(),
+            hid_rx: dualsense::subscribe(),
+            hid_present: false,
+            hid_dedup_logged: false,
             next_init_retry,
             init_attempts: 0,
         }
@@ -235,13 +253,13 @@ impl Gamepads {
         let deadzone = settings.deadzone;
         // Сначала последний активный, затем остальные.
         let mut states: Vec<&PadState> = Vec::new();
-        if let Some(id) = self.last_active {
-            if let Some(state) = self.pads.get(&id) {
+        if let Some(id) = &self.last_active {
+            if let Some(state) = self.pads.get(id) {
                 states.push(state);
             }
         }
         for (id, state) in &self.pads {
-            if Some(*id) != self.last_active {
+            if Some(id) != self.last_active.as_ref() {
                 states.push(state);
             }
         }
@@ -307,12 +325,13 @@ impl Gamepads {
 
     /// Опрос событий каждый кадр. dt — секунды с прошлого кадра.
     pub fn poll(&mut self, dt: f32, settings: &Settings, capture: Capture) -> Vec<Nav> {
-        let actions = Vec::new();
         self.prune_effects();
         self.retry_init_if_due();
-        let Some(gilrs) = &mut self.gilrs else {
-            return actions;
-        };
+        if self.gilrs.is_none() {
+            // gilrs не поднялся, но HID-DualSense может работать.
+            return self.poll_events(dt, settings, capture);
+        }
+        let gilrs = self.gilrs.as_mut().expect("gilrs проверен выше");
         // Синхронизация списка подключённых — раз в 500 мс, а не
         // каждый кадр: gilrs.gamepads() + клоны имён + HashMap на
         // кадр были чистой аллокационной работой. События кнопок
@@ -329,7 +348,7 @@ impl Gamepads {
         // значение gilrs может не прийти событием, а калибровка
         // должна видеть реальный покой/смещение с первого кадра.
         type RawAxes = ((f32, f32), (f32, f32), (f32, f32));
-        let mut connected: HashMap<GamepadId, (String, bool, RawAxes)> = HashMap::new();
+        let mut connected: HashMap<PadKey, (String, bool, RawAxes)> = HashMap::new();
         for (id, pad) in gilrs.gamepads() {
             if pad.is_connected() {
                 let axes = (
@@ -337,15 +356,18 @@ impl Gamepads {
                     (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY)),
                     (pad.value(Axis::LeftZ), pad.value(Axis::RightZ)),
                 );
-                connected.insert(id, (pad.name().to_string(), pad.is_ff_supported(), axes));
+                connected.insert(
+                    PadKey::Gilrs(id),
+                    (pad.name().to_string(), pad.is_ff_supported(), axes),
+                );
             }
         }
         self.connected_count = connected.len();
         // Подключение/отключение на ходу: сравниваем с прошлым
         // опросом. Первый опрос — базовый набор без событий.
-        let now_known: HashMap<GamepadId, (String, PadKind)> = connected
+        let now_known: HashMap<PadKey, (String, PadKind)> = connected
             .iter()
-            .map(|(id, (name, _, _))| (*id, (name.clone(), Self::kind_of(name))))
+            .map(|(id, (name, _, _))| (id.clone(), (name.clone(), Self::kind_of(name))))
             .collect();
         if self.baseline_done {
             for (id, (name, kind)) in &now_known {
@@ -371,7 +393,25 @@ impl Gamepads {
         self.known = now_known;
         // Отключение выбрасывает состояние целиком вместе с
         // калибровкой: переподключение калибруется заново.
-        self.pads.retain(|id, _| connected.contains_key(id));
+        // Дедуп: если gilrs DualSense видит (USB), HID-копия того
+        // же физического геймпада подавляется, иначе каждое
+        // нажатие приходило бы дважды.
+        let gilrs_has_dualsense = connected
+            .values()
+            .any(|(name, _, _)| Self::kind_of(name) == PadKind::DualSense);
+        if gilrs_has_dualsense && self.pads.contains_key(&PadKey::HidDualSense) {
+            self.pads.remove(&PadKey::HidDualSense);
+            if !self.hid_dedup_logged {
+                self.hid_dedup_logged = true;
+                crate::log::info(
+                    "DualSense виден через gilrs, HID-бэкенд для него подавлен (дедуп)",
+                );
+            }
+        }
+        self.pads.retain(|id, _| match id {
+            PadKey::Gilrs(_) => connected.contains_key(id),
+            PadKey::HidDualSense => self.hid_present && !gilrs_has_dualsense,
+        });
         for (id, (name, ff, axes)) in &connected {
             // Новое состояние или созданное событием Connected до
             // синхронизации (имя ещё пустое): сырые оси нужно
@@ -382,7 +422,7 @@ impl Gamepads {
                 .get(id)
                 .map(|state| state.name.is_empty())
                 .unwrap_or(true);
-            let state = self.pads.entry(*id).or_default();
+            let state = self.pads.entry(id.clone()).or_default();
             state.kind = Self::kind_of(name);
             state.name = name.clone();
             state.ff_supported = *ff;
@@ -404,10 +444,10 @@ impl Gamepads {
             .unwrap_or(true);
         if power_due {
             self.last_power_poll = Some(Instant::now());
-            let powers: Vec<(GamepadId, Option<PadPower>)> = gilrs
+            let powers: Vec<(PadKey, Option<PadPower>)> = gilrs
                 .gamepads()
                 .filter(|(_, pad)| pad.is_connected())
-                .map(|(id, pad)| (id, PadPower::from_gilrs(pad.power_info())))
+                .map(|(id, pad)| (PadKey::Gilrs(id), PadPower::from_gilrs(pad.power_info())))
                 .collect();
             for (id, power) in powers {
                 if let Some(state) = self.pads.get_mut(&id) {
@@ -417,24 +457,161 @@ impl Gamepads {
         }
         if self
             .last_active
-            .map(|id| !connected.contains_key(&id))
+            .as_ref()
+            .map(|id| !self.pads.contains_key(id))
             .unwrap_or(true)
         {
-            self.last_active = connected.keys().next().copied();
+            self.last_active = self.pads.keys().next().cloned();
         }
 
         self.poll_events(dt, settings, capture)
+    }
+
+    /// Нажатие/отпускание кнопки любого бэкенда (gilrs или
+    /// HID-DualSense): одна логика навигации, Confirm при
+    /// отпускании и предохранителей.
+    fn apply_button(
+        &mut self,
+        key: &PadKey,
+        button: Button,
+        pressed: bool,
+        settings: &Settings,
+        capture: Capture,
+        actions: &mut Vec<Nav>,
+    ) {
+        let nav = Self::action_for(button, settings);
+        if pressed {
+            self.last_active = Some(key.clone());
+            self.last_pressed = Some(button);
+            if let Some(state) = self.pads.get_mut(key) {
+                state.pressed.insert(button);
+                if nav == Some(Nav::Confirm) && capture == Capture::Normal {
+                    state.confirm_since = Some(Instant::now());
+                    state.confirm_fired_context = false;
+                }
+            }
+            if capture == Capture::Normal {
+                let is_dpad = matches!(
+                    button,
+                    Button::DPadLeft | Button::DPadRight | Button::DPadUp | Button::DPadDown
+                );
+                if !is_dpad {
+                    if let Some(nav) = nav {
+                        if nav != Nav::Confirm {
+                            actions.push(nav);
+                        }
+                    }
+                }
+            } else if nav == Some(Nav::Back) {
+                actions.push(Nav::Back);
+            }
+        } else {
+            let mut fire_confirm = false;
+            if let Some(state) = self.pads.get_mut(key) {
+                state.pressed.remove(&button);
+                if nav == Some(Nav::Confirm) {
+                    fire_confirm = state.confirm_since.is_some() && !state.confirm_fired_context;
+                    state.confirm_since = None;
+                    state.confirm_fired_context = false;
+                }
+            }
+            if fire_confirm && capture == Capture::Normal {
+                self.last_active = Some(key.clone());
+                actions.push(Nav::Confirm);
+            }
+        }
+    }
+
+    /// Снимки DualSense-HID: дифф кнопок в ту же логику, оси —
+    /// в состояние геймпада (калибровка общая). Дедуп с gilrs
+    /// делается в синхронизации списка: если gilrs DualSense
+    /// видит, HID-состояние не создаётся.
+    fn poll_hid(&mut self, settings: &Settings, capture: Capture, actions: &mut Vec<Nav>) {
+        let mut latest: Option<Option<DualSenseState>> = None;
+        while let Ok(snapshot) = self.hid_rx.try_recv() {
+            latest = Some(snapshot);
+        }
+        let Some(snapshot) = latest else {
+            return;
+        };
+        let key = PadKey::HidDualSense;
+        match snapshot {
+            None => {
+                if self.hid_present {
+                    self.hid_present = false;
+                    self.pads.remove(&key);
+                    if self.last_active.as_ref() == Some(&key) {
+                        self.last_active = self.pads.keys().next().cloned();
+                    }
+                    self.events.push(PadEvent::Disconnected {
+                        name: "DualSense".into(),
+                        kind: PadKind::DualSense,
+                    });
+                    crate::log::info("DualSense HID: отключён");
+                }
+            }
+            Some(state) => {
+                let gilrs_has_dualsense = self.pads.iter().any(|(id, pad)| {
+                    matches!(id, PadKey::Gilrs(_)) && pad.kind == PadKind::DualSense
+                });
+                if gilrs_has_dualsense {
+                    return;
+                }
+                if !self.hid_present {
+                    self.hid_present = true;
+                    let entry = self.pads.entry(key.clone()).or_default();
+                    entry.kind = PadKind::DualSense;
+                    entry.name = "DualSense".into();
+                    entry.left_stick = state.left_stick;
+                    entry.right_stick = state.right_stick;
+                    entry.triggers = state.triggers;
+                    self.events.push(PadEvent::Connected {
+                        name: "DualSense".into(),
+                        kind: PadKind::DualSense,
+                    });
+                    crate::log::info("DualSense HID: подключён напрямую по HID (WGI его не видит)");
+                }
+                let prev_pressed = self
+                    .pads
+                    .get(&key)
+                    .map(|pad| pad.pressed.clone())
+                    .unwrap_or_default();
+                for button in state.pressed.difference(&prev_pressed) {
+                    self.apply_button(&key, *button, true, settings, capture, actions);
+                }
+                for button in prev_pressed.difference(&state.pressed) {
+                    self.apply_button(&key, *button, false, settings, capture, actions);
+                }
+                let stick_active = [state.left_stick, state.right_stick]
+                    .iter()
+                    .any(|(x, y)| x.abs() > 0.35 || y.abs() > 0.35);
+                if stick_active {
+                    self.last_active = Some(key.clone());
+                }
+                if let Some(entry) = self.pads.get_mut(&key) {
+                    entry.left_stick = state.left_stick;
+                    entry.right_stick = state.right_stick;
+                    entry.triggers = state.triggers;
+                }
+                self.connected_count = self.pads.len();
+            }
+        }
     }
 
     /// События кнопок/осей и повторители — каждый кадр, без
     /// синхронизации списка подключённых.
     fn poll_events(&mut self, dt: f32, settings: &Settings, capture: Capture) -> Vec<Nav> {
         let mut actions = Vec::new();
-        let Some(gilrs) = &mut self.gilrs else {
-            return actions;
-        };
-        while let Some(event) = gilrs.next_event() {
-            let id = event.id;
+        // События gilrs собираем сначала: borrow gilrs нельзя
+        // держать, пока apply_button трогает self.
+        let mut gilrs_events = Vec::new();
+        if let Some(gilrs) = &mut self.gilrs {
+            while let Some(event) = gilrs.next_event() {
+                gilrs_events.push(event);
+            }
+        }
+        for event in gilrs_events {
+            let id = PadKey::Gilrs(event.id);
             match event.event {
                 EventType::Connected => {
                     // Состояние сразу, не дожидаясь синхронизации
@@ -442,7 +619,7 @@ impl Gamepads {
                     // теряются, калибровка стартует с подключения.
                     // Имя/вид/сырые оси дозаполнит ближайшая
                     // синхронизация; тост — тоже она (known).
-                    self.pads.entry(id).or_default();
+                    self.pads.entry(id.clone()).or_default();
                     continue;
                 }
                 EventType::Disconnected => {
@@ -450,8 +627,8 @@ impl Gamepads {
                     // сбрасываем повторители: «залипшее» направление
                     // отключённого геймпада не листает дальше.
                     self.pads.remove(&id);
-                    if self.last_active == Some(id) {
-                        self.last_active = self.pads.keys().next().copied();
+                    if self.last_active.as_ref() == Some(&id) {
+                        self.last_active = self.pads.keys().next().cloned();
                     }
                     self.repeater.reset();
                     self.page_repeater.reset();
@@ -464,53 +641,10 @@ impl Gamepads {
             }
             match event.event {
                 EventType::ButtonPressed(button, _) => {
-                    self.last_active = Some(id);
-                    self.last_pressed = Some(button);
-                    let nav = Self::action_for(button, settings);
-                    if let Some(state) = self.pads.get_mut(&id) {
-                        state.pressed.insert(button);
-                        if nav == Some(Nav::Confirm) && capture == Capture::Normal {
-                            // Confirm срабатывает при отпускании, а
-                            // удержание открывает меню игры.
-                            state.confirm_since = Some(Instant::now());
-                            state.confirm_fired_context = false;
-                        }
-                    }
-                    if capture == Capture::Normal {
-                        let is_dpad = matches!(
-                            button,
-                            Button::DPadLeft
-                                | Button::DPadRight
-                                | Button::DPadUp
-                                | Button::DPadDown
-                        );
-                        if !is_dpad {
-                            if let Some(nav) = nav {
-                                if nav != Nav::Confirm {
-                                    actions.push(nav);
-                                }
-                            }
-                        }
-                    } else if nav == Some(Nav::Back) {
-                        actions.push(Nav::Back);
-                    }
+                    self.apply_button(&id, button, true, settings, capture, &mut actions);
                 }
                 EventType::ButtonReleased(button, _) => {
-                    let nav = Self::action_for(button, settings);
-                    let mut fire_confirm = false;
-                    if let Some(state) = self.pads.get_mut(&id) {
-                        state.pressed.remove(&button);
-                        if nav == Some(Nav::Confirm) {
-                            fire_confirm =
-                                state.confirm_since.is_some() && !state.confirm_fired_context;
-                            state.confirm_since = None;
-                            state.confirm_fired_context = false;
-                        }
-                    }
-                    if fire_confirm && capture == Capture::Normal {
-                        self.last_active = Some(id);
-                        actions.push(Nav::Confirm);
-                    }
+                    self.apply_button(&id, button, false, settings, capture, &mut actions);
                 }
                 EventType::AxisChanged(axis, value, _) => {
                     let mut calibrated = 0.0;
@@ -540,12 +674,15 @@ impl Gamepads {
                     // устаревшее смещение при подключении активный
                     // геймпад не перехватывает.
                     if calibrated.abs() > 0.35 {
-                        self.last_active = Some(id);
+                        self.last_active = Some(id.clone());
                     }
                 }
                 _ => {}
             }
         }
+
+        // DualSense напрямую по HID (Bluetooth на Windows).
+        self.poll_hid(settings, capture, &mut actions);
 
         // Калибровка осей каждый кадр по сырым значениям, в том
         // числе в тестере: покой нужно наблюдать, а устаревшее
@@ -570,7 +707,7 @@ impl Gamepads {
         }
 
         // Публичное состояние — последнего активного геймпада.
-        match self.last_active.and_then(|id| self.pads.get(&id)) {
+        match self.last_active.as_ref().and_then(|id| self.pads.get(id)) {
             Some(state) => {
                 self.kind = state.kind;
                 self.name = Some(state.name.clone());
@@ -620,15 +757,6 @@ impl Gamepads {
         actions
     }
 
-    /// Удерживается ли «домашняя» комбинация на любом геймпаде
-    /// (кнопки одного геймпада, не смесь двух). Работает и когда
-    /// окно PlayDeck без фокуса: gilrs читает геймпад в фоне,
-    /// пока игра запущена. Guide могут перехватить Game Bar /
-    /// Steam — тогда сработает запасная Select+Start.
-    pub fn home_combo_held(&self, combo: HomeCombo) -> bool {
-        self.pads.values().any(|state| combo.held(&state.pressed))
-    }
-
     /// Забрать события подключения/отключения для тостов.
     pub fn take_events(&mut self) -> Vec<PadEvent> {
         std::mem::take(&mut self.events)
@@ -646,7 +774,7 @@ impl Gamepads {
             .filter(|(_, gp)| gp.is_connected() && gp.is_ff_supported())
             .map(|(id, _)| id)
             .collect();
-        if let Some(active) = self.last_active {
+        if let Some(PadKey::Gilrs(active)) = self.last_active {
             if ids.contains(&active) {
                 ids = vec![active];
             }
