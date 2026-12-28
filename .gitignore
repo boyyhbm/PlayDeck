@@ -1,7 +1,8 @@
 /target
 *.pdb
 .DS_Store
-assets/fonts/Onest-*.ttf
+assets/fonts/InterTight-*.ttf
+assets/fonts/Unbounded-*.ttf
 docs/*.png
 !docs/favicon.png
 assets/icon.ico
