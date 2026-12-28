@@ -169,6 +169,9 @@ impl PlayDeck {
             perf_log_at: Instant::now(),
             repaint_floor: false,
             fast_frames: 0,
+            repaint_mode: RepaintMode::Active,
+            return_focus_pending_since: None,
+            last_focus_reclaim: None,
             #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             perf_warmed: false,
             instance_guard,
@@ -200,6 +203,8 @@ impl PlayDeck {
             edge_bump: None,
             prev_pad_pressed: HashSet::new(),
             last_confirm_press: None,
+            confirm_launch_latched: false,
+            pending_launch_cause: "ui",
             uninstall_confirm_armed: None,
             library_revision: 0,
             hub_items_cache: None,

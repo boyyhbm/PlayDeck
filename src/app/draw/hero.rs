@@ -432,6 +432,7 @@ impl PlayDeck {
             play_color,
         );
         if resp.clicked() {
+            self.pending_launch_cause = "клик мыши";
             self.launch_selected();
         }
         // Кнопка «Подробнее» — экран игры: стекло, как чипы.
