@@ -40,15 +40,31 @@ impl PlayDeck {
         };
 
         self.draw_background(&painter, rect, deep, glow);
-        // Свой фон из галереи скриншотов поверх процедурного.
-        if let Some(tex) = self.custom_backdrop_texture(ctx) {
-            painter.image(
-                tex.id(),
-                rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                alpha(Color32::WHITE, 130),
-            );
-            painter.rect_filled(rect, CornerRadius::ZERO, alpha(self.theme.bg, 70));
+        // Свой фон из галереи скриншотов поверх процедурного,
+        // в том же стиле, что и арт игры: акцентом, во весь
+        // экран или никак.
+        if self.lib.settings().backdrop_style != "none" {
+            if let Some(tex) = self.custom_backdrop_texture(ctx) {
+                if self.lib.settings().backdrop_style == "full" {
+                    painter.image(
+                        tex.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        alpha(Color32::WHITE, 130),
+                    );
+                    painter.rect_filled(rect, CornerRadius::ZERO, alpha(self.theme.bg, 70));
+                } else {
+                    widgets::draw_cover_image_masked(
+                        &painter,
+                        widgets::accent_zone(rect),
+                        &tex,
+                        200,
+                        0.5,
+                        1.0,
+                        0.0,
+                    );
+                }
+            }
         }
         self.draw_top_bar(ui, rect);
 

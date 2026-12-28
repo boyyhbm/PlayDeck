@@ -134,9 +134,17 @@ impl PlayDeck {
 
         // Мягкая вуаль под hero-текстом без жёстких краёв панели:
         // плотная слева, растворяется к арту справа.
-        let panel_alpha = match self.current_frame_brightness() {
-            Some(b) => (self.theme.backdrop_shade_alpha(b) / 2 + 34).min(175),
-            None => 84,
+        // В акцентном режиме и без арта hero-текст лежит на
+        // спокойном фоне темы: вуаль нужна лишь лёгкая, на
+        // случай длинного названия поверх края акцентной зоны.
+        let calm_bg = self.lib.settings().backdrop_style != "full";
+        let panel_alpha = if calm_bg {
+            44
+        } else {
+            match self.current_frame_brightness() {
+                Some(b) => (self.theme.backdrop_shade_alpha(b) / 2 + 34).min(175),
+                None => 84,
+            }
         };
         gradient_rect(
             &painter,
@@ -158,7 +166,7 @@ impl PlayDeck {
         // Без арта правая половина hero — не пустота: стеклянная
         // панель с монограммой, паттерном по хэшу названия и
         // статистикой игры.
-        if self.current_frame().is_none() {
+        if self.current_frame().is_none() || self.lib.settings().backdrop_style == "none" {
             if let Some(game) = self.lib.library().games.get(self.selected) {
                 let panel = Rect::from_min_max(
                     Pos2::new(content.right() - content.width() * 0.34, at(96.0)),

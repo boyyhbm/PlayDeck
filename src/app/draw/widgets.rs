@@ -283,18 +283,11 @@ pub(in crate::app) fn cover_monogram(title: &str) -> String {
 
 /// Картинка «cover» на весь прямоугольник с Ken Burns и параллаксом
 /// (parallax — сдвиг центра в UV, см. parallax_offset).
-pub(in crate::app) fn draw_cover_image(
-    painter: &egui::Painter,
-    rect: Rect,
-    tex: &TextureHandle,
-    alpha_u8: u8,
-    phase: f32,
-    dir: f32,
-    parallax: f32,
-) {
+/// UV-окно cover-картинки с Ken Burns и параллаксом.
+fn cover_uv(rect: Rect, tex: &TextureHandle, phase: f32, dir: f32, parallax: f32) -> Option<Rect> {
     let img = tex.size_vec2();
-    if img.x <= 0.0 || img.y <= 0.0 {
-        return;
+    if img.x <= 0.0 || img.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
     }
     let rect_aspect = rect.width() / rect.height();
     let img_aspect = img.x / img.y;
@@ -309,7 +302,24 @@ pub(in crate::app) fn draw_cover_image(
     let pan = ken_burns_pan(phase, dir);
     let cx = (0.5 + pan + parallax).clamp(uv_w / 2.0, 1.0 - uv_w / 2.0);
     let cy = (0.46 + pan * 0.4).clamp(uv_h / 2.0, 1.0 - uv_h / 2.0);
-    let uv = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(uv_w, uv_h));
+    Some(Rect::from_center_size(
+        Pos2::new(cx, cy),
+        Vec2::new(uv_w, uv_h),
+    ))
+}
+
+pub(in crate::app) fn draw_cover_image(
+    painter: &egui::Painter,
+    rect: Rect,
+    tex: &TextureHandle,
+    alpha_u8: u8,
+    phase: f32,
+    dir: f32,
+    parallax: f32,
+) {
+    let Some(uv) = cover_uv(rect, tex, phase, dir, parallax) else {
+        return;
+    };
     let color = Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8);
     let mut mesh = egui::epaint::Mesh::with_texture(tex.id());
     for (pos, uv_pos) in [
@@ -325,6 +335,76 @@ pub(in crate::app) fn draw_cover_image(
         });
     }
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Акцентная зона арта выбранной игры: верхняя правая часть
+/// экрана, края растворяются в фон темы (см.
+/// draw_cover_image_masked). Библиотека и экран игры делят одну
+/// геометрию, чтобы арт не прыгал при переходе между ними.
+pub(in crate::app) fn accent_zone(rect: Rect) -> Rect {
+    let layout = library_layout(rect);
+    Rect::from_min_max(
+        Pos2::new(rect.left() + rect.width() * 0.34, rect.top()),
+        Pos2::new(rect.right(), layout.rows_top + rect.height() * 0.06),
+    )
+}
+
+/// Cover-картинка в акцентной зоне с мягким растворением левого
+/// и нижнего краёв в фон темы (как арт игры в PS5): сетка вершин,
+/// альфа каждой — произведение smoothstep-рамп слева и снизу.
+/// Правый и верхний края уходят за экран без шва. Зона заметно
+/// меньше экрана, поэтому fill-rate ниже полноэкранного фона.
+pub(in crate::app) fn draw_cover_image_masked(
+    painter: &egui::Painter,
+    rect: Rect,
+    tex: &TextureHandle,
+    alpha_u8: u8,
+    phase: f32,
+    dir: f32,
+    parallax: f32,
+) {
+    let Some(uv) = cover_uv(rect, tex, phase, dir, parallax) else {
+        return;
+    };
+    // Растворение: слева — 55% ширины зоны, снизу — 60% высоты.
+    // Арт читается акцентом справа сверху и полностью исчезает
+    // к hero-тексту слева и к рядам снизу.
+    const COLS: usize = 28;
+    const ROWS: usize = 18;
+    let mut mesh = egui::epaint::Mesh::with_texture(tex.id());
+    for j in 0..=ROWS {
+        let fy = j as f32 / ROWS as f32;
+        // 1 сверху, 0 у нижнего края зоны.
+        let bottom = smoothstep(((1.0 - fy) / 0.60).clamp(0.0, 1.0));
+        for i in 0..=COLS {
+            let fx = i as f32 / COLS as f32;
+            let left = smoothstep((fx / 0.55).clamp(0.0, 1.0));
+            let a = (alpha_u8 as f32 * left * bottom).round() as u8;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(
+                    rect.left() + rect.width() * fx,
+                    rect.top() + rect.height() * fy,
+                ),
+                uv: Pos2::new(uv.left() + uv.width() * fx, uv.top() + uv.height() * fy),
+                color: Color32::from_rgba_unmultiplied(255, 255, 255, a),
+            });
+        }
+    }
+    for j in 0..ROWS {
+        for i in 0..COLS {
+            let base = (j * (COLS + 1) + i) as u32;
+            let stride = (COLS + 1) as u32;
+            mesh.indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + stride,
+                base + 1,
+                base + stride + 1,
+                base + stride,
+            ]);
+        }
+    }
     painter.add(Shape::mesh(mesh));
 }
 
