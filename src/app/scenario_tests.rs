@@ -728,18 +728,29 @@ fn repaint_active_is_vsync_paced_not_timer_capped() {
     // Активный интерфейс: перерисовка сразу, темп задаёт vsync
     // дисплея (144/240 Гц не режутся таймером 16 мс).
     app.last_input = Instant::now();
-    assert_eq!(app.repaint_interval(true), None);
-    // Без фокуса — редкий троттлинг.
+    assert_eq!(app.repaint_mode(true).interval(), None);
+    // Без фокуса, но со свежим вводом (пользователь вернулся
+    // после игры, ОС фокус не отдала) — активный режим, не
+    // троттлинг 500 мс (регрессия «3 fps после FC 27»).
+    assert_eq!(app.repaint_mode(false).interval(), None);
+    // Без фокуса и без ввода — редкий троттлинг.
+    app.last_input = Instant::now() - Duration::from_secs(30);
     assert_eq!(
-        app.repaint_interval(false),
+        app.repaint_mode(false).interval(),
         Some(Duration::from_millis(500))
     );
     // Долгий покой без видимого фона — 120 мс, не busy-loop.
     app.last_input = Instant::now() - Duration::from_secs(30);
-    assert_eq!(app.repaint_interval(true), Some(Duration::from_millis(120)));
+    assert_eq!(
+        app.repaint_mode(true).interval(),
+        Some(Duration::from_millis(120))
+    );
     // Скринсейверный простой — 250 мс.
     app.last_input = Instant::now() - Duration::from_secs(300);
-    assert_eq!(app.repaint_interval(true), Some(Duration::from_millis(250)));
+    assert_eq!(
+        app.repaint_mode(true).interval(),
+        Some(Duration::from_millis(250))
+    );
 }
 
 /// Headless-бенч кадра библиотеки: update-отрисовка и

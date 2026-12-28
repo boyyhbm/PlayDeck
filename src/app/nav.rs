@@ -795,69 +795,196 @@ impl PlayDeck {
         Some(loaded.frames[self.frame_idx % loaded.frames.len()].clone())
     }
 
-    /// Период перерисовки. `None` — перерисовать сразу:
-    /// темп задаёт vsync дисплея (eframe vsync включён по
-    /// умолчанию), поэтому активный интерфейс идёт в частоту
-    /// монитора — 60, 144 или 240 Гц без judder и без капа
-    /// таймером. Прежние фиксированные 16 мс резали 144/240 Гц
-    /// до ~62 fps, а на Windows ещё и квантовались разрешением
-    /// системного таймера. egui частоту дисплея не отдаёт
-    /// (только размер монитора), поэтому «сразу + vsync» —
-    /// единственный честный способ попасть в развёртку.
-    /// Если vsync не пейсит (драйвер/композитор), update.rs
-    /// включает пол 3 мс по измеренным интервалам — busy-loop
-    /// не будет, а 240 Гц пол не режет.
-    /// Покой: Ken Burns ~30 fps (медленный зум не дёргается,
-    /// CPU не жжётся на 240 кадрах ради миллиметра панорамы);
-    /// троттлинг сильнее — игра запущена, окно без фокуса или
-    /// долгий простой.
-    pub(super) fn repaint_interval(&self, focused: bool) -> Option<Duration> {
-        if self.boot_active() {
-            return None;
-        }
-        if self.any_game_running() || self.home_armed_game.is_some() {
-            // «Кнопка PS» опрашивает геймпад в фоновом потоке и
-            // будит UI при срабатывании: кадры здесь нужны только
-            // наблюдателям процессов, не детекту удержания.
-            // Раньше опрос жил в кадре (50 мс) и умирал, когда
-            // полноэкранная игра перекрывала окно PlayDeck.
-            return Some(Duration::from_millis(if focused { 250 } else { 500 }));
-        }
-        if !focused {
-            return Some(Duration::from_millis(500));
-        }
-        if self.show_settings && self.settings_mode != SettingsMode::List {
-            return None;
-        }
-        // Анимации поверх покоя (тост, переход, вуаль закрытия)
-        // идут в частоту дисплея, а не в idle-троттлинг.
-        // Тост после TTL не очищается из поля, поэтому смотрим
-        // возраст, а не сам факт наличия.
+    /// Режим перерисовки текущего состояния. Чистая логика —
+    /// в `repaint_mode_for`, здесь только собираем входы.
+    pub(super) fn repaint_mode(&self, focused: bool) -> RepaintMode {
         let toast_animating = self
             .toast
             .as_ref()
             .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(6));
-        if toast_animating || self.transition.is_some() || self.close_veil.is_some() {
-            return None;
+        let backdrop_moving = !self.lib.settings().reduce_motion
+            && self.current_frame().is_some()
+            && self.dialog.is_none()
+            && !self.show_settings;
+        repaint_mode_for(RepaintInputs {
+            boot: self.boot_active(),
+            game_running: self.any_game_running(),
+            focused,
+            // Свежий ввод при потерянном фокусе: пользователь уже
+            // вернулся в PlayDeck (геймпад/клавиатура), а ОС фокус
+            // окну не отдала. Интерфейс обязан быть активным, а
+            // watchdog в update вернёт foreground. Во время игры
+            // ввод геймпада — ввод в игру, не в PlayDeck, поэтому
+            // recent_input учитывается только без запущенной игры
+            // (см. repaint_mode_for).
+            recent_input: self.last_input.elapsed() < Duration::from_secs(3),
+            animating: toast_animating
+                || self.transition.is_some()
+                || self.close_veil.is_some()
+                || (self.show_settings && self.settings_mode != SettingsMode::List),
+            idle: self.last_input.elapsed(),
+            backdrop_moving,
+        })
+    }
+}
+
+/// Режим перерисовки интерфейса. Явная машина состояний вместо
+/// россыпи условий: переходы логируются в update, текущий режим
+/// виден в диагностике. Баг v0.6.7: после закрытия игры вручную
+/// окно не получало фокус обратно, и `!focused` навсегда давал
+/// интервал 500 мс — интерфейс работал в ~2-3 fps, хотя
+/// пользователь уже листал библиотеку геймпадом. Плюс троттлинг
+/// «игра запущена» действовал и в фокусе, и от одного факта
+/// вооружения кнопки PS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RepaintMode {
+    /// Активный интерфейс: repaint сразу, темп — vsync.
+    Active,
+    /// Покой с движущимся фоном (Ken Burns ~30 fps).
+    IdleBackdrop,
+    /// Покой без движения фона.
+    Idle,
+    /// Долгий простой / скринсейвер.
+    Screensaver,
+    /// Игра запущена и окно не в фокусе: кадры нужны только
+    /// наблюдателям процессов, детект кнопки PS — в фоне.
+    GameBackground,
+    /// Окно без фокуса и без свежего ввода.
+    Unfocused,
+}
+
+impl RepaintMode {
+    pub(super) fn interval(self) -> Option<Duration> {
+        match self {
+            RepaintMode::Active => None,
+            RepaintMode::IdleBackdrop => Some(Duration::from_millis(33)),
+            RepaintMode::Idle => Some(Duration::from_millis(120)),
+            RepaintMode::Screensaver => Some(Duration::from_millis(250)),
+            RepaintMode::GameBackground | RepaintMode::Unfocused => {
+                Some(Duration::from_millis(500))
+            }
         }
-        let idle = self.last_input.elapsed();
-        if idle > Duration::from_secs(180) {
-            // Скринсейверный простой: часы/фон редкими кадрами.
-            return Some(Duration::from_millis(250));
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            RepaintMode::Active => "active (vsync)",
+            RepaintMode::IdleBackdrop => "idle-backdrop 33ms",
+            RepaintMode::Idle => "idle 120ms",
+            RepaintMode::Screensaver => "screensaver 250ms",
+            RepaintMode::GameBackground => "game-background 500ms",
+            RepaintMode::Unfocused => "unfocused 500ms",
         }
-        if idle > Duration::from_secs(4) {
-            // Ken Burns в покое: ~30 fps при видимом фоне без
-            // reduce_motion; без движения можно реже.
-            let backdrop_moving = !self.lib.settings().reduce_motion
-                && self.current_frame().is_some()
-                && self.dialog.is_none()
-                && !self.show_settings;
-            return Some(Duration::from_millis(if backdrop_moving {
-                33
-            } else {
-                120
-            }));
+    }
+}
+
+/// Входы выбора режима repaint (чистая функция — тесты).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RepaintInputs {
+    pub boot: bool,
+    pub game_running: bool,
+    pub focused: bool,
+    pub recent_input: bool,
+    pub animating: bool,
+    pub idle: Duration,
+    pub backdrop_moving: bool,
+}
+
+pub(super) fn repaint_mode_for(input: RepaintInputs) -> RepaintMode {
+    if input.boot {
+        return RepaintMode::Active;
+    }
+    if input.game_running && !input.focused {
+        // Игра на переднем плане: PlayDeck в фоне, редкие кадры.
+        // Свежий ввод геймпада здесь — ввод в игру, не повод
+        // оживлять интерфейс позади неё.
+        return RepaintMode::GameBackground;
+    }
+    if !input.focused {
+        // Игры нет, а фокуса нет: если пользователь только что
+        // давал ввод, он уже в PlayDeck — активный режим, фокус
+        // вернёт watchdog. Без ввода — честный троттлинг.
+        return if input.recent_input {
+            RepaintMode::Active
+        } else {
+            RepaintMode::Unfocused
+        };
+    }
+    // Окно в фокусе: запущенная игра и вооружённая кнопка PS
+    // троттлинг не дают — пользователь смотрит в PlayDeck.
+    if input.animating || input.idle <= Duration::from_secs(4) {
+        return RepaintMode::Active;
+    }
+    if input.idle > Duration::from_secs(180) {
+        return RepaintMode::Screensaver;
+    }
+    if input.backdrop_moving {
+        RepaintMode::IdleBackdrop
+    } else {
+        RepaintMode::Idle
+    }
+}
+
+#[cfg(test)]
+mod repaint_mode_tests {
+    use super::*;
+
+    fn inputs() -> RepaintInputs {
+        RepaintInputs {
+            boot: false,
+            game_running: false,
+            focused: true,
+            recent_input: true,
+            animating: false,
+            idle: Duration::ZERO,
+            backdrop_moving: false,
         }
-        None
+    }
+
+    #[test]
+    fn after_game_close_unfocused_with_input_is_active() {
+        // Регрессия v0.6.7: игра закрыта вручную, ОС фокус окну
+        // не вернула, пользователь листает геймпадом — было
+        // 500 мс (~2 fps), должно быть vsync.
+        let mut input = inputs();
+        input.focused = false;
+        assert_eq!(repaint_mode_for(input), RepaintMode::Active);
+        assert_eq!(repaint_mode_for(input).interval(), None);
+    }
+
+    #[test]
+    fn game_running_unfocused_throttles_despite_pad_input() {
+        let mut input = inputs();
+        input.game_running = true;
+        input.focused = false;
+        assert_eq!(repaint_mode_for(input), RepaintMode::GameBackground);
+    }
+
+    #[test]
+    fn game_running_focused_is_active() {
+        // Alt-tab в PlayDeck во время игры: интерфейс живой.
+        let mut input = inputs();
+        input.game_running = true;
+        assert_eq!(repaint_mode_for(input), RepaintMode::Active);
+    }
+
+    #[test]
+    fn unfocused_without_input_throttles() {
+        let mut input = inputs();
+        input.focused = false;
+        input.recent_input = false;
+        assert_eq!(repaint_mode_for(input), RepaintMode::Unfocused);
+    }
+
+    #[test]
+    fn idle_ladder_unchanged() {
+        let mut input = inputs();
+        input.recent_input = false;
+        input.idle = Duration::from_secs(30);
+        assert_eq!(repaint_mode_for(input), RepaintMode::Idle);
+        input.backdrop_moving = true;
+        assert_eq!(repaint_mode_for(input), RepaintMode::IdleBackdrop);
+        input.idle = Duration::from_secs(300);
+        assert_eq!(repaint_mode_for(input), RepaintMode::Screensaver);
     }
 }
