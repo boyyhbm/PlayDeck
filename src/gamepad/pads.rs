@@ -176,6 +176,42 @@ impl Gamepads {
         }
     }
 
+    /// Сбросить накопленную очередь событий геймпада без
+    /// обработки: при запуске игры остаточные нажатия не должны
+    /// доиграть после анимации запуска и открыть вторую игру.
+    /// Состояние кнопок при этом честно обновляется по событиям
+    /// нажатия/отпускания, чтобы edge-детект не выдумал нажатие.
+    pub fn drain_events(&mut self) {
+        if let Some(gilrs) = &mut self.gilrs {
+            while let Some(event) = gilrs.next_event() {
+                let id = PadKey::Gilrs(event.id);
+                match event.event {
+                    EventType::ButtonPressed(button, _) => {
+                        if let Some(state) = self.pads.get_mut(&id) {
+                            state.pressed.insert(button);
+                        }
+                    }
+                    EventType::ButtonReleased(button, _) => {
+                        if let Some(state) = self.pads.get_mut(&id) {
+                            state.pressed.remove(&button);
+                            state.confirm_since = None;
+                            state.confirm_fired_context = false;
+                        }
+                    }
+                    EventType::Disconnected => {
+                        self.pads.remove(&id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Снимки DualSense-HID тоже не копим.
+        while self.hid_rx.try_recv().is_ok() {}
+        self.repeater.reset();
+        self.page_repeater.reset();
+        self.last_pressed = None;
+    }
+
     /// Повторная инициализация gilrs после неудачного старта:
     /// попытки с растущей паузой (5с, 10с, ... до 30с), ошибка
     /// логируется, успех — тоже. Вызывается из poll.
