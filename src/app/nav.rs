@@ -728,16 +728,15 @@ impl PlayDeck {
         Some(loaded.frames[self.frame_idx % loaded.frames.len()].clone())
     }
 
-    /// Период перерисовки. egui не отдаёт refresh rate монитора,
-    /// поэтому активный интерфейс просит кадр каждые 8 мс, а
-    /// vsync сам ограничивает темп частотой дисплея (120/144 Гц
-    /// получают свои кадры, 60 Гц не перерисовывается лишнего).
-    /// Покой с видимым Ken Burns — ~30 fps, а не 12.5; троттлинг
-    /// сильнее — только игра запущена, окно без фокуса или
-    /// долгий простой (скринсейверный режим).
+    /// Период перерисовки. Активный интерфейс — 16 мс (60 fps):
+    /// прежние 8 мс гнали полный update+draw на каждой развёртке
+    /// и грели CPU/GPU без видимой пользы на 60 Гц, а на
+    /// 120/144 Гц vsync всё равно резал темп. Покой с видимым
+    /// Ken Burns — ~30 fps; троттлинг сильнее — игра запущена,
+    /// окно без фокуса или долгий простой.
     pub(super) fn repaint_interval(&self, focused: bool) -> Duration {
         if self.boot_active() {
-            return Duration::from_millis(8);
+            return Duration::from_millis(16);
         }
         if self.any_game_running() {
             return Duration::from_millis(if focused { 250 } else { 1000 });
@@ -746,14 +745,14 @@ impl PlayDeck {
             return Duration::from_millis(500);
         }
         if self.show_settings && self.settings_mode != SettingsMode::List {
-            return Duration::from_millis(8);
+            return Duration::from_millis(16);
         }
         let idle = self.last_input.elapsed();
         if idle > Duration::from_secs(180) {
             // Скринсейверный простой: часы/фон редкими кадрами.
             return Duration::from_millis(250);
         }
-        if idle > Duration::from_secs(25) {
+        if idle > Duration::from_secs(4) {
             // Ken Burns в покое: минимум ~30 fps при видимом фоне
             // без reduce_motion; без движения можно реже.
             let backdrop_moving = !self.lib.settings().reduce_motion
@@ -762,6 +761,6 @@ impl PlayDeck {
                 && !self.show_settings;
             return Duration::from_millis(if backdrop_moving { 33 } else { 120 });
         }
-        Duration::from_millis(8)
+        Duration::from_millis(16)
     }
 }

@@ -220,6 +220,7 @@ enum PendingTexture {
     },
     Backdrop {
         game_id: String,
+        full: bool,
         frames: VecDeque<crate::images::ProcessedFrame>,
         loaded_frames: Vec<TextureHandle>,
         loaded_blurred: Vec<TextureHandle>,
@@ -598,7 +599,7 @@ pub struct PlayDeck {
     rows_scroll: f32,
     /// Пружины фокуса карточек: ключ "row_id:game_id" ->
     /// (значение, скорость). Чистится по видимым рядам.
-    card_anim: HashMap<String, (f32, f32)>,
+    card_anim: HashMap<(u32, usize), (f32, f32)>,
     context_menu: Option<ContextMenu>,
     keyboard: Option<KeyboardState>,
     /// Открыт экран выбора профиля «кто играет?».
@@ -649,6 +650,8 @@ pub struct PlayDeck {
     last_vibrate: Instant,
     last_mouse_move: Instant,
     hero_cache: Option<HeroCache>,
+    /// Когда выбор последний раз менялся (dwell для скриншотов фона).
+    selected_since: Instant,
     clock_cache: Option<(i64, String, String)>,
     evict_pending: bool,
     /// Применить fullscreen нового профиля в следующем кадре.
@@ -656,6 +659,10 @@ pub struct PlayDeck {
     /// Кэш строк экрана диагностики (обновление раз в секунду:
     /// статистика читает жанры из файлового кэша арта).
     diagnostics_cache: Option<(Instant, Vec<String>)>,
+    /// Профилировщик кадра (диагностика + лог медленных кадров).
+    perf: crate::perf::Perf,
+    /// Последняя сводка perf в лог (dev-замеры PLAYDECK_PERF).
+    perf_log_at: Instant,
     /// Guard единственного экземпляра; `None` в тестах. Дропается
     /// перед перезапуском после самообновления.
     instance_guard: Option<crate::single_instance::Guard>,
@@ -717,6 +724,9 @@ pub struct PlayDeck {
     uninstall_confirm_armed: Option<Instant>,
     /// Ревизия библиотеки для кэшей поиска/«Всех игр».
     library_revision: u64,
+    /// Кэш пунктов хаба (раздел, момент, пункты): пересборка
+    /// из 350 игр каждый кадр не нужна, TTL 500 мс.
+    hub_items_cache: Option<(HubSection, Instant, Vec<hub::HubItem>)>,
     /// Кэш результатов поиска: (запрос, ревизия, индексы).
     search_cache: Option<(String, u64, Vec<usize>)>,
     /// Последняя раскладка поиска (по вводу пользователя).
