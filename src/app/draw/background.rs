@@ -40,20 +40,24 @@ impl PlayDeck {
         glow: Color32,
     ) {
         let t = self.started.elapsed().as_secs_f32();
-        // Непрозрачный кадр фона перекрывает процедурный градиент,
-        // свечения и акцентную вуаль целиком: рисовать их под ним —
-        // 5 лишних полноэкранных alpha-проходов каждый кадр (на 4K
-        // это главный расход fill-rate). Процедурный фон нужен
-        // только без кадра или пока кадр ещё не проявился.
-        let has_frame = self.current_frame().is_some();
+        let style = self.lib.settings().backdrop_style.as_str();
+        let accent_mode = style != "full" && style != "none";
+        let show_art = style != "none";
+        // Полноэкранный непрозрачный кадр перекрывает процедурный
+        // градиент целиком: рисовать его под ним — лишние
+        // полноэкранные alpha-проходы (главный расход fill-rate
+        // на 4K). В акцентном режиме и без арта спокойный фон темы
+        // виден почти везде, процедурный слой нужен всегда.
+        let has_frame = show_art && self.current_frame().is_some();
         let fade_elapsed_pre = self.frame_since.elapsed().as_secs_f32();
-        let frame_opaque = has_frame
+        let frame_opaque = !accent_mode
+            && has_frame
             && (self.fading.is_none()
                 || fade_elapsed_pre >= FADE_SECS
                 || self.lib.settings().reduce_motion);
         if !frame_opaque {
             // Базовый вертикальный градиент дизеринг-мешем вместо
-            // 48 полос: полос бэндинга больше нет.
+            // полос: бэндинга больше нет.
             let top_color = mix(deep, self.theme.bg, 0.25);
             gradient_rect(
                 painter,
@@ -82,6 +86,32 @@ impl PlayDeck {
                     a,
                 );
             }
+            // Зерно против бэндинга процедурного фона. В
+            // полноэкранном режиме поверх фотографического кадра
+            // бэндинга нет, а проход полноэкранный — пропускаем.
+            if accent_mode || !has_frame {
+                let noise = noise_texture(painter);
+                let mut mesh = egui::epaint::Mesh::with_texture(noise.id());
+                let uv_max = Pos2::new(rect.width() / 256.0, rect.height() / 256.0);
+                let tint = alpha(Color32::WHITE, if self.theme.light { 150 } else { 255 });
+                for (pos, uv) in [
+                    (rect.left_top(), Pos2::ZERO),
+                    (rect.right_top(), Pos2::new(uv_max.x, 0.0)),
+                    (rect.right_bottom(), uv_max),
+                    (rect.left_bottom(), Pos2::new(0.0, uv_max.y)),
+                ] {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos,
+                        uv,
+                        color: tint,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                painter.add(Shape::mesh(mesh));
+            }
+        }
+        if !show_art {
+            return;
         }
         let fade_elapsed = self.frame_since.elapsed().as_secs_f32();
         let fade_t = if self.lib.settings().reduce_motion {
@@ -94,21 +124,24 @@ impl PlayDeck {
         } else {
             parallax_offset(self.parallax.0, self.parallax.1.elapsed().as_secs_f32())
         };
+        // Арт: во весь экран или акцентом в верхней правой зоне
+        // с растворением краёв. Ken Burns и параллакс живут
+        // внутри зоны так же, как раньше на весь экран.
+        let art_rect = if accent_mode { accent_zone(rect) } else { rect };
+        let draw_art = |tex: &TextureHandle, a: u8, phase: f32, dir: f32, par: f32| {
+            if accent_mode {
+                draw_cover_image_masked(painter, art_rect, tex, a, phase, dir, par);
+            } else {
+                draw_cover_image(painter, art_rect, tex, a, phase, dir, par);
+            }
+        };
         if let Some(fading) = &self.fading {
             if fade_t < 1.0 {
-                // Уходящий кадр не замирает: его Ken Burns продолжается
-                // весь кроссфейд, параллакс у него вдвое слабее — слои
-                // расходятся, как в кино.
+                // Уходящий кадр не замирает: его Ken Burns
+                // продолжается весь кроссфейд, параллакс вдвое
+                // слабее — слои расходятся, как в кино.
                 let phase = fading.phase + fade_elapsed / FRAME_SECS;
-                draw_cover_image(
-                    painter,
-                    rect,
-                    &fading.tex,
-                    255,
-                    phase,
-                    fading.dir,
-                    parallax * 0.5,
-                );
+                draw_art(&fading.tex, 255, phase, fading.dir, parallax * 0.5);
             }
         }
         if let Some(tex) = self.current_frame() {
@@ -128,17 +161,35 @@ impl PlayDeck {
             } else {
                 255
             };
-            draw_cover_image(painter, rect, &tex, a, phase, self.frame_dir(), parallax);
+            draw_art(&tex, a, phase, self.frame_dir(), parallax);
         }
-        // Затемнение/осветление по яркости кадра: яркий арт
-        // затемняется сильнее под белый текст, тёмный — слабее;
-        // в светлой теме вуаль светлая под тёмный текст.
+        if accent_mode {
+            // Лёгкая вуаль только внутри акцентной зоны: яркий
+            // арт чуть приглушается к левому краю, где hero-текст
+            // может заходить на зону. Ряды и остальной экран —
+            // спокойный фон темы без вуали.
+            if has_frame {
+                let brightness = self.current_frame_brightness().unwrap_or(0.35);
+                let side_alpha = self.theme.backdrop_shade_alpha(brightness) / 3;
+                gradient_rect(
+                    painter,
+                    art_rect,
+                    [
+                        alpha(self.theme.scrim, side_alpha),
+                        alpha(self.theme.scrim, 0),
+                        alpha(self.theme.scrim, 0),
+                        alpha(self.theme.scrim, side_alpha),
+                    ],
+                );
+            }
+            return;
+        }
+        // Полноэкранный режим: затемнение/осветление по яркости
+        // кадра одной вуалью — плотнее слева (hero-текст) и
+        // снизу (ряды), сверху легче.
         let shade = self.theme.scrim;
         let brightness = self.current_frame_brightness().unwrap_or(0.35);
         let side_alpha = self.theme.backdrop_shade_alpha(brightness);
-        // Одна вуаль вместо трёх полноэкранных градиентов:
-        // плотнее слева (hero-текст) и снизу (ряды), сверху
-        // легче. Визуально та же читаемость, fill-rate втрое ниже.
         gradient_rect(
             painter,
             rect,
@@ -149,29 +200,6 @@ impl PlayDeck {
                 alpha(shade, side_alpha.saturating_add(30)),
             ],
         );
-        // Зерно против бэндинга — только на процедурном фоне:
-        // поверх фотографического кадра бэндинга нет, а проход
-        // полноэкранный.
-        if !has_frame {
-            let noise = noise_texture(painter);
-            let mut mesh = egui::epaint::Mesh::with_texture(noise.id());
-            let uv_max = Pos2::new(rect.width() / 256.0, rect.height() / 256.0);
-            let tint = alpha(Color32::WHITE, if self.theme.light { 150 } else { 255 });
-            for (pos, uv) in [
-                (rect.left_top(), Pos2::ZERO),
-                (rect.right_top(), Pos2::new(uv_max.x, 0.0)),
-                (rect.right_bottom(), uv_max),
-                (rect.left_bottom(), Pos2::new(0.0, uv_max.y)),
-            ] {
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos,
-                    uv,
-                    color: tint,
-                });
-            }
-            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-            painter.add(Shape::mesh(mesh));
-        }
     }
 
     pub(in crate::app) fn draw_frame_dots(&self, painter: &egui::Painter, rect: Rect) {
