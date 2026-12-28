@@ -236,7 +236,38 @@ impl PlayDeck {
                 self.lib.mark_launched(&game.id);
                 self.restore_selection(Some(game.id.clone()));
                 self.feedback(UiSound::Launch);
-                self.toast(self.tf("toast_launching", &[("title", &game.title)]));
+                // «Кнопка PS» вооружается от факта запуска, а не
+                // от найденного процесса: Steam/Epic могут не
+                // отдать процесс наблюдателю (другой exe), и
+                // раньше возврат молча не работал. Pid при
+                // срабатывании ищем ещё раз по target.
+                self.home_armed_game =
+                    Some((game.id.clone(), game.title.clone(), game.target.clone()));
+                crate::log::info(format!(
+                    "кнопка PS: игра «{}» запущена из PlayDeck, возврат будет вооружён",
+                    game.title
+                ));
+                if self.lib.settings().home_button {
+                    // Подсказка называет реальные кнопки этого
+                    // геймпада: у Manba One и подобных Guide нет,
+                    // есть BACK и START; Xbox — View+Menu,
+                    // DualSense — Create+Options.
+                    let combo = HomeCombo::from_settings(&self.lib.settings().home_combo);
+                    let buttons = match combo {
+                        HomeCombo::Guide => "Guide".to_string(),
+                        _ => match self.pads.kind {
+                            PadKind::Xbox => "View+Menu".to_string(),
+                            PadKind::DualSense => "Create+Options".to_string(),
+                            _ => "Back+Start".to_string(),
+                        },
+                    };
+                    self.toast(self.tf(
+                        "toast_launching_home",
+                        &[("title", &game.title), ("buttons", &buttons)],
+                    ));
+                } else {
+                    self.toast(self.tf("toast_launching", &[("title", &game.title)]));
+                }
             }
             Err(e) => {
                 self.launch_guard.mark_finished(&game.id);
@@ -275,6 +306,16 @@ impl PlayDeck {
                     title,
                     secs,
                 } => {
+                    if self
+                        .home_armed_game
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == game_id)
+                    {
+                        self.home_armed_game = None;
+                        crate::log::info(
+                            "кнопка PS: игра завершена, возврат будет снят с вооружения",
+                        );
+                    }
                     self.lib
                         .add_playtime_to_profile(&profile_id, &game_id, secs);
                     self.launch_guard.mark_finished(&game_id);
@@ -319,7 +360,8 @@ impl PlayDeck {
                 }
                 crate::proc_watch::WatchEvent::NotFound { game_id, title, .. } => {
                     crate::log::warn(format!(
-                        "процесс игры {title} не найден, время в игре не засчитается"
+                        "процесс игры {title} не найден, время в игре не засчитается; \
+                         возврат из игры остаётся вооружён, pid поищем при срабатывании"
                     ));
                     self.launch_guard.mark_finished(&game_id);
                 }
@@ -327,12 +369,14 @@ impl PlayDeck {
         }
     }
 
-    /// «Кнопка PS»: пока запущена игра из PlayDeck, в фоне слушаем
-    /// геймпад. Удержание Guide (или Select+Start) ~0.8 с закрывает
-    /// игру и возвращает PlayDeck на передний план, как на
-    /// приставке. Вызывается каждый кадр после опроса геймпада;
-    /// repaint в игре при включённой кнопке — 50 мс (nav.rs),
-    /// иначе удержание в нефокусном окне не засечь.
+    /// «Кнопка PS»: пока запущена игра из PlayDeck, удержание
+    /// Select+Start (Back+Start / View+Menu / Create+Options;
+    /// Guide на Windows gilrs не отдаёт) закрывает игру и
+    /// возвращает PlayDeck. Опрос — в фоновом потоке
+    /// (HomeWatcher), не в кадре UI: полноэкранная игра
+    /// перекрывает окно, и update() на Windows может не
+    /// вызываться вовсе. Здесь только синхронизируем
+    /// вооружение и забираем срабатывание.
     pub(super) fn poll_home_button(&mut self, ctx: &egui::Context) {
         // Исход фонового закрытия — тост.
         if let Some((title, rx)) = &self.home_close_rx {
@@ -340,6 +384,16 @@ impl PlayDeck {
                 Ok(outcome) => {
                     let title = title.clone();
                     self.home_close_rx = None;
+                    if self
+                        .home_armed_game
+                        .as_ref()
+                        .is_some_and(|(_, armed_title, _)| *armed_title == title)
+                    {
+                        self.home_armed_game = None;
+                    }
+                    crate::log::info(format!(
+                        "кнопка PS: закрытие игры «{title}» завершено: {outcome:?}"
+                    ));
                     match outcome {
                         crate::game_close::CloseOutcome::Graceful
                         | crate::game_close::CloseOutcome::AlreadyGone => {
@@ -362,8 +416,17 @@ impl PlayDeck {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if !self.lib.settings().home_button || !self.any_game_running() {
-            self.home_detector.reset();
+        // Вооружён, пока игра запущена из PlayDeck: наблюдатель
+        // процесса ИЛИ факт запуска (процесс мог не найтись).
+        let armed = self.lib.settings().home_button
+            && (self.any_game_running() || self.home_armed_game.is_some());
+        let combo = armed.then(|| HomeCombo::from_settings(&self.lib.settings().home_combo));
+        let wake_ctx = ctx.clone();
+        self.home_watcher.sync(
+            combo,
+            std::sync::Arc::new(move || wake_ctx.request_repaint()),
+        );
+        if !self.home_watcher.take_fired() {
             return;
         }
         // Диалог подтверждения уже открыт — повторное удержание
@@ -375,14 +438,10 @@ impl PlayDeck {
                 ..
             })
         ) {
-            self.home_detector.update(false, Instant::now());
+            crate::log::info("кнопка PS: срабатывание проигнорировано, диалог уже открыт");
             return;
         }
-        let combo = HomeCombo::from_settings(&self.lib.settings().home_combo);
-        let held = self.pads.home_combo_held(combo);
-        if self.home_detector.update(held, Instant::now()) {
-            self.trigger_home_button(ctx);
-        }
+        self.trigger_home_button(ctx);
     }
 
     /// Срабатывание «кнопки PS»: самая недавно запущенная игра —
@@ -391,8 +450,25 @@ impl PlayDeck {
         let mut running = self.child_watcher.running();
         running.extend(self.detached_watcher.running());
         running.sort_by_key(|(_, _, _, started)| *started);
-        let Some((game_id, title, pid, _)) = running.pop() else {
-            return;
+        let (game_id, title, pid) = match running.pop() {
+            Some((game_id, title, pid, _)) => (game_id, title, pid),
+            None => {
+                // Наблюдатель процесс не нашёл, но игра запускалась
+                // из PlayDeck: ищем pid сейчас по target.
+                let Some((game_id, title, target)) = self.home_armed_game.clone() else {
+                    crate::log::warn("кнопка PS: срабатывание без запущенной игры, игнорируем");
+                    return;
+                };
+                let pid = target.as_deref().and_then(|target| {
+                    let processes = crate::proc_watch::list_processes_fresh();
+                    crate::proc_watch::find_game_process(&processes, target, &[])
+                        .map(|proc| proc.pid)
+                });
+                crate::log::info(format!(
+                    "кнопка PS: наблюдатель без процесса, поиск по target дал pid {pid:?}"
+                ));
+                (game_id, title, pid)
+            }
         };
         crate::log::info(format!("кнопка PS: возврат из игры «{title}»"));
         self.bring_to_front(ctx);
@@ -403,6 +479,10 @@ impl PlayDeck {
             // думает): закрывать нечего, честно говорим.
             self.toast_error(self.tf("toast_game_not_found_yet", &[("title", &title)]));
             self.feedback_error();
+            // Закрывать нечего и искать больше негде: снимаем
+            // вооружение, иначе каждое удержание в интерфейсе
+            // будет повторять этот тост.
+            self.home_armed_game = None;
             return;
         };
         if self.lib.settings().home_action == "confirm" {
