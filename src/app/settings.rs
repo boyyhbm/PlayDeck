@@ -90,6 +90,10 @@ impl PlayDeck {
                     SettingsRow::InvertStickX,
                     SettingsRow::InvertStickY,
                     SettingsRow::SwapPadAxes,
+                    SettingsRow::HomeButton,
+                    SettingsRow::HomeCombo,
+                    SettingsRow::HomeAction,
+                    SettingsRow::HideCursorPad,
                 ]);
                 rows
             }
@@ -187,6 +191,10 @@ impl PlayDeck {
             SettingsRow::RepeatSpeed => "desc_repeat_speed",
             SettingsRow::InvertStickX | SettingsRow::InvertStickY => "desc_invert",
             SettingsRow::SwapPadAxes => "desc_swap_axes",
+            SettingsRow::HomeButton => "desc_home_button",
+            SettingsRow::HomeCombo => "desc_home_combo",
+            SettingsRow::HomeAction => "desc_home_action",
+            SettingsRow::HideCursorPad => "desc_hide_cursor_pad",
             SettingsRow::LibraryRows => "desc_library_rows",
             SettingsRow::Unhide => "desc_unhide",
             SettingsRow::Rescan => "desc_rescan",
@@ -231,6 +239,10 @@ impl PlayDeck {
                 | SettingsRow::InvertStickX
                 | SettingsRow::InvertStickY
                 | SettingsRow::SwapPadAxes
+                | SettingsRow::HomeButton
+                | SettingsRow::HomeCombo
+                | SettingsRow::HomeAction
+                | SettingsRow::HideCursorPad
                 | SettingsRow::CacheLimit
                 | SettingsRow::Screensaver
         )
@@ -255,6 +267,10 @@ impl PlayDeck {
             SettingsRow::InvertStickX => !settings.invert_stick_x,
             SettingsRow::InvertStickY => !settings.invert_stick_y,
             SettingsRow::SwapPadAxes => !settings.swap_pad_axes,
+            SettingsRow::HomeButton => !settings.home_button,
+            SettingsRow::HomeCombo => settings.home_combo == "guide_or_select_start",
+            SettingsRow::HomeAction => settings.home_action == "close",
+            SettingsRow::HideCursorPad => !settings.hide_cursor_with_pad,
             SettingsRow::UiScale => settings.ui_scale <= 0.801,
             SettingsRow::Volume => settings.sound_volume <= 0.001,
             SettingsRow::HoldMode => settings.hold_mode == "hold",
@@ -273,6 +289,28 @@ impl PlayDeck {
             .unwrap_or(0);
         let next = (current as isize + delta).clamp(0, MODES.len() as isize - 1) as usize;
         self.lib.settings_mut().hold_mode = MODES[next].to_string();
+        self.save_settings_now();
+    }
+
+    fn cycle_home_combo(&mut self, delta: isize) {
+        let all = HomeCombo::ALL;
+        let current = all
+            .iter()
+            .position(|c| c.code() == self.lib.settings().home_combo)
+            .unwrap_or(0);
+        let next = (current as isize + delta).clamp(0, all.len() as isize - 1) as usize;
+        self.lib.settings_mut().home_combo = all[next].code().to_string();
+        self.save_settings_now();
+    }
+
+    fn cycle_home_action(&mut self, delta: isize) {
+        const ACTIONS: [&str; 2] = ["close", "confirm"];
+        let current = ACTIONS
+            .iter()
+            .position(|a| *a == self.lib.settings().home_action)
+            .unwrap_or(0);
+        let next = (current as isize + delta).clamp(0, ACTIONS.len() as isize - 1) as usize;
+        self.lib.settings_mut().home_action = ACTIONS[next].to_string();
         self.save_settings_now();
     }
 
@@ -517,6 +555,17 @@ impl PlayDeck {
                 self.lib.settings_mut().swap_pad_axes = !self.lib.settings().swap_pad_axes;
                 self.save_settings_now();
             }
+            SettingsRow::HomeButton => {
+                self.lib.settings_mut().home_button = !self.lib.settings().home_button;
+                self.save_settings_now();
+            }
+            SettingsRow::HomeCombo => self.cycle_home_combo(1),
+            SettingsRow::HomeAction => self.cycle_home_action(1),
+            SettingsRow::HideCursorPad => {
+                self.lib.settings_mut().hide_cursor_with_pad =
+                    !self.lib.settings().hide_cursor_with_pad;
+                self.save_settings_now();
+            }
             SettingsRow::CacheLimit => self.cycle_cache_limit(1),
             SettingsRow::ClearCache => {
                 if self.cache_clear_rx.is_some() {
@@ -658,9 +707,11 @@ impl PlayDeck {
                 self.lib.settings().monitor_index,
                 self.lib.settings().art_cache_limit_mb,
                 self.lib.settings().repeat_delay_ms,
+                self.lib.settings().home_combo.clone(),
+                self.lib.settings().home_action.clone(),
             )
         );
-        let bool_before = (
+        let bool_before = [
             self.lib.settings().boot_animation,
             self.lib.settings().autostart,
             self.lib.settings().kiosk,
@@ -672,7 +723,9 @@ impl PlayDeck {
             self.lib.settings().invert_stick_x,
             self.lib.settings().invert_stick_y,
             self.lib.settings().swap_pad_axes,
-        );
+            self.lib.settings().home_button,
+            self.lib.settings().hide_cursor_with_pad,
+        ];
         match row {
             SettingsRow::Fullscreen if self.lib.settings().fullscreen != on => {
                 self.toggle_fullscreen(ctx)
@@ -749,6 +802,16 @@ impl PlayDeck {
                 self.lib.settings_mut().swap_pad_axes = on;
                 self.save_settings_now();
             }
+            SettingsRow::HomeButton if self.lib.settings().home_button != on => {
+                self.lib.settings_mut().home_button = on;
+                self.save_settings_now();
+            }
+            SettingsRow::HomeCombo => self.cycle_home_combo(if on { 1 } else { -1 }),
+            SettingsRow::HomeAction => self.cycle_home_action(if on { 1 } else { -1 }),
+            SettingsRow::HideCursorPad if self.lib.settings().hide_cursor_with_pad != on => {
+                self.lib.settings_mut().hide_cursor_with_pad = on;
+                self.save_settings_now();
+            }
             SettingsRow::Screensaver => {
                 const STEPS: [u32; 8] = [0, 1, 3, 5, 10, 15, 30, 60];
                 let current = STEPS
@@ -775,9 +838,11 @@ impl PlayDeck {
                 self.lib.settings().monitor_index,
                 self.lib.settings().art_cache_limit_mb,
                 self.lib.settings().repeat_delay_ms,
+                self.lib.settings().home_combo.clone(),
+                self.lib.settings().home_action.clone(),
             )
         );
-        let bool_after = (
+        let bool_after = [
             self.lib.settings().boot_animation,
             self.lib.settings().autostart,
             self.lib.settings().kiosk,
@@ -789,7 +854,9 @@ impl PlayDeck {
             self.lib.settings().invert_stick_x,
             self.lib.settings().invert_stick_y,
             self.lib.settings().swap_pad_axes,
-        );
+            self.lib.settings().home_button,
+            self.lib.settings().hide_cursor_with_pad,
+        ];
         before != after || bool_before != bool_after
     }
 

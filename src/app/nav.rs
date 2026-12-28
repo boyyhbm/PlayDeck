@@ -816,6 +816,11 @@ impl PlayDeck {
             return None;
         }
         if self.any_game_running() {
+            // «Кнопка PS» слушает геймпад в фоне: удержание 0.8 с
+            // нужно засекать и без фокуса окна, опрос 50 мс.
+            if self.lib.settings().home_button {
+                return Some(Duration::from_millis(50));
+            }
             return Some(Duration::from_millis(if focused { 250 } else { 1000 }));
         }
         if !focused {
