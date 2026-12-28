@@ -152,10 +152,13 @@ impl PlayDeck {
             last_vibrate: Instant::now() - Duration::from_secs(1),
             last_mouse_move: Instant::now() - Duration::from_secs(10),
             hero_cache: None,
+            selected_since: Instant::now(),
             clock_cache: None,
             evict_pending: false,
             pending_fullscreen: None,
             diagnostics_cache: None,
+            perf: crate::perf::Perf::new(),
+            perf_log_at: Instant::now(),
             instance_guard,
             deferred_done: !interactive_hooks,
             first_frame_logged: false,
@@ -187,6 +190,7 @@ impl PlayDeck {
             last_confirm_press: None,
             uninstall_confirm_armed: None,
             library_revision: 0,
+            hub_items_cache: None,
             search_cache: None,
             last_search_layout_ru: None,
             theme_cache_key: None,
@@ -603,7 +607,7 @@ impl PlayDeck {
                 // амбиент не пропадает надолго и не рывком поверх.
                 if self.ambient_volume_applied.is_some() {
                     let delay_ms = match sound {
-                        UiSound::Move => 180,
+                        UiSound::Move => 700,
                         UiSound::Confirm | UiSound::Back => 320,
                         UiSound::Enter | UiSound::Exit => 380,
                         UiSound::Error => 450,
@@ -636,10 +640,11 @@ impl PlayDeck {
         if !self.lib.settings().vibration {
             return;
         }
-        // 35 мс вместо прежних 80: вибрация фокуса в такт
-        // быстрому листанию, без спама эффектами gilrs.
+        // 90 мс: создание gilrs-эффекта — COM/HID-вызов на
+        // UI-потоке; на каждое перемещение (повтор 120 мс) это
+        // спайк в кадре нажатия. Такт листания сохраняется.
         if pattern == VibratePattern::Focus
-            && self.last_vibrate.elapsed() <= Duration::from_millis(35)
+            && self.last_vibrate.elapsed() <= Duration::from_millis(90)
         {
             return;
         }
@@ -805,15 +810,22 @@ impl PlayDeck {
     }
 
     /// Фон выбранной игры и соседей — в ArtService через пул задач.
-    pub(super) fn ensure_backdrop(&mut self, game_id: &str, appid: u32, priority: bool) {
+    pub(super) fn ensure_backdrop(
+        &mut self,
+        game_id: &str,
+        appid: u32,
+        priority: bool,
+        full: bool,
+    ) {
         self.art
-            .ensure_backdrop(game_id, appid, priority, &self.tasks);
+            .ensure_backdrop(game_id, appid, priority, full, &self.tasks);
     }
 
     pub(super) fn mark_settings_dirty(&mut self) {
-        if self.settings_dirty_since.is_none() {
-            self.settings_dirty_since = Some(Instant::now());
-        }
+        // Настоящий дебаунс: таймер сбрасывается на каждое
+        // перемещение, запись — после паузы, а не каждые 0.8 с
+        // посреди листания (клон всего файла профилей + fsync).
+        self.settings_dirty_since = Some(Instant::now());
     }
 
     pub(super) fn save_settings_now(&mut self) {
@@ -869,6 +881,7 @@ impl PlayDeck {
         let idx = idx.min(self.lib.library().games.len() - 1);
         if idx != self.selected {
             self.selected = idx;
+            self.selected_since = Instant::now();
             self.hero_cache = None;
             self.evict_pending = true;
             self.lib.settings_mut().selected_game_id = self.selected_id();

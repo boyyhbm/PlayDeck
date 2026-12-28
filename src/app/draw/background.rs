@@ -40,48 +40,49 @@ impl PlayDeck {
         glow: Color32,
     ) {
         let t = self.started.elapsed().as_secs_f32();
-        // Базовый вертикальный градиент дизеринг-мешем вместо
-        // 48 полос: полос бэндинга больше нет.
-        let top_color = mix(deep, self.theme.bg, 0.25);
-        gradient_rect(
-            painter,
-            rect,
-            [top_color, top_color, self.theme.bg, self.theme.bg],
-        );
-        let drift = if self.lib.settings().reduce_motion {
-            0.0
-        } else {
-            (t * 0.07).sin() * 26.0
-        };
-        // Свечение палитры игры (уже подмешано акцентом в draw/mod).
-        for (cx, cy, r, a) in [
-            (0.82, 0.16, 560.0, 74u8),
-            (0.96, 0.44, 400.0, 50),
-            (0.66, 0.02, 340.0, 42),
-        ] {
-            radial_glow(
+        // Непрозрачный кадр фона перекрывает процедурный градиент,
+        // свечения и акцентную вуаль целиком: рисовать их под ним —
+        // 5 лишних полноэкранных alpha-проходов каждый кадр (на 4K
+        // это главный расход fill-rate). Процедурный фон нужен
+        // только без кадра или пока кадр ещё не проявился.
+        let has_frame = self.current_frame().is_some();
+        let fade_elapsed_pre = self.frame_since.elapsed().as_secs_f32();
+        let frame_opaque = has_frame
+            && (self.fading.is_none()
+                || fade_elapsed_pre >= FADE_SECS
+                || self.lib.settings().reduce_motion);
+        if !frame_opaque {
+            // Базовый вертикальный градиент дизеринг-мешем вместо
+            // 48 полос: полос бэндинга больше нет.
+            let top_color = mix(deep, self.theme.bg, 0.25);
+            gradient_rect(
                 painter,
-                Pos2::new(
-                    rect.left() + rect.width() * cx + drift,
-                    rect.top() + rect.height() * cy,
-                ),
-                r,
-                glow,
-                a,
+                rect,
+                [top_color, top_color, self.theme.bg, self.theme.bg],
             );
+            let drift = if self.lib.settings().reduce_motion {
+                0.0
+            } else {
+                (t * 0.07).sin() * 26.0
+            };
+            // Свечение палитры игры (уже подмешано акцентом в draw/mod).
+            for (cx, cy, r, a) in [
+                (0.82, 0.16, 560.0, 74u8),
+                (0.96, 0.44, 400.0, 50),
+                (0.66, 0.02, 340.0, 42),
+            ] {
+                radial_glow(
+                    painter,
+                    Pos2::new(
+                        rect.left() + rect.width() * cx + drift,
+                        rect.top() + rect.height() * cy,
+                    ),
+                    r,
+                    glow,
+                    a,
+                );
+            }
         }
-        // Лёгкая акцентная вуаль по диагонали: намёк, а не
-        // перекрашивание сцены поверх чужого арта.
-        gradient_rect(
-            painter,
-            rect,
-            [
-                alpha(self.theme.accent, 0),
-                alpha(self.theme.accent, if self.theme.light { 10 } else { 14 }),
-                alpha(self.theme.accent, 0),
-                alpha(self.theme.accent, if self.theme.light { 6 } else { 8 }),
-            ],
-        );
         let fade_elapsed = self.frame_since.elapsed().as_secs_f32();
         let fade_t = if self.lib.settings().reduce_motion {
             1.0
@@ -135,59 +136,42 @@ impl PlayDeck {
         let shade = self.theme.scrim;
         let brightness = self.current_frame_brightness().unwrap_or(0.35);
         let side_alpha = self.theme.backdrop_shade_alpha(brightness);
+        // Одна вуаль вместо трёх полноэкранных градиентов:
+        // плотнее слева (hero-текст) и снизу (ряды), сверху
+        // легче. Визуально та же читаемость, fill-rate втрое ниже.
         gradient_rect(
             painter,
             rect,
             [
-                alpha(shade, side_alpha),
+                alpha(shade, side_alpha.saturating_sub(20)),
                 alpha(shade, 24),
-                alpha(shade, 24),
-                alpha(shade, side_alpha),
-            ],
-        );
-        gradient_rect(
-            painter,
-            Rect::from_min_max(
-                Pos2::new(rect.left(), rect.bottom() - rect.height() * 0.52),
-                rect.right_bottom(),
-            ),
-            [
-                alpha(shade, 0),
-                alpha(shade, 0),
                 alpha(shade, side_alpha.saturating_add(30)),
                 alpha(shade, side_alpha.saturating_add(30)),
             ],
         );
-        gradient_rect(
-            painter,
-            Rect::from_min_max(rect.left_top(), Pos2::new(rect.right(), rect.top() + 130.0)),
-            [
-                alpha(shade, side_alpha.saturating_sub(40)),
-                alpha(shade, side_alpha.saturating_sub(40)),
-                alpha(shade, 0),
-                alpha(shade, 0),
-            ],
-        );
-        // Зерно поверх градиентов и вуалей: дизеринг бэндинга.
-        // Только фон — текст и карточки рисуются позже и чисты.
-        let noise = noise_texture(painter);
-        let mut mesh = egui::epaint::Mesh::with_texture(noise.id());
-        let uv_max = Pos2::new(rect.width() / 256.0, rect.height() / 256.0);
-        let tint = alpha(Color32::WHITE, if self.theme.light { 150 } else { 255 });
-        for (pos, uv) in [
-            (rect.left_top(), Pos2::ZERO),
-            (rect.right_top(), Pos2::new(uv_max.x, 0.0)),
-            (rect.right_bottom(), uv_max),
-            (rect.left_bottom(), Pos2::new(0.0, uv_max.y)),
-        ] {
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos,
-                uv,
-                color: tint,
-            });
+        // Зерно против бэндинга — только на процедурном фоне:
+        // поверх фотографического кадра бэндинга нет, а проход
+        // полноэкранный.
+        if !has_frame {
+            let noise = noise_texture(painter);
+            let mut mesh = egui::epaint::Mesh::with_texture(noise.id());
+            let uv_max = Pos2::new(rect.width() / 256.0, rect.height() / 256.0);
+            let tint = alpha(Color32::WHITE, if self.theme.light { 150 } else { 255 });
+            for (pos, uv) in [
+                (rect.left_top(), Pos2::ZERO),
+                (rect.right_top(), Pos2::new(uv_max.x, 0.0)),
+                (rect.right_bottom(), uv_max),
+                (rect.left_bottom(), Pos2::new(0.0, uv_max.y)),
+            ] {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos,
+                    uv,
+                    color: tint,
+                });
+            }
+            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            painter.add(Shape::mesh(mesh));
         }
-        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-        painter.add(Shape::mesh(mesh));
     }
 
     pub(in crate::app) fn draw_frame_dots(&self, painter: &egui::Painter, rect: Rect) {
