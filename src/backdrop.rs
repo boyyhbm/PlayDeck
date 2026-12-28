@@ -191,7 +191,18 @@ pub fn fetch(appid: u32) -> BackdropData {
 /// существующий кэш и не пишет пустой результат.
 #[allow(dead_code)] // потребитель — UX-этап (токен задачи арта)
 pub fn fetch_cancellable(appid: u32, is_cancelled: &dyn Fn() -> bool) -> BackdropData {
-    fetch_in_dir(&cache_dir(appid), appid, is_cancelled, &RealArtSource)
+    fetch_in_dir(
+        &cache_dir(appid),
+        appid,
+        is_cancelled,
+        &RealArtSource,
+        usize::MAX,
+    )
+}
+
+/// Hero-first: только первый кадр (сосед по ряду при листании).
+pub fn fetch_hero_cancellable(appid: u32, is_cancelled: &dyn Fn() -> bool) -> BackdropData {
+    fetch_in_dir(&cache_dir(appid), appid, is_cancelled, &RealArtSource, 1)
 }
 
 /// Источник арта для fetch: сеть в проде, фикстура в тестах.
@@ -243,11 +254,20 @@ fn load_meta_in(dir: &std::path::Path) -> Option<BackdropMeta> {
     meta
 }
 
-fn data_from_meta_in(dir: &std::path::Path, meta: &BackdropMeta) -> BackdropData {
+/// Как data_from_meta_in, но декодирует не больше max_frames
+/// кадров: соседям по ряду нужен только hero (первый кадр),
+/// скриншоты декодируются для выбранной игры после паузы —
+/// иначе каждый шаг листания декодирует 7 кадров 720p соседа.
+fn data_from_meta_limited(
+    dir: &std::path::Path,
+    meta: &BackdropMeta,
+    max_frames: usize,
+) -> BackdropData {
     BackdropData {
         frames: meta
             .frames
             .iter()
+            .take(max_frames)
             .filter_map(|name| decode_backdrop_frame(&dir.join(name)))
             .collect(),
         description: meta.description.clone(),
@@ -261,13 +281,14 @@ fn fetch_in_dir(
     appid: u32,
     is_cancelled: &dyn Fn() -> bool,
     source: &dyn ArtSource,
+    max_frames: usize,
 ) -> BackdropData {
     let old_meta = load_meta_in(dir);
     if let Some(meta) = &old_meta {
         let fresh = meta.version == ART_VERSION
             && crate::model::now_unix() - meta.fetched_at < CACHE_TTL_SECS;
         if fresh {
-            let data = data_from_meta_in(dir, meta);
+            let data = data_from_meta_limited(dir, meta, max_frames);
             if !data.frames.is_empty() {
                 return data;
             }
@@ -276,7 +297,7 @@ fn fetch_in_dir(
     let old_data = || {
         old_meta
             .as_ref()
-            .map(|meta| data_from_meta_in(dir, meta))
+            .map(|meta| data_from_meta_limited(dir, meta, max_frames))
             .unwrap_or_default()
     };
     if is_cancelled() {
@@ -367,7 +388,7 @@ fn fetch_in_dir(
     if let Err(e) = crate::model::save_json_atomic(&dir.join("meta.json"), &meta) {
         crate::log::warn(format!("фон игры {appid}: meta не записана: {e}"));
     }
-    data_from_meta_in(dir, &meta)
+    data_from_meta_limited(dir, &meta, max_frames)
 }
 
 #[cfg(test)]
@@ -426,7 +447,13 @@ mod tests {
     fn failed_refresh_keeps_old_cache_and_empty_is_not_cached() {
         let dir = stale_cache("fail");
         let old_hero = std::fs::read(dir.join("hero.jpg")).unwrap();
-        let data = fetch_in_dir(&dir, 570, &|| false, &FakeSource { download_ok: false });
+        let data = fetch_in_dir(
+            &dir,
+            570,
+            &|| false,
+            &FakeSource { download_ok: false },
+            usize::MAX,
+        );
         // Старый арт на месте и отдаётся, meta не переписана пустым.
         assert_eq!(data.frames.len(), 1);
         assert_eq!(data.description.as_deref(), Some("старое описание"));
@@ -436,12 +463,24 @@ mod tests {
         assert!(!dir.join("hero.jpg.staging").exists());
 
         // Отмена до загрузки: кэш тоже не тронут.
-        let data = fetch_in_dir(&dir, 570, &|| true, &FakeSource { download_ok: true });
+        let data = fetch_in_dir(
+            &dir,
+            570,
+            &|| true,
+            &FakeSource { download_ok: true },
+            usize::MAX,
+        );
         assert_eq!(data.frames.len(), 1);
         assert_eq!(std::fs::read(dir.join("hero.jpg")).unwrap(), old_hero);
 
         // Успешный refresh заменяет арт и обновляет meta.
-        let data = fetch_in_dir(&dir, 570, &|| false, &FakeSource { download_ok: true });
+        let data = fetch_in_dir(
+            &dir,
+            570,
+            &|| false,
+            &FakeSource { download_ok: true },
+            usize::MAX,
+        );
         assert_eq!(data.frames.len(), 1);
         assert_ne!(std::fs::read(dir.join("hero.jpg")).unwrap(), old_hero);
         assert!(load_meta_in(&dir).unwrap().fetched_at > 0);

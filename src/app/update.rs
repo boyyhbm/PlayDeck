@@ -202,6 +202,8 @@ impl eframe::App for PlayDeck {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let perf_frame_start = Instant::now();
+        let perf_interval_ms = self.perf.frame_start(perf_frame_start);
         self.screen_rect = ctx.screen_rect();
         // Тема кадра: режим/акцент/авто по времени применяются сразу.
         let theme_before = self.theme;
@@ -390,7 +392,9 @@ impl eframe::App for PlayDeck {
                 crate::log::error(message);
             }
         }
-        for event in self.art.poll() {
+        let mut art_save_needed = false;
+        let mut art_rebuild_needed = false;
+        for event in self.art.poll_limited(24) {
             match event {
                 ArtEvent::CoverDownloaded { game_id, path } => {
                     if let Some(path) = path {
@@ -405,7 +409,11 @@ impl eframe::App for PlayDeck {
                             .push_back(PendingTexture::Cover { game_id, image });
                     }
                 }
-                ArtEvent::BackdropLoaded { game_id, data } => {
+                ArtEvent::BackdropLoaded {
+                    game_id,
+                    data,
+                    full,
+                } => {
                     // Жанры/категории из appdetails — в библиотеку:
                     // умные ряды и co-op строятся по ним офлайн.
                     if !data.genres.is_empty() || !data.categories.is_empty() {
@@ -429,8 +437,8 @@ impl eframe::App for PlayDeck {
                             }
                         }
                         if changed {
-                            let _ = self.lib.save();
-                            self.rebuild_rows();
+                            art_save_needed = true;
+                            art_rebuild_needed = true;
                         }
                     }
                     // Пустой фон не кэшируем (art-сервис его и не
@@ -438,6 +446,7 @@ impl eframe::App for PlayDeck {
                     if !data.is_empty() {
                         self.texture_queue.push_back(PendingTexture::Backdrop {
                             game_id,
+                            full,
                             frames: data.frames.into(),
                             loaded_frames: Vec::new(),
                             loaded_blurred: Vec::new(),
@@ -456,17 +465,29 @@ impl eframe::App for PlayDeck {
                 }
             }
         }
-        // Бюджет загрузки текстур на кадр: пачка готовых обложек
-        // и фонов не роняет кадр; остальное подождёт следующие.
+        if art_save_needed {
+            let _ = self.lib.save();
+        }
+        if art_rebuild_needed {
+            self.rebuild_rows();
+        }
+        // Бюджет загрузки текстур на кадр в байтах: пачка готовых
+        // обложек и фонов не роняет кадр; остальное подождёт.
+        // Раньше бюджет был в штуках и кадр фона 1080p считался
+        // за 2 — до 16 МБ glTexImage2D за кадр.
         {
-            const TEXTURE_BUDGET_PER_FRAME: usize = 4;
-            let mut budget = TEXTURE_BUDGET_PER_FRAME;
-            while budget > 0 {
+            // ~6 МБ RGBA за кадр: один кадр фона 720p (3.7 МБ) или
+            // несколько обложек. Первый элемент грузится всегда,
+            // иначе очередь встанет навсегда.
+            const TEXTURE_BUDGET_BYTES: usize = 6 * 1024 * 1024;
+            let mut spent = 0usize;
+            while spent < TEXTURE_BUDGET_BYTES {
                 let Some(mut pending) = self.texture_queue.pop_front() else {
                     break;
                 };
                 match &mut pending {
                     PendingTexture::Cover { game_id, image } => {
+                        spent += image.size[0] * image.size[1] * 4;
                         let tex = ctx.load_texture(
                             game_id.clone(),
                             std::mem::replace(
@@ -476,7 +497,6 @@ impl eframe::App for PlayDeck {
                             TextureOptions::LINEAR,
                         );
                         self.art.insert_texture(game_id.clone(), tex);
-                        budget -= 1;
                     }
                     PendingTexture::Backdrop {
                         game_id,
@@ -486,8 +506,9 @@ impl eframe::App for PlayDeck {
                         brightness,
                         ..
                     } => {
-                        // Один кадр фона = 2 загрузки (кадр + блюр).
                         if let Some(frame) = frames.pop_front() {
+                            spent += frame.image.size[0] * frame.image.size[1] * 4
+                                + frame.blurred.size[0] * frame.blurred.size[1] * 4;
                             let index = loaded_frames.len();
                             loaded_frames.push(ctx.load_texture(
                                 format!("bg:{game_id}:{index}"),
@@ -500,7 +521,6 @@ impl eframe::App for PlayDeck {
                                 TextureOptions::LINEAR,
                             ));
                             brightness.push(frame.brightness);
-                            budget = budget.saturating_sub(2);
                         }
                         if !frames.is_empty() {
                             self.texture_queue.push_front(pending);
@@ -508,6 +528,7 @@ impl eframe::App for PlayDeck {
                         }
                         if let PendingTexture::Backdrop {
                             game_id,
+                            full,
                             loaded_frames,
                             loaded_blurred,
                             brightness,
@@ -517,18 +538,22 @@ impl eframe::App for PlayDeck {
                         } = pending
                         {
                             let is_shown = self.shown_game.as_deref() == Some(game_id.as_str());
-                            self.art.insert_backdrop(
-                                game_id,
-                                LoadedBackdrop {
-                                    frames: loaded_frames,
-                                    blurred: loaded_blurred,
-                                    brightness,
-                                    description,
-                                    genres,
-                                },
-                            );
+                            // Hero-only не затирает уже полный фон.
+                            if full || !self.art.backdrop_is_full(&game_id) {
+                                self.art.insert_backdrop(
+                                    game_id,
+                                    LoadedBackdrop {
+                                        full,
+                                        frames: loaded_frames,
+                                        blurred: loaded_blurred,
+                                        brightness,
+                                        description,
+                                        genres,
+                                    },
+                                );
+                            }
                             self.hero_cache = None;
-                            if is_shown {
+                            if is_shown && full {
                                 self.frame_idx = 0;
                                 self.frame_since = Instant::now();
                             }
@@ -686,12 +711,16 @@ impl eframe::App for PlayDeck {
             .unwrap_or_else(|| vec![self.selected]);
         for game_idx in neighbor_indices.iter() {
             let priority = *game_idx == self.selected;
+            // Скриншоты фона — только выбранной игре после паузы
+            // 400 мс: при листании соседи и сама игра получают
+            // hero, а не 7 кадров декода на каждый шаг.
+            let full = priority && self.selected_since.elapsed() >= Duration::from_millis(400);
             {
                 if let Some(game) = self.lib.library().games.get(*game_idx) {
                     if game.source == Source::Steam {
                         if let Some(appid) = game.appid {
                             let id = game.id.clone();
-                            self.ensure_backdrop(&id, appid, priority);
+                            self.ensure_backdrop(&id, appid, priority, full);
                         }
                     }
                 }
@@ -757,6 +786,7 @@ impl eframe::App for PlayDeck {
             }
         }
 
+        let perf_pre_end = Instant::now();
         // --- Ввод: геймпад
         let capture = if self.show_settings && self.settings_mode != SettingsMode::List {
             Capture::SettingsMode
@@ -1076,10 +1106,23 @@ impl eframe::App for PlayDeck {
             self.uninstall_hold_since = None;
         }
 
+        // Dev-замер листания: PLAYDECK_PERF_SCROLL=1 листает ряд
+        // вправо каждые 120 мс (темп повтора геймпада).
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        if std::env::var_os("PLAYDECK_PERF_SCROLL").is_some()
+            && self.last_pad_nav.elapsed() >= Duration::from_millis(120)
+        {
+            self.last_pad_nav = Instant::now();
+            self.last_input = Instant::now();
+            self.handle_nav(Nav::Right, ctx);
+        }
+        let perf_input_end = Instant::now();
         // Сцену библиотеки не рисуем под непрозрачными оверлеями:
         // у них свой фон (градиент/блюр), а ряды под ними — лишняя
-        // работа кадра. Контекстное меню и форма — полупрозрачные,
-        // сцена под ними нужна.
+        // работа кадра.
+        // Диалоги/меню тоже рисуют собственную непрозрачную
+        // сцену: библиотека под ними не видна, рисовать её —
+        // двойная сцена каждый кадр.
         let opaque_overlay = self.hub.is_some()
             || self.game_screen.is_some()
             || self.all_games.is_some()
@@ -1087,6 +1130,11 @@ impl eframe::App for PlayDeck {
             || self.show_settings
             || self.keyboard.is_some()
             || self.onboarding.is_some()
+            || self.dialog.is_some()
+            || self.context_menu.is_some()
+            || self.power_menu.is_some()
+            || self.collection_picker.is_some()
+            || self.show_browser_form
             || self.boot_active();
         if !opaque_overlay {
             egui::CentralPanel::default()
@@ -1158,6 +1206,24 @@ impl eframe::App for PlayDeck {
         // Ставится последним, чтобы виджеты не перекрыли иконку.
         if !self.mouse_seen || self.last_mouse_move.elapsed() > Duration::from_millis(3500) {
             ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        // Профилировщик кадра: фазы подготовка/ввод/отрисовка.
+        let perf_end = Instant::now();
+        let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f32() * 1000.0;
+        self.perf.record(crate::perf::FrameSample {
+            interval_ms: perf_interval_ms,
+            cpu_ms: ms(perf_frame_start, perf_end),
+            pre_ms: ms(perf_frame_start, perf_pre_end),
+            input_ms: ms(perf_pre_end, perf_input_end),
+            draw_ms: ms(perf_input_end, perf_end),
+        });
+        // Dev-замеры: PLAYDECK_PERF=1 — сводка в лог каждые 5 с.
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        if std::env::var_os("PLAYDECK_PERF").is_some()
+            && self.perf_log_at.elapsed() >= Duration::from_secs(5)
+        {
+            self.perf_log_at = Instant::now();
+            crate::log::info(format!("perf: {}", self.perf.summary_line()));
         }
     }
 }
