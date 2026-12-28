@@ -1,6 +1,6 @@
 [package]
 name = "playdeck"
-version = "0.6.5"
+version = "0.6.6"
 edition = "2021"
 description = "PlayDeck — a premium console-style shell for your PC game library"
 license = "MIT"
@@ -31,6 +31,10 @@ rfd = "0.15"
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow"] }
 winreg = "0.55"
+# DualSense напрямую по HID: WGI (gilrs) по Bluetooth его часто
+# не видит. Только Windows: на Linux/macOS gilrs видит сам, а
+# hidapi там тянет libudev.
+hidapi = "2"
 
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
