@@ -9,6 +9,7 @@ mod backdrop;
 mod cache;
 mod discord;
 mod exe_icon;
+mod foreground;
 mod gallery;
 mod game_close;
 mod gamepad;

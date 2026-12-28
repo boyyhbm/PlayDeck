@@ -62,6 +62,79 @@ pub fn find_game_process<'a>(
         .find(|p| p.exe_name.to_lowercase() == target_name)
 }
 
+fn normalize_path(s: &str) -> String {
+    s.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// Процессы, чей exe лежит внутри папки установки игры.
+/// Steam-игры не отдают target exe (запуск через steam://),
+/// поэтому процесс игры ищется по install_dir: это и есть
+/// корень дерева закрытия. Steam и его webhelper исключаются
+/// по имени, собственный процесс — по pid.
+pub fn processes_in_install_dir<'a>(
+    processes: &'a [ProcInfo],
+    install_dir: &str,
+    exclude_pids: &[u32],
+) -> Vec<&'a ProcInfo> {
+    let dir = normalize_path(install_dir);
+    if dir.is_empty() {
+        return Vec::new();
+    }
+    let prefix = format!("{dir}/");
+    let own = std::process::id();
+    processes
+        .iter()
+        .filter(|p| {
+            p.pid != own
+                && !exclude_pids.contains(&p.pid)
+                && !matches!(
+                    p.exe_name.to_lowercase().as_str(),
+                    "steam.exe" | "steamwebhelper.exe" | "steamservice.exe"
+                )
+                && p.exe_path
+                    .as_deref()
+                    .map(|path| normalize_path(path).starts_with(&prefix))
+                    .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Главный процесс игры в папке установки: тот, чей родитель
+/// не из той же папки (корень дерева), при равенстве — самый
+/// неглубокий exe. Дочерние рендеры/краш-хендлеры корнем не
+/// становятся, пока жив их родитель из папки игры.
+pub fn find_game_process_in_dir<'a>(
+    processes: &'a [ProcInfo],
+    install_dir: &str,
+    exclude_pids: &[u32],
+) -> Option<&'a ProcInfo> {
+    let in_dir = processes_in_install_dir(processes, install_dir, exclude_pids);
+    let in_dir_pids: std::collections::HashSet<u32> = in_dir.iter().map(|p| p.pid).collect();
+    in_dir.into_iter().min_by_key(|p| {
+        let depth = p
+            .exe_path
+            .as_deref()
+            .map(|path| normalize_path(path).matches('/').count())
+            .unwrap_or(usize::MAX);
+        (in_dir_pids.contains(&p.parent_pid), depth, p.pid)
+    })
+}
+
+/// Найти процесс игры по target любого вида: путь exe —
+/// точное совпадение/имя, папка установки (Steam) — процесс
+/// внутри папки. Единая точка для наблюдателя и кнопки PS.
+pub fn find_game_process_any<'a>(
+    processes: &'a [ProcInfo],
+    target: &str,
+    exclude_pids: &[u32],
+) -> Option<&'a ProcInfo> {
+    if target.to_lowercase().ends_with(".exe") {
+        find_game_process(processes, target, exclude_pids)
+    } else {
+        find_game_process_in_dir(processes, target, exclude_pids)
+    }
+}
+
 /// Жив ли процесс с этим pid в свежем списке.
 pub fn process_alive(processes: &[ProcInfo], pid: u32) -> bool {
     processes.iter().any(|p| p.pid == pid)
@@ -204,7 +277,7 @@ impl DetachedWatcher {
                         });
                         finished.push(watch.game_id.clone());
                     } else if let Some(found) =
-                        find_game_process(processes, &watch.target, &watch.preexisting_pids)
+                        find_game_process_any(processes, &watch.target, &watch.preexisting_pids)
                     {
                         watch.pid = Some(found.pid);
                         watch.found_at = Some(now);
@@ -590,6 +663,56 @@ mod tests {
         assert!(find_game_process(&processes, "", &[]).is_none());
         assert!(process_alive(&processes, 10));
         assert!(!process_alive(&processes, 99));
+    }
+
+    #[test]
+    fn finds_steam_game_by_install_dir_root_process() {
+        // Steam target exe не отдаёт: ищем по папке установки.
+        // Корень — игра, а не её дочерний рендер и не Steam.
+        let mut game = proc(
+            200,
+            "game.exe",
+            Some(r"D:\Steam\steamapps\common\My Game\game.exe"),
+        );
+        game.parent_pid = 100;
+        let mut render = proc(
+            201,
+            "render.exe",
+            Some(r"D:\Steam\steamapps\common\My Game\bin\render.exe"),
+        );
+        render.parent_pid = 200;
+        let processes = vec![
+            proc(100, "steam.exe", Some(r"D:\Steam\steam.exe")),
+            render,
+            game,
+            proc(
+                300,
+                "other.exe",
+                Some(r"D:\Steam\steamapps\common\Other\other.exe"),
+            ),
+        ];
+        let dir = r"D:\Steam\steamapps\common\My Game";
+        assert_eq!(
+            find_game_process_in_dir(&processes, dir, &[]).unwrap().pid,
+            200
+        );
+        assert_eq!(
+            find_game_process_any(&processes, dir, &[]).unwrap().pid,
+            200
+        );
+        let in_dir: Vec<u32> = processes_in_install_dir(&processes, dir, &[])
+            .iter()
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(in_dir, vec![201, 200]);
+        // Чужая папка и исключённые pid не подходят.
+        assert!(find_game_process_in_dir(&processes, r"D:\Nope", &[]).is_none());
+        assert_eq!(
+            find_game_process_in_dir(&processes, dir, &[200])
+                .unwrap()
+                .pid,
+            201
+        );
     }
 
     #[test]

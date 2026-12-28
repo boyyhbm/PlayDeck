@@ -202,7 +202,7 @@ fn default_volume() -> f32 {
     0.8
 }
 
-pub const SETTINGS_VERSION: u32 = 3;
+pub const SETTINGS_VERSION: u32 = 4;
 
 pub(super) fn default_deadzone() -> f32 {
     0.18
@@ -284,6 +284,15 @@ impl Settings {
             // пара ровно старая (пользователь не настраивал),
             // заменяем на новый темп 350/120. Свои значения не
             // трогаем.
+            // Миграция v3 -> v4 (v0.6.7): возврат из игры по
+            // умолчанию сразу закрывает игру, без диалога
+            // подтверждения поверх игры. Один раз сбрасываем
+            // «confirm» в «close»: кнопка PS должна работать
+            // как на приставке; подтверждение можно включить
+            // обратно в настройках.
+            if self.version < 4 {
+                self.home_action = default_home_action();
+            }
             if self.repeat_delay_ms == 450 && self.repeat_interval_ms == 160 {
                 self.repeat_delay_ms = default_repeat_delay_ms();
                 self.repeat_interval_ms = default_repeat_interval_ms();
