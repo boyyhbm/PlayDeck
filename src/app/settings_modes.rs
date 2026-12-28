@@ -523,6 +523,12 @@ impl PlayDeck {
             self.perf.summary_line()
         ));
         lines.push(self.tf("diag_repaint", &[("mode", self.repaint_mode.label())]));
+        // Сколько игр нашёл последний скан по каждому источнику:
+        // «игра из Epic не появилась» проверяется этой строкой.
+        lines.push(match self.scan.last_summary() {
+            Some(summary) => self.tf("diag_scan", &[("summary", summary)]),
+            None => self.t("diag_scan_none").to_string(),
+        });
         lines.push(String::new());
         lines.push(self.t("diag_recent_errors").to_string());
         if diag.recent_errors.is_empty() {
