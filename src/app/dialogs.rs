@@ -221,7 +221,7 @@ impl PlayDeck {
                     .unwrap_or(false);
                 (hovered, hovered && i.pointer.primary_clicked())
             });
-            if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if hovered && self.hover_select() {
                 self.dialog_yes = yes;
             }
             if focused {

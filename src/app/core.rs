@@ -66,6 +66,7 @@ impl PlayDeck {
         }
         .as_deref()
         {
+            Some("rows") => SettingsMode::Rows,
             Some("deadzone") => SettingsMode::Deadzone,
             Some("tester") => SettingsMode::Tester,
             Some("diagnostics") => SettingsMode::Diagnostics,
@@ -113,6 +114,9 @@ impl PlayDeck {
             settings_mode,
             settings_focus: 0,
             settings_scroll_pending: false,
+            rows_focus: 0,
+            rows_scroll_pending: false,
+            rows_candidates_cache: None,
             remap_error: None,
             dialog: if interactive_hooks && dev_env_present("PLAYDECK_OPEN_POWER") {
                 Some(Dialog::Power)
@@ -137,8 +141,7 @@ impl PlayDeck {
             started: Instant::now(),
             last_input: Instant::now(),
             last_pad_nav: Instant::now() - Duration::from_secs(10),
-            last_mouse_pos: None,
-            mouse_moved: false,
+            mouse_tracker: MouseTracker::new(),
             mouse_seen: false,
             keyboard_repeater: DirectionRepeater::new(),
             deadzone_repeater: DirectionRepeater::new(),
@@ -158,7 +161,12 @@ impl PlayDeck {
             pending_fullscreen: None,
             diagnostics_cache: None,
             perf: crate::perf::Perf::new(),
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             perf_log_at: Instant::now(),
+            repaint_floor: false,
+            fast_frames: 0,
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+            perf_warmed: false,
             instance_guard,
             deferred_done: !interactive_hooks,
             first_frame_logged: false,
@@ -195,6 +203,7 @@ impl PlayDeck {
             last_search_layout_ru: None,
             theme_cache_key: None,
             system_light_cache: None,
+            theme_hour_cache: None,
             cache_clear_rx: None,
             cache_epoch_seen: crate::cache::cache_epoch(),
             texture_queue: VecDeque::new(),
@@ -458,12 +467,22 @@ impl PlayDeck {
     /// Windows не читаются каждый кадр. Авто-тема на Windows
     /// следует AppsUseLightTheme, иначе — времени суток.
     pub(super) fn refresh_theme(&mut self) {
-        let mode_code =
-            dev_env("PLAYDECK_THEME").unwrap_or_else(|| self.lib.settings().theme_mode.clone());
-        let accent =
-            dev_env("PLAYDECK_ACCENT").unwrap_or_else(|| self.lib.settings().accent.clone());
-        let hour = chrono::Local::now().hour();
-        let high_contrast = self.lib.settings().high_contrast;
+        // Час — из кэша на 30 с: авто-тема переключается по
+        // границе часа, точность до кадра ей не нужна.
+        let hour = match self.theme_hour_cache {
+            Some((at, hour)) if at.elapsed() < Duration::from_secs(30) => hour,
+            _ => {
+                let hour = chrono::Local::now().hour();
+                self.theme_hour_cache = Some((Instant::now(), hour));
+                hour
+            }
+        };
+        let dev_mode = dev_env("PLAYDECK_THEME");
+        let dev_accent = dev_env("PLAYDECK_ACCENT");
+        let settings = self.lib.settings();
+        let mode_code: &str = dev_mode.as_deref().unwrap_or(&settings.theme_mode);
+        let accent: &str = dev_accent.as_deref().unwrap_or(&settings.accent);
+        let high_contrast = settings.high_contrast;
         let system_light = if mode_code == "auto" {
             match self.system_light_cache {
                 Some((at, value)) if at.elapsed() < Duration::from_secs(5) => value,
@@ -476,10 +495,25 @@ impl PlayDeck {
         } else {
             None
         };
-        let key = (mode_code, accent, hour, high_contrast, system_light);
-        if self.theme_cache_key.as_ref() == Some(&key) {
+        // Сравнение по заимствованным строкам: клоны режима и
+        // акцента каждый кадр были чистой аллокацией.
+        let unchanged = self.theme_cache_key.as_ref().is_some_and(|key| {
+            key.0 == mode_code
+                && key.1 == accent
+                && key.2 == hour
+                && key.3 == high_contrast
+                && key.4 == system_light
+        });
+        if unchanged {
             return;
         }
+        let key = (
+            mode_code.to_string(),
+            accent.to_string(),
+            hour,
+            high_contrast,
+            system_light,
+        );
         self.theme = Theme::resolve_with_options(
             ThemeMode::from_settings(&key.0),
             &key.1,
@@ -489,7 +523,6 @@ impl PlayDeck {
         );
         self.theme_cache_key = Some(key);
     }
-
     /// Баннер с повтором виден (ошибка скана / нет сети /
     /// частичный скан): управляется с геймпада, зона Banner.
     pub(super) fn banner_retry_visible(&self) -> bool {
@@ -696,15 +729,49 @@ impl PlayDeck {
         }
     }
 
-    /// Пересобрать ряды после изменения библиотеки.
+    /// Пересобрать ряды после изменения библиотеки или конфига
+    /// рядов. Фокус остаётся на том же ряду (по id), если ряд
+    /// ещё виден; иначе прижимается к последнему.
     pub(super) fn rebuild_rows(&mut self) {
         self.library_revision = self.library_revision.wrapping_add(1);
+        // Id удалённых коллекций вычищаем из конфига рядов, чтобы
+        // настройки не показывали призраков. Жанры не трогаем:
+        // включённый жанр может временно опустеть и вернуться.
+        let collection_ids: Vec<String> = self
+            .lib
+            .library()
+            .collections
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let before = self.lib.settings().library_rows.len();
+        self.lib
+            .settings_mut()
+            .library_rows
+            .retain(|id| match id.strip_prefix("collection:") {
+                Some(collection_id) => collection_ids.iter().any(|c| c == collection_id),
+                None => true,
+            });
+        if self.lib.settings().library_rows.len() != before {
+            let cleaned = crate::rows::sanitize_library_rows(std::mem::take(
+                &mut self.lib.settings_mut().library_rows,
+            ));
+            self.lib.settings_mut().library_rows = cleaned;
+            self.mark_settings_dirty();
+        }
+        let focused_id = self.rows.get(self.row_focus).map(|row| row.id.clone());
         self.rows = crate::rows::build_rows_at(
             &self.lib.library().games,
             &self.lib.library().collections,
             now_unix(),
+            &self.lib.settings().library_rows,
         );
-        if self.row_focus >= self.rows.len() {
+        if let Some(pos) = focused_id
+            .as_ref()
+            .and_then(|id| self.rows.iter().position(|row| &row.id == id))
+        {
+            self.row_focus = pos;
+        } else if self.row_focus >= self.rows.len() {
             self.row_focus = self.rows.len().saturating_sub(1);
         }
     }
