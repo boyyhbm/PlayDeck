@@ -2,6 +2,7 @@
 
 use super::bindings::{button_name, default_binding, ACTIONS};
 use super::calibration::PadCalibration;
+use super::home::HomeCombo;
 use super::repeater::{stick_direction, DirectionRepeater};
 use super::{Capture, Nav, PadEvent, PadKind, PadPower};
 use crate::model::Settings;
@@ -617,6 +618,15 @@ impl Gamepads {
             self.page_repeater.reset();
         }
         actions
+    }
+
+    /// Удерживается ли «домашняя» комбинация на любом геймпаде
+    /// (кнопки одного геймпада, не смесь двух). Работает и когда
+    /// окно PlayDeck без фокуса: gilrs читает геймпад в фоне,
+    /// пока игра запущена. Guide могут перехватить Game Bar /
+    /// Steam — тогда сработает запасная Select+Start.
+    pub fn home_combo_held(&self, combo: HomeCombo) -> bool {
+        self.pads.values().any(|state| combo.held(&state.pressed))
     }
 
     /// Забрать события подключения/отключения для тостов.
