@@ -121,27 +121,46 @@ impl PlayDeck {
         // справа от заголовка фокусного ряда, по краю колонки.
         let mut header_right = content.right();
         if content.width() > 1100.0 {
-            let mut parts = vec![format!("Steam: {}", self.lib.counts().steam)];
-            if self.lib.counts().epic > 0 {
-                parts.push(format!("Epic: {}", self.lib.counts().epic));
+            // Сводка по источникам меняется только при рескане:
+            // кэш по счётчикам вместо vec+format+join каждый кадр.
+            let counts = self.lib.counts();
+            let lang = self.lang();
+            type SummaryKey = (usize, usize, usize, usize, usize, usize, bool);
+            thread_local! {
+                static SUMMARY: std::cell::RefCell<Option<(SummaryKey, String)>> =
+                    const { std::cell::RefCell::new(None) };
             }
-            if self.lib.counts().gog > 0 {
-                parts.push(format!("GOG: {}", self.lib.counts().gog));
-            }
-            if self.lib.counts().xbox > 0 {
-                parts.push(format!("Xbox: {}", self.lib.counts().xbox));
-            }
-            parts.push(format!(
-                "{}: {}",
-                self.t("row_local"),
-                self.lib.counts().local
-            ));
-            parts.push(format!(
-                "{}: {}",
-                self.t("row_browser"),
-                self.lib.counts().browser
-            ));
-            let summary = parts.join("  ·  ");
+            let key = (
+                counts.steam,
+                counts.epic,
+                counts.gog,
+                counts.xbox,
+                counts.local,
+                counts.browser,
+                lang == Lang::Ru,
+            );
+            let summary = SUMMARY.with(|cache| {
+                if let Some((cached_key, text)) = &*cache.borrow() {
+                    if *cached_key == key {
+                        return text.clone();
+                    }
+                }
+                let mut parts = vec![format!("Steam: {}", counts.steam)];
+                if counts.epic > 0 {
+                    parts.push(format!("Epic: {}", counts.epic));
+                }
+                if counts.gog > 0 {
+                    parts.push(format!("GOG: {}", counts.gog));
+                }
+                if counts.xbox > 0 {
+                    parts.push(format!("Xbox: {}", counts.xbox));
+                }
+                parts.push(format!("{}: {}", tr(lang, "row_local"), counts.local));
+                parts.push(format!("{}: {}", tr(lang, "row_browser"), counts.browser));
+                let text = parts.join("  ·  ");
+                *cache.borrow_mut() = Some((key, text.clone()));
+                text
+            });
             let summary_w = painter
                 .layout_no_wrap(
                     summary.clone(),
@@ -164,7 +183,10 @@ impl PlayDeck {
             );
             header_right = pill.left() - 12.0;
         }
-        if self.row_focus + 1 < self.rows.len() {
+        // Видимая пара — фокусный ряд и следующий: подсказка
+        // только если есть ряд за пределами этой пары (при двух
+        // рядах по умолчанию «внизу ещё ряды» была ложной).
+        if self.row_focus + 2 < self.rows.len() {
             let label = format!("↓ {}", self.t("more_rows_below"));
             let w = painter
                 .layout_no_wrap(label.clone(), semibold(type_scale::CAPTION), accent)
@@ -202,11 +224,6 @@ impl PlayDeck {
                 .collect();
             self.card_anim.retain(|key, _| keep.contains(&key.0));
         }
-        // Приоритет последнего ввода явный: ховер выбирает только
-        // когда последний ввод — мышь и она реально двигалась.
-        let hover_select_allowed = self.mouse_moved
-            && self.last_input_kind == InputKind::Mouse
-            && self.last_pad_nav.elapsed() > Duration::from_millis(600);
         // Карточки клипятся по колонке контента: на ultrawide ряд
         // не уезжает в симметричные поля.
         let clip = painter.with_clip_rect(Rect::from_min_max(
@@ -273,7 +290,7 @@ impl PlayDeck {
             text_backdrop(
                 &clip,
                 Rect::from_min_size(
-                    Pos2::new(left - 16.0, block_y),
+                    Pos2::new(left - 16.0, block_y - 1.0),
                     Vec2::new(title_w + counter_w + 48.0, 32.0),
                 ),
                 self.theme,
@@ -283,7 +300,7 @@ impl PlayDeck {
             if focused_row {
                 clip.rect_filled(
                     Rect::from_min_size(
-                        Pos2::new(left - 16.0, block_y + 7.0),
+                        Pos2::new(left - 16.0, block_y + 5.0),
                         Vec2::new(4.0, 20.0),
                     ),
                     radius::corner(2.0),
@@ -291,7 +308,7 @@ impl PlayDeck {
                 );
             }
             clip.text(
-                Pos2::new(left, block_y + 16.0),
+                Pos2::new(left, block_y + 15.0),
                 Align2::LEFT_CENTER,
                 title_text,
                 extrabold(title_size),
@@ -299,7 +316,7 @@ impl PlayDeck {
             );
             if let Some(counter) = counter {
                 let pill = Rect::from_min_size(
-                    Pos2::new(left + title_w + 16.0, block_y + 1.0),
+                    Pos2::new(left + title_w + 16.0, block_y),
                     Vec2::new(counter_w, 30.0),
                 );
                 clip.rect_filled(pill, radius::pill(30.0), accent);
@@ -367,19 +384,47 @@ impl PlayDeck {
                     Vec2::ZERO
                 };
                 let card = Rect::from_min_size(
-                    Pos2::new(x - (w - card_w) / 2.0, cards_y - a * 6.0) + bump,
+                    // Подъём ограничен резервом title_h: карточка и
+                    // кольцо фокуса не заезжают на заголовок ряда.
+                    Pos2::new(x - (w - card_w) / 2.0, cards_y - a * 4.0) + bump,
                     Vec2::new(w, h),
                 );
-                self.draw_card(
+                let resp = self.draw_card(
                     ui,
                     &clip,
                     card,
                     game_idx,
                     a,
                     accent,
-                    hover_select_allowed,
-                    row_idx,
+                    egui::Id::new(("card", row_idx, game_idx)),
                 );
+                if resp.secondary_clicked() {
+                    self.row_focus = row_idx;
+                    self.set_selected(game_idx);
+                    self.focus_zone = FocusZone::Library;
+                    self.open_context();
+                } else if resp.clicked() {
+                    let now = Instant::now();
+                    let double = matches!(self.last_click, Some((idx, at)) if idx == game_idx && now.duration_since(at).as_millis() < 450);
+                    let was_selected = self.selected == game_idx && self.row_focus == row_idx;
+                    self.row_focus = row_idx;
+                    self.set_selected(game_idx);
+                    self.focus_zone = FocusZone::Library;
+                    self.last_click = Some((game_idx, now));
+                    if double {
+                        self.launch_selected();
+                    } else if was_selected {
+                        // Клик по выбранной карточке — экран игры.
+                        self.open_game_screen();
+                    }
+                } else if resp.hovered()
+                    && self.hover_select()
+                    && (self.selected != game_idx || self.row_focus != row_idx)
+                {
+                    self.row_focus = row_idx;
+                    self.set_selected(game_idx);
+                    self.focus_zone = FocusZone::Library;
+                }
             }
             self.rows[row_idx] = row;
         }
@@ -404,87 +449,154 @@ impl PlayDeck {
         } else {
             radius::CARD
         };
-        // Градиент полосами с округлёнными только крайними:
-        // силуэт карточки круглый, как у настоящей обложки.
+        // Градиент одним мешем по строкам с inset по скруглению
+        // углов: раньше 7 rect-форм + паттерн десятками форм на
+        // карточку — тесселяция egui дороже самой отрисовки.
+        // Теперь заглушка — 2 меша (градиент + паттерн) и текст.
         const BANDS: usize = 7;
-        for step in 0..BANDS {
-            let f = step as f32 / (BANDS - 1) as f32;
+        let mut mesh = egui::epaint::Mesh::default();
+        for step in 0..=BANDS {
+            let f = step as f32 / BANDS as f32;
             let c = mix(glow, deep, f.powf(1.15));
-            let y0 = card.top() + card.height() * step as f32 / BANDS as f32;
-            let y1 = card.top() + card.height() * (step + 1) as f32 / BANDS as f32 + 1.0;
-            let corners = CornerRadius {
-                nw: if step == 0 { r as u8 } else { 0 },
-                ne: if step == 0 { r as u8 } else { 0 },
-                sw: if step == BANDS - 1 { r as u8 } else { 0 },
-                se: if step == BANDS - 1 { r as u8 } else { 0 },
+            let y = card.top() + card.height() * f;
+            let dy = (y - card.top()).min(card.bottom() - y);
+            let inset = if dy < r {
+                r - (r * r - (r - dy) * (r - dy)).max(0.0).sqrt()
+            } else {
+                0.0
             };
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(card.left(), y0), Pos2::new(card.right(), y1)),
-                corners,
-                c,
-            );
+            for x in [card.left() + inset, card.right() - inset] {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::new(x, y),
+                    uv: Pos2::ZERO,
+                    color: c,
+                });
+            }
+            if step > 0 {
+                let a = (step as u32 - 1) * 2;
+                mesh.indices
+                    .extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
+            }
         }
+        painter.add(Shape::mesh(mesh));
         // Паттерн внутри рамки: не выходит за скругления углов.
+        // Весь паттерн — один меш квадов/вееров вместо формы на
+        // каждую точку/полосу/дугу.
         let inner = card.shrink(r * 0.55);
         let clipped = painter.with_clip_rect(inner);
+        let mut mesh = egui::epaint::Mesh::default();
+        let quad = |mesh: &mut egui::epaint::Mesh, pts: [Pos2; 4], color: Color32| {
+            let base = mesh.vertices.len() as u32;
+            for pos in pts {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos,
+                    uv: Pos2::ZERO,
+                    color,
+                });
+            }
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
         match pattern {
             0 => {
-                // Диагональные полосы.
+                // Диагональные полосы квадами вдоль направления.
                 let stripe = alpha(acc, 42);
+                let dir = Vec2::new(card.height() * 0.6, -card.height()).normalized();
+                let normal = Vec2::new(-dir.y, dir.x) * (card.width() * 0.035);
                 let mut offset = -card.height();
                 while offset < card.width() {
-                    clipped.line_segment(
-                        [
-                            Pos2::new(card.left() + offset, card.bottom()),
-                            Pos2::new(card.left() + offset + card.height() * 0.6, card.top()),
-                        ],
-                        Stroke::new(card.width() * 0.07, stripe),
+                    let a = Pos2::new(card.left() + offset, card.bottom());
+                    let b = a + dir * (card.height() * 1.17);
+                    quad(
+                        &mut mesh,
+                        [a - normal, a + normal, b + normal, b - normal],
+                        stripe,
                     );
                     offset += card.width() * 0.30;
                 }
             }
             1 => {
-                // Концентрические дуги из верхнего угла.
+                // Концентрические дуги из верхнего угла: лента
+                // квадов по четверти окружности.
+                let center = Pos2::new(card.right(), card.top());
                 for i in 1..=5 {
-                    clipped.circle_stroke(
-                        Pos2::new(card.right(), card.top()),
-                        card.width() * 0.32 * i as f32,
-                        Stroke::new(2.0_f32, alpha(acc, 66)),
-                    );
+                    let radius = card.width() * 0.32 * i as f32;
+                    const STEPS: usize = 20;
+                    for step in 0..STEPS {
+                        let a0 = step as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
+                        let a1 = (step + 1) as f32 / STEPS as f32 * std::f32::consts::FRAC_PI_2;
+                        let p =
+                            |ang: f32, rad: f32| center + Vec2::new(-ang.cos(), ang.sin()) * rad;
+                        quad(
+                            &mut mesh,
+                            [
+                                p(a0, radius - 1.0),
+                                p(a0, radius + 1.0),
+                                p(a1, radius + 1.0),
+                                p(a1, radius - 1.0),
+                            ],
+                            alpha(acc, 66),
+                        );
+                    }
                 }
             }
             2 => {
-                // Сетка точек.
+                // Сетка точек шестиугольными веерами.
                 let step = card.width() / 6.0;
                 let mut y = card.top() + step * 0.7;
                 while y < card.bottom() - step * 0.4 {
                     let mut x = card.left() + step * 0.7;
                     while x < card.right() - step * 0.4 {
-                        clipped.circle_filled(Pos2::new(x, y), 2.6, alpha(acc, 74));
+                        let center = Pos2::new(x, y);
+                        let base = mesh.vertices.len() as u32;
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: center,
+                            uv: Pos2::ZERO,
+                            color: alpha(acc, 74),
+                        });
+                        for seg in 0..6 {
+                            let ang = seg as f32 / 6.0 * std::f32::consts::TAU;
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: center + Vec2::new(ang.cos(), ang.sin()) * 2.6,
+                                uv: Pos2::ZERO,
+                                color: alpha(acc, 74),
+                            });
+                        }
+                        for seg in 0..6u32 {
+                            mesh.indices.extend_from_slice(&[
+                                base,
+                                base + 1 + seg,
+                                base + 1 + (seg + 1) % 6,
+                            ]);
+                        }
                         x += step;
                     }
                     y += step;
                 }
             }
             3 => {
-                // Диагональный раскол: тёмная половина + акцентная грань.
-                let mut mesh = egui::epaint::Mesh::default();
-                for (pos, color) in [
-                    (inner.left_bottom(), alpha(deep, 150)),
-                    (inner.right_top(), alpha(deep, 150)),
-                    (inner.right_bottom(), alpha(deep, 150)),
-                ] {
-                    mesh.vertices.push(egui::epaint::Vertex {
-                        pos,
-                        uv: Pos2::ZERO,
-                        color,
-                    });
-                }
-                mesh.indices.extend_from_slice(&[0, 1, 2]);
-                clipped.add(Shape::mesh(mesh));
-                clipped.line_segment(
-                    [inner.left_bottom(), inner.right_top()],
-                    Stroke::new(2.5_f32, alpha(acc, 190)),
+                // Диагональный раскол: тёмная половина + грань.
+                quad(
+                    &mut mesh,
+                    [
+                        inner.left_bottom(),
+                        inner.right_top(),
+                        inner.right_bottom(),
+                        inner.right_bottom(),
+                    ],
+                    alpha(deep, 150),
+                );
+                let dir = (inner.right_top() - inner.left_bottom()).normalized();
+                let normal = Vec2::new(-dir.y, dir.x) * 1.25;
+                quad(
+                    &mut mesh,
+                    [
+                        inner.left_bottom() - normal,
+                        inner.left_bottom() + normal,
+                        inner.right_top() + normal,
+                        inner.right_top() - normal,
+                    ],
+                    alpha(acc, 190),
                 );
             }
             _ => {
@@ -492,17 +604,24 @@ impl PlayDeck {
                 for i in 0..6 {
                     let y = card.top() + card.height() * (0.10 + i as f32 * 0.13);
                     let w = card.width() * (0.34 + ((hash >> (i * 3)) % 5) as f32 * 0.11);
-                    clipped.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(card.left() + card.width() * 0.09, y),
-                            Vec2::new(w, 3.0),
-                        ),
-                        radius::corner(1.5),
+                    let rect = Rect::from_min_size(
+                        Pos2::new(card.left() + card.width() * 0.09, y),
+                        Vec2::new(w, 3.0),
+                    );
+                    quad(
+                        &mut mesh,
+                        [
+                            rect.left_top(),
+                            rect.right_top(),
+                            rect.right_bottom(),
+                            rect.left_bottom(),
+                        ],
                         alpha(acc, 84),
                     );
                 }
             }
         }
+        clipped.add(Shape::mesh(mesh));
         // Силуэт-геометрия: большой круг свечения за монограммой.
         clipped.circle_filled(
             Pos2::new(card.center().x, card.top() + card.height() * 0.36),
@@ -613,6 +732,9 @@ impl PlayDeck {
     /// бейдж источника, звезда избранного и полоска прогресса;
     /// названия и «Steam» под обложкой нет — выбранную игру
     /// называет hero-блок.
+    /// Рисует карточку и возвращает её Response: клик/ховер
+    /// обрабатывает вызывающий экран по своей фокусной модели
+    /// (ряды библиотеки и сетка «Всех игр» различаются).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn draw_card(
         &mut self,
@@ -622,26 +744,35 @@ impl PlayDeck {
         game_idx: usize,
         a: f32,
         accent: Color32,
-        hover_select_allowed: bool,
-        row_idx: usize,
-    ) {
+        id: egui::Id,
+    ) -> egui::Response {
         let r = radius::CARD + a * 2.0;
         // Глубина: мягкая тень, у фокусной глубже.
         soft_shadow(painter, card, r, self.theme, 0.75 + a * 0.65);
         let dim = (208.0 + 47.0 * a) as u8;
-        // Без клона всей игры на карточку: только нужные поля.
-        let (game_id, cover, source, favorite, update_bar, achievements_pct) = {
+        // Без клонов на карточку в горячем пути: id/cover клонируем
+        // только если текстуры ещё нет и надо ставить декод.
+        let (source, favorite, update_bar, achievements_pct) = {
             let game = &self.lib.library().games[game_idx];
             (
-                game.id.clone(),
-                game.cover.clone(),
                 game.source.clone(),
                 game.favorite,
                 game.extra.update_bytes.is_some() || game.extra.install_incomplete,
                 game.extra.achievements_percent(),
             )
         };
-        let tex = self.texture_for(&game_id, cover.as_ref());
+        let tex = {
+            let game = &self.lib.library().games[game_idx];
+            match self.art.texture(&game.id) {
+                Some(tex) => Some(tex),
+                None => {
+                    let game_id = game.id.clone();
+                    let cover = game.cover.clone();
+                    self.texture_for(&game_id, cover.as_ref())
+                }
+            }
+        };
+        let game_id = &self.lib.library().games[game_idx].id;
         match tex {
             Some(tex) => {
                 draw_rounded_image(painter, card, r, &tex, Color32::from_rgb(dim, dim, dim));
@@ -652,7 +783,7 @@ impl PlayDeck {
                     egui::StrokeKind::Inside,
                 );
             }
-            None if self.art.is_cover_pending(&game_id) || self.scan.is_pending() => {
+            None if self.art.is_cover_pending(game_id) || self.scan.is_pending() => {
                 // Скелетон карточки при скане/загрузке обложки:
                 // пульсирующая подложка и силуэт названия.
                 let pulse = if self.lib.settings().reduce_motion {
@@ -748,38 +879,6 @@ impl PlayDeck {
             a
         };
         focus_ring_strength(painter, card, r, self.theme, ring_strength);
-        let resp = ui.interact(
-            card,
-            egui::Id::new(("card", row_idx, game_idx)),
-            Sense::click(),
-        );
-        if resp.secondary_clicked() {
-            self.row_focus = row_idx;
-            self.set_selected(game_idx);
-            self.focus_zone = FocusZone::Library;
-            self.open_context();
-        } else if resp.clicked() {
-            let now = Instant::now();
-            let double = matches!(self.last_click, Some((idx, at)) if idx == game_idx && now.duration_since(at).as_millis() < 450);
-            let was_selected = self.selected == game_idx && self.row_focus == row_idx;
-            self.row_focus = row_idx;
-            self.set_selected(game_idx);
-            self.focus_zone = FocusZone::Library;
-            self.last_click = Some((game_idx, now));
-            if double {
-                self.launch_selected();
-            } else if was_selected {
-                // Клик по выбранной карточке — экран игры.
-                self.open_game_screen();
-            }
-        }
-        if resp.hovered()
-            && hover_select_allowed
-            && (self.selected != game_idx || self.row_focus != row_idx)
-        {
-            self.row_focus = row_idx;
-            self.set_selected(game_idx);
-            self.focus_zone = FocusZone::Library;
-        }
+        ui.interact(card, id, Sense::click())
     }
 }

@@ -290,7 +290,7 @@ impl PlayDeck {
         let mut fitted_title = title.clone();
         loop {
             let w = painter
-                .layout_no_wrap(fitted_title.clone(), extrabold(fitted_size), self.theme.ink)
+                .layout_no_wrap(fitted_title.clone(), display(fitted_size), self.theme.ink)
                 .size()
                 .x;
             if w <= max_title_w {
@@ -311,7 +311,7 @@ impl PlayDeck {
                 Pos2::new(x + 2.0, title_y + 3.0),
                 Align2::LEFT_CENTER,
                 &fitted_title,
-                extrabold(fitted_size),
+                display(fitted_size),
                 alpha(Color32::BLACK, 150),
             );
         }
@@ -319,7 +319,7 @@ impl PlayDeck {
             Pos2::new(x - 2.0, title_y),
             Align2::LEFT_CENTER,
             &fitted_title,
-            extrabold(fitted_size),
+            display(fitted_size),
             self.theme.ink,
         );
 
@@ -396,13 +396,13 @@ impl PlayDeck {
         painter.rect_filled(
             play_rect,
             radius::pill(btn_h),
-            if resp.hovered() {
+            if resp.hovered() && self.hover_highlight() {
                 accent
             } else {
                 self.theme.focus_fill
             },
         );
-        let play_color = if resp.hovered() {
+        let play_color = if resp.hovered() && self.hover_highlight() {
             self.theme.on_accent
         } else {
             self.theme.on_focus
@@ -446,7 +446,11 @@ impl PlayDeck {
             radius::pill(btn_h),
             alpha(
                 self.theme.surface,
-                if details_resp.hovered() { 205 } else { 158 },
+                if details_resp.hovered() && self.hover_highlight() {
+                    205
+                } else {
+                    158
+                },
             ),
         );
         painter.rect_stroke(

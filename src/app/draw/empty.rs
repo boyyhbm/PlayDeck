@@ -89,7 +89,7 @@ impl PlayDeck {
             );
             let resp = ui.interact(btn, egui::Id::new(("empty", i)), Sense::click());
             let focused = self.empty_focus == i;
-            if resp.hovered() && self.mouse_moved {
+            if resp.hovered() && self.hover_select() {
                 self.empty_focus = i;
             }
             soft_shadow(&painter, btn, btn.height() / 2.0, self.theme, 0.9);
@@ -147,6 +147,54 @@ impl PlayDeck {
             return;
         };
         let painter = ui.painter().clone();
+        // Геометрия по измеренному содержимому, а не константами:
+        // раньше под кнопку резервировалось 150 при её ширине 168,
+        // и кнопка с бейджем Enter перекрывала хвост текста
+        // («…библиотеку» под Enter). Теперь ширина пилюли =
+        // отступ + текст + зазор + кнопка (бейдж + подпись) +
+        // отступ, для любого текста, языка и вида бейджа.
+        let kind = if self.last_input_kind == InputKind::Keyboard {
+            PadKind::None
+        } else {
+            self.pads.kind
+        };
+        let confirm_button = bound_button(self.lib.settings(), "confirm");
+        // Ширина бейджа как в draw_button_badge: клавиатурная
+        // пилюля Enter широкая, глиф геймпада — круг 2*radius.
+        let badge_w = if kind == PadKind::None || confirm_button.is_none() {
+            ("Enter".chars().count() as f32 * 8.0 + 18.0).max(24.0)
+        } else {
+            24.0
+        };
+        let retry_label = self.t("hint_retry").to_string();
+        let retry_text_w = painter
+            .layout_no_wrap(
+                retry_label.clone(),
+                semibold(type_scale::CAPTION),
+                self.theme.ink,
+            )
+            .size()
+            .x;
+        let btn_w = 14.0 + badge_w + 10.0 + retry_text_w + 16.0;
+        let retry_part_w = if retry { 18.0 + btn_w + 12.0 } else { 24.0 };
+        // Внутри колонки контента: на ultrawide не уезжает в поле;
+        // длинный текст ужимается обрезкой, а не перекрытием кнопки.
+        let content = content_rect(rect);
+        let max_label_w = (content.width() - 40.0 - retry_part_w).max(80.0);
+        let mut label = label;
+        while painter
+            .layout_no_wrap(
+                label.clone(),
+                semibold(type_scale::BODY_SMALL),
+                self.theme.ink,
+            )
+            .size()
+            .x
+            > max_label_w
+            && label.chars().count() > 8
+        {
+            label = truncate(&label, label.chars().count() - 1);
+        }
         let label_w = painter
             .layout_no_wrap(
                 label.clone(),
@@ -155,7 +203,6 @@ impl PlayDeck {
             )
             .size()
             .x;
-        let retry_w = if retry { 150.0 } else { 0.0 };
         // Тихий индикатор статуса внизу справа над панелью
         // подсказок, не баннер поверх заголовков/hero. Если тост
         // виден, баннер встаёт над ним стеком.
@@ -164,9 +211,7 @@ impl PlayDeck {
             .as_ref()
             .map(|(_, at)| at.elapsed().as_secs_f32() < 6.0)
             .unwrap_or(false);
-        let pill_w = label_w + retry_w + 56.0;
-        // Внутри колонки контента: на ultrawide не уезжает в поле.
-        let content = content_rect(rect);
+        let pill_w = 40.0 + label_w + retry_part_w;
         let pill = Rect::from_center_size(
             Pos2::new(
                 content.right() - pill_w / 2.0,
@@ -214,42 +259,41 @@ impl PlayDeck {
             self.theme.ink,
         );
         if retry {
-            let btn = Rect::from_center_size(
-                Pos2::new(pill.right() - 96.0, pill.center().y),
-                Vec2::new(168.0, 34.0),
+            let btn = Rect::from_min_size(
+                Pos2::new(pill.right() - 12.0 - btn_w, pill.center().y - 17.0),
+                Vec2::new(btn_w, 34.0),
             );
             let resp = ui.interact(btn, egui::Id::new("state_retry"), Sense::click());
+            if resp.hovered() && self.hover_select() {
+                self.focus_zone = FocusZone::Banner;
+            }
             painter.rect_filled(
                 btn,
                 radius::corner(radius::CARD),
-                if resp.hovered() {
+                if (resp.hovered() && self.hover_highlight()) || banner_focused {
                     self.theme.accent
                 } else {
                     alpha(self.theme.accent, 70)
                 },
             );
             // Подсказка с глифом: повтор доступен с геймпада
-            // (↓ из последнего ряда → баннер → A).
-            let kind = if self.last_input_kind == InputKind::Keyboard {
-                PadKind::None
-            } else {
-                self.pads.kind
-            };
+            // (↓ из последнего ряда → баннер → A). Бейдж целиком
+            // внутри кнопки, подпись — после него с зазором.
             draw_button_badge(
                 &painter,
-                Pos2::new(btn.left() + 20.0, btn.center().y),
+                Pos2::new(btn.left() + 14.0 + badge_w / 2.0, btn.center().y),
                 12.0,
                 kind,
-                bound_button(self.lib.settings(), "confirm"),
+                confirm_button,
                 "Enter",
                 self.theme,
             );
             painter.text(
-                Pos2::new(btn.left() + 56.0, btn.center().y),
+                Pos2::new(btn.left() + 14.0 + badge_w + 10.0, btn.center().y),
                 Align2::LEFT_CENTER,
-                self.t("hint_retry"),
+                retry_label,
                 semibold(type_scale::CAPTION),
-                if resp.hovered() || banner_focused {
+                if (resp.hovered() && self.hover_highlight()) || banner_focused {
                     self.theme.on_accent
                 } else {
                     self.theme.ink
@@ -422,7 +466,14 @@ impl PlayDeck {
                 if focused {
                     self.theme.focus_fill
                 } else {
-                    alpha(self.theme.ink, if resp.hovered() { 52 } else { 24 })
+                    alpha(
+                        self.theme.ink,
+                        if resp.hovered() && self.hover_highlight() {
+                            52
+                        } else {
+                            24
+                        },
+                    )
                 },
             );
             painter.text(
@@ -436,7 +487,7 @@ impl PlayDeck {
                     self.theme.ink
                 },
             );
-            if resp.hovered() && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if resp.hovered() && self.hover_select() {
                 self.focus_zone = FocusZone::Actions;
                 self.actions_focus = index;
             }
