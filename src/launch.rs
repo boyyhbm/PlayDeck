@@ -74,12 +74,22 @@ impl LaunchGuard {
 
     pub fn mark_finished(&mut self, game_id: &str) {
         self.running.remove(game_id);
-        // После честного завершения кулдаун не нужен — ни для
-        // этой игры, ни глобальный: можно запускать следующую.
-        self.last_launch_ms.remove(game_id);
-        if self.running.is_empty() {
-            self.last_any_launch_ms = None;
-        }
+        // Кулдауны НЕ сбрасываем: detached-наблюдатель может
+        // принять сплэш/лаунчер игры за саму игру, тот выйдет
+        // через секунду, и сброс кулдауна открывал окно, в
+        // которое остаточный Confirm запускал вторую игру во
+        // время анимации запуска первой. Кулдаун истекает сам
+        // через RELAUNCH_COOLDOWN_MS от запуска; честно
+        // поигравший дольше него ничего не заметит.
+    }
+
+    /// Идёт ли запуск/игра прямо сейчас (для защёлки ввода).
+    pub fn is_busy(&self, now_ms: u64) -> bool {
+        !self.running.is_empty()
+            || self
+                .last_any_launch_ms
+                .map(|last| now_ms.saturating_sub(last) < RELAUNCH_COOLDOWN_MS)
+                .unwrap_or(false)
     }
 }
 
@@ -416,6 +426,16 @@ mod tests {
         assert!(guard.try_acquire("steam:730", 999_999).is_err());
         guard.mark_finished("local:/games/a.exe");
         assert!(guard.try_acquire("local:/games/a.exe", 999_999).is_ok());
+        // Сплэш/лаунчер detached-игры вышел через секунду после
+        // запуска: завершение НЕ сбрасывает кулдаун, вторая игра
+        // во время анимации запуска не стартует.
+        let mut guard = LaunchGuard::new();
+        assert!(guard.try_acquire("steam:570", 1_000).is_ok());
+        guard.mark_running("steam:570");
+        guard.mark_finished("steam:570");
+        assert!(guard.try_acquire("steam:730", 2_000).is_err());
+        assert!(guard.is_busy(2_000));
+        assert!(!guard.is_busy(1_000 + RELAUNCH_COOLDOWN_MS));
     }
 
     #[test]
