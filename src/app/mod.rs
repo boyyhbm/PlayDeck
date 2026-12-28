@@ -1,7 +1,8 @@
 use crate::exe_icon;
 use crate::gamepad::{
     apply_remap, bound_button, button_color, button_label, pattern_steps, sanitize_bindings,
-    Capture, DirectionRepeater, Gamepads, Nav, PadEvent, PadKind, VibratePattern, ACTIONS,
+    Capture, DirectionRepeater, Gamepads, HomeCombo, HomeHoldDetector, Nav, PadEvent, PadKind,
+    VibratePattern, ACTIONS,
 };
 use crate::i18n::{tr, trf, Lang};
 use crate::install;
@@ -298,6 +299,12 @@ enum ConfirmAction {
     ImportProfile(std::path::PathBuf),
     Power(crate::system_ctl::PowerAction),
     DeleteApp(String),
+    /// Закрыть запущенную игру по «кнопке PS» (подтверждение).
+    CloseGame {
+        game_id: String,
+        pid: u32,
+        title: String,
+    },
 }
 
 /// Разделы хаба «Ещё» (v0.6 продукт).
@@ -444,6 +451,10 @@ enum SettingsRow {
     InvertStickX,
     InvertStickY,
     SwapPadAxes,
+    HomeButton,
+    HomeCombo,
+    HomeAction,
+    HideCursorPad,
     CacheLimit,
     ClearCache,
     UpdateCheck,
@@ -660,6 +671,13 @@ pub struct PlayDeck {
     /// время засчитывается профилю запустившего.
     child_watcher: crate::proc_watch::ChildWatcher,
     detached_watcher: crate::proc_watch::DetachedWatcher,
+    /// «Кнопка PS»: детектор удержания Guide/Select+Start, пока
+    /// запущена игра; канал исхода фонового закрытия игры.
+    home_detector: HomeHoldDetector,
+    home_close_rx: Option<(
+        String,
+        std::sync::mpsc::Receiver<crate::game_close::CloseOutcome>,
+    )>,
     launch_guard: LaunchGuard,
     started: Instant,
     last_input: Instant,
