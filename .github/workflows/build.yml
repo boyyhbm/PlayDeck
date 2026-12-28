@@ -31,3 +31,11 @@ jobs:
           name: PlayDeck-windows
           path: target/release/playdeck.exe
           if-no-files-found: error
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: PlayDeck build ${{ github.run_number }}
+          files: target/release/playdeck.exe
