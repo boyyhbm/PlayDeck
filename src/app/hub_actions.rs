@@ -464,6 +464,10 @@ impl PlayDeck {
                 }
             }
             ConfirmAction::Power(action) => self.execute_power_action(action, ctx),
+            ConfirmAction::CloseGame { pid, title, .. } => {
+                self.bring_to_front(ctx);
+                self.close_running_game(pid, title);
+            }
             ConfirmAction::DeleteApp(id) => {
                 self.lib.library_mut().games.retain(|g| g.id != id);
                 product::forget_game(self.lib.library_mut(), &id);

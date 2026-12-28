@@ -327,6 +327,127 @@ impl PlayDeck {
         }
     }
 
+    /// «Кнопка PS»: пока запущена игра из PlayDeck, в фоне слушаем
+    /// геймпад. Удержание Guide (или Select+Start) ~0.8 с закрывает
+    /// игру и возвращает PlayDeck на передний план, как на
+    /// приставке. Вызывается каждый кадр после опроса геймпада;
+    /// repaint в игре при включённой кнопке — 50 мс (nav.rs),
+    /// иначе удержание в нефокусном окне не засечь.
+    pub(super) fn poll_home_button(&mut self, ctx: &egui::Context) {
+        // Исход фонового закрытия — тост.
+        if let Some((title, rx)) = &self.home_close_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    let title = title.clone();
+                    self.home_close_rx = None;
+                    match outcome {
+                        crate::game_close::CloseOutcome::Graceful
+                        | crate::game_close::CloseOutcome::AlreadyGone => {
+                            self.toast(self.tf("toast_game_closed", &[("title", &title)]));
+                        }
+                        crate::game_close::CloseOutcome::Terminated => {
+                            self.toast(self.tf("toast_game_terminated", &[("title", &title)]));
+                        }
+                        crate::game_close::CloseOutcome::Failed => {
+                            self.toast_error(
+                                self.tf("toast_game_close_failed", &[("title", &title)]),
+                            );
+                            self.feedback_error();
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.home_close_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !self.lib.settings().home_button || !self.any_game_running() {
+            self.home_detector.reset();
+            return;
+        }
+        // Диалог подтверждения уже открыт — повторное удержание
+        // не должно переоткрывать его поверх.
+        if matches!(
+            self.dialog,
+            Some(Dialog::Confirm {
+                action: ConfirmAction::CloseGame { .. },
+                ..
+            })
+        ) {
+            self.home_detector.update(false, Instant::now());
+            return;
+        }
+        let combo = HomeCombo::from_settings(&self.lib.settings().home_combo);
+        let held = self.pads.home_combo_held(combo);
+        if self.home_detector.update(held, Instant::now()) {
+            self.trigger_home_button(ctx);
+        }
+    }
+
+    /// Срабатывание «кнопки PS»: самая недавно запущенная игра —
+    /// цель. Сразу закрыть или сначала диалог — по настройке.
+    fn trigger_home_button(&mut self, ctx: &egui::Context) {
+        let mut running = self.child_watcher.running();
+        running.extend(self.detached_watcher.running());
+        running.sort_by_key(|(_, _, _, started)| *started);
+        let Some((game_id, title, pid, _)) = running.pop() else {
+            return;
+        };
+        crate::log::info(format!("кнопка PS: возврат из игры «{title}»"));
+        self.bring_to_front(ctx);
+        self.feedback(UiSound::Enter);
+        self.pads.vibrate_light();
+        let Some(pid) = pid else {
+            // Detached-игра ещё не нашлась в процессах (лаунчер
+            // думает): закрывать нечего, честно говорим.
+            self.toast_error(self.tf("toast_game_not_found_yet", &[("title", &title)]));
+            self.feedback_error();
+            return;
+        };
+        if self.lib.settings().home_action == "confirm" {
+            self.dialog = Some(Dialog::Confirm {
+                title: self.tf("dlg_close_game_title", &[("title", &title)]),
+                subtitle: self.t("dlg_close_game_sub").to_string(),
+                action: ConfirmAction::CloseGame {
+                    game_id,
+                    pid,
+                    title,
+                },
+            });
+            self.dialog_yes = false;
+            let origin = self.screen_rect.center();
+            self.start_transition(ScreenKind::Dialog, origin);
+        } else {
+            self.close_running_game(pid, title);
+        }
+    }
+
+    /// Закрыть игру в фоне (WM_CLOSE, затем TerminateProcess
+    /// дерева) и остаться на переднем плане с фокусом на игре.
+    pub(super) fn close_running_game(&mut self, pid: u32, title: String) {
+        if self.home_close_rx.is_some() {
+            return;
+        }
+        self.toast(self.tf("toast_game_closing", &[("title", &title)]));
+        self.home_close_rx = Some((
+            title.clone(),
+            crate::game_close::close_game_async(pid, title),
+        ));
+    }
+
+    /// PlayDeck на передний план: развернуть, фокус, fullscreen
+    /// по настройке. Фокус библиотеки не трогаем — та же игра.
+    pub(super) fn bring_to_front(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if self.lib.settings().fullscreen || self.lib.settings().kiosk {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        }
+        self.last_input = Instant::now();
+    }
+
     /// Запуск самообновления после подтверждения в диалоге.
     pub(super) fn start_self_update(&mut self) {
         if self.updates.queue_self_update(&self.tasks) {
