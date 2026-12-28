@@ -485,6 +485,20 @@ fn scenario_full_keyboard_navigation() {
         keyboard_held_direction(&keys(&[egui::Key::W]), false),
         Some(Nav::Up)
     );
+    // Все стрелки и WASD — строго по своим осям, без обмена:
+    // влево — влево, вниз — вниз.
+    for (key, nav) in [
+        (egui::Key::ArrowLeft, Nav::Left),
+        (egui::Key::ArrowRight, Nav::Right),
+        (egui::Key::ArrowUp, Nav::Up),
+        (egui::Key::ArrowDown, Nav::Down),
+        (egui::Key::A, Nav::Left),
+        (egui::Key::D, Nav::Right),
+        (egui::Key::W, Nav::Up),
+        (egui::Key::S, Nav::Down),
+    ] {
+        assert_eq!(keyboard_held_direction(&keys(&[key]), false), Some(nav));
+    }
 
     // Сценарий целиком только клавиатурой: вправо, End, Home,
     // меню игры, назад, настройки (F2 обрабатывается в update,

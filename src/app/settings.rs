@@ -89,6 +89,7 @@ impl PlayDeck {
                     SettingsRow::RepeatSpeed,
                     SettingsRow::InvertStickX,
                     SettingsRow::InvertStickY,
+                    SettingsRow::SwapPadAxes,
                 ]);
                 rows
             }
@@ -185,6 +186,7 @@ impl PlayDeck {
             SettingsRow::Vibrate => "desc_vibrate",
             SettingsRow::RepeatSpeed => "desc_repeat_speed",
             SettingsRow::InvertStickX | SettingsRow::InvertStickY => "desc_invert",
+            SettingsRow::SwapPadAxes => "desc_swap_axes",
             SettingsRow::LibraryRows => "desc_library_rows",
             SettingsRow::Unhide => "desc_unhide",
             SettingsRow::Rescan => "desc_rescan",
@@ -228,6 +230,7 @@ impl PlayDeck {
                 | SettingsRow::RepeatSpeed
                 | SettingsRow::InvertStickX
                 | SettingsRow::InvertStickY
+                | SettingsRow::SwapPadAxes
                 | SettingsRow::CacheLimit
                 | SettingsRow::Screensaver
         )
@@ -251,6 +254,7 @@ impl PlayDeck {
             SettingsRow::Ambient => !settings.ambient,
             SettingsRow::InvertStickX => !settings.invert_stick_x,
             SettingsRow::InvertStickY => !settings.invert_stick_y,
+            SettingsRow::SwapPadAxes => !settings.swap_pad_axes,
             SettingsRow::UiScale => settings.ui_scale <= 0.801,
             SettingsRow::Volume => settings.sound_volume <= 0.001,
             SettingsRow::HoldMode => settings.hold_mode == "hold",
@@ -509,6 +513,10 @@ impl PlayDeck {
                 self.lib.settings_mut().invert_stick_y = !self.lib.settings().invert_stick_y;
                 self.save_settings_now();
             }
+            SettingsRow::SwapPadAxes => {
+                self.lib.settings_mut().swap_pad_axes = !self.lib.settings().swap_pad_axes;
+                self.save_settings_now();
+            }
             SettingsRow::CacheLimit => self.cycle_cache_limit(1),
             SettingsRow::ClearCache => {
                 if self.cache_clear_rx.is_some() {
@@ -663,6 +671,7 @@ impl PlayDeck {
             self.lib.settings().ambient,
             self.lib.settings().invert_stick_x,
             self.lib.settings().invert_stick_y,
+            self.lib.settings().swap_pad_axes,
         );
         match row {
             SettingsRow::Fullscreen if self.lib.settings().fullscreen != on => {
@@ -736,6 +745,10 @@ impl PlayDeck {
                 self.lib.settings_mut().invert_stick_y = on;
                 self.save_settings_now();
             }
+            SettingsRow::SwapPadAxes if self.lib.settings().swap_pad_axes != on => {
+                self.lib.settings_mut().swap_pad_axes = on;
+                self.save_settings_now();
+            }
             SettingsRow::Screensaver => {
                 const STEPS: [u32; 8] = [0, 1, 3, 5, 10, 15, 30, 60];
                 let current = STEPS
@@ -775,6 +788,7 @@ impl PlayDeck {
             self.lib.settings().ambient,
             self.lib.settings().invert_stick_x,
             self.lib.settings().invert_stick_y,
+            self.lib.settings().swap_pad_axes,
         );
         before != after || bool_before != bool_after
     }
