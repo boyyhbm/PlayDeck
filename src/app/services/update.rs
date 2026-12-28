@@ -5,7 +5,7 @@
 
 use crate::self_update::{perform_self_update, SelfUpdateOutcome};
 use crate::tasks::{Priority, TaskKind, TaskOutcome, TaskPool};
-use crate::updates::{check_for_update, UpdateInfo};
+use crate::updates::{check_for_update, UpdateError, UpdateInfo};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -28,9 +28,12 @@ pub(crate) enum SelfUpdateState {
 
 pub(crate) struct UpdateService {
     info: Option<UpdateInfo>,
+    /// Причина последней неудачной проверки (для строки настроек:
+    /// «не удалось проверить» с конкретной причиной, а не молчание).
+    last_error: Option<UpdateError>,
     checking: Arc<AtomicBool>,
-    tx: Sender<(Option<UpdateInfo>, bool)>,
-    rx: Receiver<(Option<UpdateInfo>, bool)>,
+    tx: Sender<(Result<UpdateInfo, UpdateError>, bool)>,
+    rx: Receiver<(Result<UpdateInfo, UpdateError>, bool)>,
     self_update: Arc<Mutex<SelfUpdateState>>,
     self_tx: Sender<Result<SelfUpdateOutcome, String>>,
     self_rx: Receiver<Result<SelfUpdateOutcome, String>>,
@@ -42,6 +45,7 @@ impl UpdateService {
         let (self_tx, self_rx) = channel();
         Self {
             info: None,
+            last_error: None,
             checking: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
@@ -133,6 +137,10 @@ impl UpdateService {
         self.info.as_ref()
     }
 
+    pub(crate) fn last_error(&self) -> Option<&UpdateError> {
+        self.last_error.as_ref()
+    }
+
     pub(crate) fn is_checking(&self) -> bool {
         self.checking.load(Ordering::Relaxed)
     }
@@ -156,20 +164,24 @@ impl UpdateService {
             },
             Some("update-check".to_string()),
             move |_token| {
-                let info = check_for_update();
-                let failed = info.is_none();
+                let result = check_for_update();
+                // Точная причина — в лог пула задач и в UI;
+                // «обновлений нет» ошибкой не считается.
+                let task_result = match &result {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error.log_detail().into()),
+                };
                 sent_in_job.store(true, Ordering::Relaxed);
-                let _ = tx.send((info, manual));
-                if failed {
-                    Err("проверка обновлений недоступна (сеть или GitHub)".into())
-                } else {
-                    Ok(())
-                }
+                let _ = tx.send((result, manual));
+                task_result
             },
             move |outcome| {
                 checking.store(false, Ordering::Relaxed);
                 if outcome != TaskOutcome::Completed && !sent.load(Ordering::Relaxed) {
-                    let _ = done_tx.send((None, manual));
+                    let _ = done_tx.send((
+                        Err(UpdateError::Network("задача проверки прервана".into())),
+                        manual,
+                    ));
                 }
             },
         );
@@ -179,15 +191,19 @@ impl UpdateService {
         submitted
     }
 
-    /// Забрать готовые результаты: (информация или None, ручная ли).
-    /// Состояние сервиса (info/checking) обновляется здесь.
-    pub(crate) fn poll(&mut self) -> Vec<(Option<UpdateInfo>, bool)> {
+    /// Забрать готовые результаты: (ответ или причина отказа,
+    /// ручная ли проверка). Состояние сервиса обновляется здесь.
+    pub(crate) fn poll(&mut self) -> Vec<(Result<UpdateInfo, UpdateError>, bool)> {
         let mut results = Vec::new();
-        while let Ok((info, manual)) = self.rx.try_recv() {
-            if let Some(info) = &info {
-                self.info = Some(info.clone());
+        while let Ok((result, manual)) = self.rx.try_recv() {
+            match &result {
+                Ok(info) => {
+                    self.info = Some(info.clone());
+                    self.last_error = None;
+                }
+                Err(error) => self.last_error = Some(error.clone()),
             }
-            results.push((info, manual));
+            results.push((result, manual));
         }
         results
     }

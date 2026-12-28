@@ -151,6 +151,62 @@ fn scenario_settings_open_navigate_close() {
 }
 
 #[test]
+fn scenario_library_rows_settings_toggle_and_order() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    // По умолчанию только «Все игры» и «Избранное».
+    let row_ids: Vec<&str> = app.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(row_ids, vec!["all", "favorites"]);
+    // Настройки → Библиотеки → Ряды библиотеки.
+    app.handle_nav(Nav::Menu, &ctx);
+    app.settings_section = SettingsSection::Libraries;
+    let rows = app.settings_rows();
+    app.settings_focus = rows
+        .iter()
+        .position(|row| *row == SettingsRow::LibraryRows)
+        .unwrap();
+    app.handle_nav(Nav::Confirm, &ctx);
+    assert!(matches!(app.settings_mode, SettingsMode::Rows));
+    // Включаем Steam: ряд добавляется в конец и появляется в библиотеке.
+    let candidates = app.library_row_candidates();
+    app.rows_focus = candidates.iter().position(|c| c.id == "steam").unwrap();
+    app.handle_nav(Nav::Confirm, &ctx);
+    assert_eq!(
+        app.lib.settings().library_rows,
+        vec!["all", "favorites", "steam"]
+    );
+    let row_ids: Vec<&str> = app.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(row_ids, vec!["all", "favorites", "steam"]);
+    // LT двигает включённый ряд вверх, фокус следует за ним.
+    app.handle_nav(Nav::PageLeft, &ctx);
+    assert_eq!(
+        app.lib.settings().library_rows,
+        vec!["all", "steam", "favorites"]
+    );
+    let candidates = app.library_row_candidates();
+    assert_eq!(candidates[app.rows_focus].id, "steam");
+    // Выключаем «Все игры» и «Избранное» — остаётся только Steam,
+    // последний ряд выключить нельзя.
+    for id in ["all", "favorites"] {
+        let candidates = app.library_row_candidates();
+        app.rows_focus = candidates.iter().position(|c| c.id == id).unwrap();
+        app.handle_nav(Nav::Left, &ctx);
+    }
+    assert_eq!(app.lib.settings().library_rows, vec!["steam"]);
+    let candidates = app.library_row_candidates();
+    app.rows_focus = candidates.iter().position(|c| c.id == "steam").unwrap();
+    app.handle_nav(Nav::Confirm, &ctx);
+    assert_eq!(app.lib.settings().library_rows, vec!["steam"]);
+    // Библиотека не пуста и фокус валиден.
+    assert_eq!(app.rows.len(), 1);
+    assert_eq!(app.rows[0].id, "steam");
+    assert!(app.row_focus < app.rows.len());
+    // Back возвращает в список настроек.
+    app.handle_nav(Nav::Back, &ctx);
+    assert!(matches!(app.settings_mode, SettingsMode::List));
+}
+
+#[test]
 fn scenario_settings_search_filters_across_sections() {
     let ctx = egui::Context::default();
     let mut app = test_app();
@@ -542,4 +598,214 @@ fn scenario_hub_collections_power_and_parental() {
     app.open_settings();
     assert!(app.show_settings);
     app.close_settings();
+}
+
+#[test]
+fn scenario_hover_gate_follows_last_input() {
+    // Медленное движение мыши (1 px/кадр) накапливается и
+    // открывает ховер-выбор; неподвижная мышь — нет; геймпад
+    // забирает фокус, и миллиметр мыши после него не крадёт.
+    let mut app = test_app();
+    let at = |x: f32| Some(Pos2::new(x, 100.0));
+    assert!(!app.mouse_tracker.update(at(100.0)));
+    for step in 1..=4 {
+        assert!(!app.mouse_tracker.update(at(100.0 + step as f32)));
+        assert!(!app.hover_select());
+    }
+    assert!(app.mouse_tracker.update(at(105.0)));
+    app.last_input_kind = InputKind::Mouse;
+    assert!(app.hover_select(), "мышь реально двигалась");
+    assert!(app.hover_highlight());
+    // Остановилась: следующий кадр ховер закрыт, подсветка
+    // остаётся, пока последний ввод — мышь.
+    assert!(!app.mouse_tracker.update(at(105.0)));
+    assert!(!app.hover_select());
+    assert!(app.hover_highlight());
+    // Геймпад: опора переставлена, подсветка гаснет, 1 px
+    // мыши фокус не возвращает, настоящее движение — да.
+    app.last_input_kind = InputKind::Pad;
+    app.mouse_tracker.reanchor(at(105.0));
+    assert!(!app.hover_select());
+    assert!(!app.hover_highlight());
+    assert!(!app.mouse_tracker.update(at(106.0)));
+    assert!(app.mouse_tracker.update(at(111.0)));
+    app.last_input_kind = InputKind::Mouse;
+    assert!(app.hover_select());
+}
+
+#[test]
+fn scenario_hover_then_pad_continues_from_selection() {
+    // Баг «О программе»: ховер выбрал пункт, геймпад/клавиатура
+    // продолжают с него, а не с прежнего выбора.
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.handle_nav(Nav::Menu, &ctx);
+    assert!(app.show_settings);
+    // Ховер по разделу: раздел переключился, фокус на колонке.
+    app.settings_section = SettingsSection::Gamepad;
+    app.settings_focus = 0;
+    app.settings_focus_sections = true;
+    app.handle_nav(Nav::Down, &ctx);
+    assert_eq!(app.settings_section, SettingsSection::Appearance);
+    app.handle_nav(Nav::Right, &ctx);
+    assert!(!app.settings_focus_sections);
+    // Ховер по последнему пункту «О программе» («Удалить…»):
+    // вверх с геймпада идёт от него.
+    app.settings_section = SettingsSection::About;
+    let rows = app.settings_rows();
+    assert!(rows.len() > 1);
+    app.settings_focus = rows.len() - 1;
+    app.settings_focus_sections = false;
+    app.handle_nav(Nav::Up, &ctx);
+    assert_eq!(app.settings_focus, rows.len() - 2);
+    app.handle_nav(Nav::Down, &ctx);
+    assert_eq!(app.settings_focus, rows.len() - 1);
+}
+
+#[test]
+fn scenario_all_games_chips_focus_and_hover() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.open_all_games();
+    assert_eq!(app.all_games.as_ref().unwrap().chip_focus, None);
+    // Вверх из первого ряда сетки — на чипы, вправо — по чипам.
+    app.handle_nav(Nav::Up, &ctx);
+    assert_eq!(app.all_games.as_ref().unwrap().chip_focus, Some(0));
+    app.handle_nav(Nav::Right, &ctx);
+    assert_eq!(app.all_games.as_ref().unwrap().chip_focus, Some(1));
+    // Confirm на чипе фильтра листает источник, как клик.
+    app.handle_nav(Nav::Confirm, &ctx);
+    assert!(app.all_games.as_ref().unwrap().source.is_some());
+    assert_eq!(app.all_games.as_ref().unwrap().chip_focus, Some(1));
+    // Вниз — обратно в сетку.
+    app.handle_nav(Nav::Down, &ctx);
+    assert_eq!(app.all_games.as_ref().unwrap().chip_focus, None);
+    // Ховер по чипу (draw ставит chip_focus): геймпад
+    // продолжает с него и упирается в край.
+    if let Some(screen) = &mut app.all_games {
+        screen.chip_focus = Some(3);
+    }
+    app.handle_nav(Nav::Right, &ctx);
+    assert_eq!(app.all_games.as_ref().unwrap().chip_focus, Some(3));
+    app.handle_nav(Nav::Left, &ctx);
+    assert_eq!(app.all_games.as_ref().unwrap().chip_focus, Some(2));
+    // Ховер по карточке сетки: фокус и выбор синхронизированы,
+    // геймпад продолжает со следующей карточки.
+    while app.all_games.as_ref().unwrap().source.is_some() {
+        app.cycle_all_games_filter();
+    }
+    if let Some(screen) = &mut app.all_games {
+        screen.chip_focus = None;
+        screen.focus = 1;
+    }
+    app.sync_all_games_selection();
+    let hovered_game = app.all_games.as_ref().unwrap().indices[1];
+    assert_eq!(app.selected, hovered_game);
+    app.handle_nav(Nav::Right, &ctx);
+    assert_eq!(app.all_games.as_ref().unwrap().focus, 2);
+    app.handle_nav(Nav::Back, &ctx);
+    assert!(app.all_games.is_none());
+}
+
+#[test]
+fn repaint_active_is_vsync_paced_not_timer_capped() {
+    let mut app = test_app();
+    app.boot_done = true;
+    // Активный интерфейс: перерисовка сразу, темп задаёт vsync
+    // дисплея (144/240 Гц не режутся таймером 16 мс).
+    app.last_input = Instant::now();
+    assert_eq!(app.repaint_interval(true), None);
+    // Без фокуса — редкий троттлинг.
+    assert_eq!(
+        app.repaint_interval(false),
+        Some(Duration::from_millis(500))
+    );
+    // Долгий покой без видимого фона — 120 мс, не busy-loop.
+    app.last_input = Instant::now() - Duration::from_secs(30);
+    assert_eq!(app.repaint_interval(true), Some(Duration::from_millis(120)));
+    // Скринсейверный простой — 250 мс.
+    app.last_input = Instant::now() - Duration::from_secs(300);
+    assert_eq!(app.repaint_interval(true), Some(Duration::from_millis(250)));
+}
+
+/// Headless-бенч кадра библиотеки: update-отрисовка и
+/// тесселяция egui без GPU/растра (в VM llvmpipe рендер шумит
+/// сильнее самого кадра). Запуск:
+/// cargo test --release bench_library_frame -- --ignored --nocapture
+#[test]
+#[ignore]
+fn bench_library_frame() {
+    let games: Vec<Game> = (0..350)
+        .map(|i| {
+            let mut game = Game::steam(100_000 + i * 10, format!("Perf Game {i:03} Adventure"));
+            game.favorite = i % 7 == 0;
+            game.last_played = Some(1_700_000_000 - i as i64 * 3600);
+            game
+        })
+        .collect();
+    let mut app = PlayDeck::for_test(games);
+    app.boot_done = true;
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1600.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let run_frame = |app: &mut PlayDeck| {
+        let output = ctx.run(input.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw(ui, ctx, 1.0 / 60.0);
+            });
+        });
+        output.shapes
+    };
+    for _ in 0..100 {
+        let _ = run_frame(&mut app);
+    }
+    // Покой: одна игра, установившиеся кэши.
+    let start = Instant::now();
+    let mut shapes = Vec::new();
+    for _ in 0..2000 {
+        shapes = run_frame(&mut app);
+    }
+    let idle_draw = start.elapsed().as_secs_f32() * 1000.0 / 2000.0;
+    let start = Instant::now();
+    for _ in 0..2000 {
+        let _ = ctx.tessellate(shapes.clone(), 1.0);
+    }
+    let idle_tess = start.elapsed().as_secs_f32() * 1000.0 / 2000.0;
+    // Листание: новая игра каждый кадр (hero/заглушки/текст).
+    let start = Instant::now();
+    for i in 0..2000 {
+        app.selected = i % 350;
+        let _ = run_frame(&mut app);
+    }
+    let scroll_draw = start.elapsed().as_secs_f32() * 1000.0 / 2000.0;
+    println!(
+        "bench library 350: покой draw {idle_draw:.3} мс, тесселяция {idle_tess:.3} мс, \
+         листание draw {scroll_draw:.3} мс, форм {}",
+        shapes.len()
+    );
+    let mut kinds: std::collections::HashMap<&str, usize> = Default::default();
+    for clipped in &shapes {
+        let kind = match &clipped.shape {
+            egui::Shape::Circle(_) => "circle",
+            egui::Shape::Rect(_) => "rect",
+            egui::Shape::Text(_) => "text",
+            egui::Shape::Mesh(_) => "mesh",
+            egui::Shape::LineSegment { .. } => "line",
+            egui::Shape::Path(_) => "path",
+            egui::Shape::QuadraticBezier(_) => "quad",
+            egui::Shape::CubicBezier(_) => "cubic",
+            egui::Shape::Ellipse(_) => "ellipse",
+            egui::Shape::Callback(_) => "callback",
+            egui::Shape::Noop => "noop",
+            egui::Shape::Vec(_) => "vec",
+        };
+        *kinds.entry(kind).or_default() += 1;
+    }
+    println!("bench shapes by kind: {kinds:?}");
 }

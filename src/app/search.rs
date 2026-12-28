@@ -150,7 +150,7 @@ impl PlayDeck {
                     .unwrap_or(false);
                 (hovered, hovered && input.pointer.primary_clicked())
             });
-            if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if hovered && self.hover_select() {
                 if let Some(menu) = &mut self.context_menu {
                     menu.focus = i;
                 }
@@ -356,7 +356,7 @@ impl PlayDeck {
                         .unwrap_or(false);
                     (hovered, hovered && input.pointer.primary_clicked())
                 });
-                if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+                if hovered && self.hover_select() {
                     if let Some(kb) = &mut self.keyboard {
                         kb.focus_row = row_idx;
                         kb.focus_col = col_idx;
@@ -518,7 +518,7 @@ impl PlayDeck {
                             .unwrap_or(false);
                         (hovered, hovered && input.pointer.primary_clicked())
                     });
-                    if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+                    if hovered && self.hover_select() {
                         if let Some(kb) = &mut self.keyboard {
                             kb.in_results = true;
                             kb.result_focus = slot;
