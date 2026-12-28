@@ -1,32 +1,41 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Onest (SIL OFL 1.1, see assets/fonts/OFL.txt) — a typeface designed
-/// for Cyrillic, used for the whole Russian console UI. The font
-/// binaries are not committed; pinned static weights are fetched from
-/// Google Fonts at build time (or reused from assets/fonts if present).
+/// Inter Tight + Unbounded (both SIL OFL 1.1, see
+/// assets/fonts/InterTight-OFL.txt and assets/fonts/Unbounded-OFL.txt).
+/// Inter Tight is the neutral console UI face (Regular / SemiBold /
+/// ExtraBold, full Cyrillic); Unbounded Bold is the display face for
+/// the hero title, the game screen title and the PLAYDECK wordmark
+/// only. The font binaries are not committed; pinned static weights
+/// are fetched from Google Fonts at build time (or reused from
+/// assets/fonts if present).
 ///
 /// Every font is verified against a pinned SHA-256 (third tuple item):
 /// a cached or local copy whose hash does not match is re-downloaded,
 /// and a download whose hash does not match fails the build instead of
 /// silently embedding a corrupted or substituted font. The hashes were
 /// taken from a fresh download of the pinned URLs below; when bumping
-/// the font version, update URL and hash together.
-const FONTS: [(&str, &str, &str); 3] = [
+/// a font version, update URL and hash together.
+const FONTS: [(&str, &str, &str); 4] = [
     (
-        "Onest-Regular.ttf",
-        "https://fonts.gstatic.com/s/onest/v11/gNMZW3F-SZuj7zOT0IfSjTS16cPh9R-Zsg.ttf",
-        "5d27bd7fe4b79e94bbe64e7eed75a2ab9921dd603b2cf02ceb9a19150de48f2c",
+        "InterTight-Regular.ttf",
+        "https://fonts.gstatic.com/s/intertight/v9/NGSnv5HMAFg6IuGlBNMjxJEL2VmU3NS7Z2mjDw-qXA.ttf",
+        "27350bc95b961b9b4e1a80d872f49e903fe727f290f6b2a079e67ceb1685fb1f",
     ),
     (
-        "Onest-SemiBold.ttf",
-        "https://fonts.gstatic.com/s/onest/v11/gNMZW3F-SZuj7zOT0IfSjTS16cPhKxiZsg.ttf",
-        "030d1bae9b38f45a1d821bf9d76006450982b41c3ab96cd0c72960e01e674436",
+        "InterTight-SemiBold.ttf",
+        "https://fonts.gstatic.com/s/intertight/v9/NGSnv5HMAFg6IuGlBNMjxJEL2VmU3NS7Z2mj0QiqXA.ttf",
+        "a40a1fdc93cadcbb0e3ba16d6010988118a1a3add06a097330b09cb41c2b8d45",
     ),
     (
-        "Onest-ExtraBold.ttf",
-        "https://fonts.gstatic.com/s/onest/v11/gNMZW3F-SZuj7zOT0IfSjTS16cPhdRiZsg.ttf",
-        "4cf0e47ff070235a29cb76c3f218f04c8d95302017c6480b4980d7f51b76e2a6",
+        "InterTight-ExtraBold.ttf",
+        "https://fonts.gstatic.com/s/intertight/v9/NGSnv5HMAFg6IuGlBNMjxJEL2VmU3NS7Z2mjjwiqXA.ttf",
+        "a6906a10c53fe29b0d05a73ce2404f3dfdd6b87cda063daf7e628c5ea207a805",
+    ),
+    (
+        "Unbounded-Bold.ttf",
+        "https://fonts.gstatic.com/s/unbounded/v12/Yq6F-LOTXCb04q32xlpat-6uR42XTqtG6__2040.ttf",
+        "0587b7ea8407976e5feda03dcba410dde297fa203ae115eb1098d64186efef5c",
     ),
 ];
 
@@ -170,7 +179,58 @@ fn file_matches(path: &PathBuf, expected_sha256: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Метаданные сборки для проверки обновлений (src/updates.rs).
+///
+/// Релизы PlayDeck публикует workflow с тегом `v<run_number>` —
+/// это номер запуска GitHub Actions, а не семвер, поэтому exe
+/// должен знать собственный номер сборки: в CI он приходит из
+/// `GITHUB_RUN_NUMBER` и совпадает с тегом релиза, который этот
+/// же запуск опубликует. Локальная сборка номера не имеет
+/// (честный пустой fallback) — тогда проверка обновлений
+/// сравнивает дату публикации релиза с датой сборки. Дата и
+/// git SHA встраиваются всегда, когда доступны.
+fn emit_build_info() {
+    println!("cargo:rerun-if-env-changed=GITHUB_RUN_NUMBER");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    // Дата сборки не должна протухать при пересборке после pull:
+    // main.rs/Cargo.toml — прокси «код обновился». В CI сборка
+    // всегда чистая, дата точная.
+    println!("cargo:rerun-if-changed=src/main.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    if PathBuf::from(".git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
+    }
+    let number = std::env::var("GITHUB_RUN_NUMBER")
+        .ok()
+        .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_default();
+    let sha = std::env::var("GITHUB_SHA")
+        .ok()
+        .filter(|v| v.len() >= 7 && v.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(|v| v[..12.min(v.len())].to_string())
+        .or_else(|| {
+            let out = Command::new("git")
+                .args(["rev-parse", "--short=12", "HEAD"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let sha = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            (!sha.is_empty()).then_some(sha)
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let built_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    println!("cargo:rustc-env=PLAYDECK_BUILD_NUMBER={number}");
+    println!("cargo:rustc-env=PLAYDECK_BUILD_TIME_UNIX={built_at}");
+    println!("cargo:rustc-env=PLAYDECK_GIT_SHA={sha}");
+}
+
 fn main() {
+    emit_build_info();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     for (name, url, sha256) in FONTS {
         println!("cargo:rerun-if-changed=assets/fonts/{name}");
@@ -209,7 +269,7 @@ fn main() {
             .arg(&tmp)
             .arg(url)
             .status()
-            .expect("run curl to download Onest font");
+            .expect("run curl to download font");
         assert!(status.success(), "downloading {name} failed");
         if !file_matches(&tmp, sha256) {
             let got = std::fs::read(&tmp)
@@ -219,7 +279,7 @@ fn main() {
             panic!(
                 "{name} SHA-256 mismatch: expected {sha256}, got {got}. \
                  Refusing to embed an unverified font; if Google Fonts \
-                 republished Onest, update the URL and hash in build.rs together."
+                 republished it, update the URL and hash in build.rs together."
             );
         }
         std::fs::rename(&tmp, &out).expect("move verified font into OUT_DIR");

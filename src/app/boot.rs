@@ -80,7 +80,7 @@ impl PlayDeck {
             Pos2::new(rect.center().x, center.y + 168.0 + slide),
             Align2::CENTER_CENTER,
             "P L A Y D E C K",
-            extrabold(type_scale::DISPLAY),
+            display(type_scale::DISPLAY),
             alpha(self.theme.ink, a((255.0 * title_a) as u8)),
         );
         painter.text(

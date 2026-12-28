@@ -13,6 +13,7 @@ impl PlayDeck {
     pub(super) fn open_all_games(&mut self) {
         let mut screen = AllGames {
             focus: 0,
+            chip_focus: None,
             sort: AllSort::Alpha,
             source: None,
             collection: None,
@@ -214,6 +215,52 @@ impl PlayDeck {
         let len = screen.indices.len();
         let cols = screen.cols.max(1);
         let focus = screen.focus;
+        // Фокус на чипах (ховер или вверх из первого ряда):
+        // влево/вправо — чип, вниз — обратно в сетку, Confirm —
+        // листает значение чипа, как клик по нему.
+        if let Some(chip) = screen.chip_focus {
+            match nav {
+                Nav::Left => {
+                    if chip == 0 {
+                        self.bump_edge(-1.0, 0.0);
+                    } else if let Some(screen) = &mut self.all_games {
+                        screen.chip_focus = Some(chip - 1);
+                        self.feedback(UiSound::Move);
+                    }
+                    return;
+                }
+                Nav::Right => {
+                    if chip >= 3 {
+                        self.bump_edge(1.0, 0.0);
+                    } else if let Some(screen) = &mut self.all_games {
+                        screen.chip_focus = Some(chip + 1);
+                        self.feedback(UiSound::Move);
+                    }
+                    return;
+                }
+                Nav::Up => {
+                    self.bump_edge(0.0, -1.0);
+                    return;
+                }
+                Nav::Down => {
+                    if let Some(screen) = &mut self.all_games {
+                        screen.chip_focus = None;
+                    }
+                    self.feedback(UiSound::Move);
+                    return;
+                }
+                Nav::Confirm => {
+                    match chip {
+                        0 => self.cycle_all_games_sort(),
+                        1 => self.cycle_all_games_filter(),
+                        2 => self.cycle_all_games_collection(),
+                        _ => self.cycle_all_games_tag(),
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         let move_focus = |app: &mut Self, next: usize| {
             if let Some(screen) = &mut app.all_games {
                 screen.focus = next.min(len.saturating_sub(1));
@@ -238,7 +285,12 @@ impl PlayDeck {
             }
             Nav::Up => {
                 if focus < cols {
-                    self.bump_edge(0.0, -1.0);
+                    // Вверх из первого ряда — на чипы сортировки/
+                    // фильтров, а не упор в край.
+                    if let Some(screen) = &mut self.all_games {
+                        screen.chip_focus = Some(0);
+                    }
+                    self.feedback(UiSound::Move);
                 } else {
                     move_focus(self, focus - cols);
                 }
@@ -350,7 +402,7 @@ impl PlayDeck {
             .as_ref()
             .and_then(|screen| screen.tag.clone())
             .unwrap_or_else(|| self.t("filter_all").to_string());
-        for (id, label) in [
+        for (chip_idx, (id, label)) in [
             (
                 "all_sort",
                 format!("{}: {}", self.t("hint_sort"), self.t(sort.title_key())),
@@ -367,7 +419,10 @@ impl PlayDeck {
                 "all_tag",
                 format!("{}: {}", self.t("filter_tag"), tag_label),
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let w = painter
                 .layout_no_wrap(
                     label.clone(),
@@ -387,12 +442,32 @@ impl PlayDeck {
                     .max_rect(screen_rect),
             );
             let resp = ui.interact(chip, egui::Id::new(id), Sense::click());
+            let chip_focused = self
+                .all_games
+                .as_ref()
+                .map(|screen| screen.chip_focus == Some(chip_idx))
+                .unwrap_or(false);
+            if resp.hovered() && self.hover_select() && !chip_focused {
+                if let Some(screen) = &mut self.all_games {
+                    screen.chip_focus = Some(chip_idx);
+                }
+            }
             soft_shadow(&painter, chip, radius::CHIP, self.theme, 0.5);
             painter.rect_filled(
                 chip,
                 radius::pill(chip.height()),
-                alpha(self.theme.surface, if resp.hovered() { 225 } else { 180 }),
+                alpha(
+                    self.theme.surface,
+                    if chip_focused || (resp.hovered() && self.hover_highlight()) {
+                        225
+                    } else {
+                        180
+                    },
+                ),
             );
+            if chip_focused {
+                focus_ring(&painter, chip, (chip.height() / 2.0) as u8, self.theme);
+            }
             painter.rect_stroke(
                 chip,
                 radius::pill(chip.height()),
@@ -407,6 +482,9 @@ impl PlayDeck {
                 self.theme.ink,
             );
             if resp.clicked() {
+                if let Some(screen) = &mut self.all_games {
+                    screen.chip_focus = Some(chip_idx);
+                }
                 match id {
                     "all_sort" => self.cycle_all_games_sort(),
                     "all_collection" => self.cycle_all_games_collection(),
@@ -482,16 +560,60 @@ impl PlayDeck {
             };
             let card = Rect::from_min_size(Pos2::new(x, y) + bump, Vec2::new(card_w, card_h));
             let a = if focused { 1.0 } else { 0.0 };
-            self.draw_card(
+            let resp = self.draw_card(
                 &mut ui,
                 &clip,
                 card,
                 game_idx,
                 a,
                 self.theme.accent,
-                false,
-                row,
+                egui::Id::new(("all_games_card", pos, game_idx)),
             );
+            // Мышь в сетке — та же модель, что в рядах: ховер
+            // выбирает, клик по выбранной — экран игры, двойной
+            // клик — запуск, правая кнопка — меню игры.
+            if resp.secondary_clicked() {
+                if let Some(screen) = &mut self.all_games {
+                    screen.focus = pos;
+                    screen.chip_focus = None;
+                }
+                self.sync_all_games_selection();
+                self.open_context();
+            } else if resp.clicked() {
+                let now = Instant::now();
+                let double = matches!(self.last_click, Some((idx, at)) if idx == game_idx && now.duration_since(at).as_millis() < 450);
+                let was_focused = focused
+                    && self
+                        .all_games
+                        .as_ref()
+                        .map(|screen| screen.chip_focus.is_none())
+                        .unwrap_or(false);
+                if let Some(screen) = &mut self.all_games {
+                    screen.focus = pos;
+                    screen.chip_focus = None;
+                }
+                self.sync_all_games_selection();
+                self.last_click = Some((game_idx, now));
+                if double {
+                    self.launch_selected();
+                } else if was_focused {
+                    self.open_game_screen();
+                }
+            } else if resp.hovered()
+                && self.hover_select()
+                && (!focused
+                    || self
+                        .all_games
+                        .as_ref()
+                        .map(|screen| screen.chip_focus.is_some())
+                        .unwrap_or(false))
+            {
+                if let Some(screen) = &mut self.all_games {
+                    screen.focus = pos;
+                    screen.chip_focus = None;
+                }
+                self.sync_all_games_selection();
+            }
             // Название под карточкой, две строки с многоточием.
             if let Some(game) = self.lib.library().games.get(game_idx) {
                 let title = ellipsize(
