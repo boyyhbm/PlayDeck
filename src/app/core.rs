@@ -203,7 +203,7 @@ impl PlayDeck {
             edge_bump: None,
             prev_pad_pressed: HashSet::new(),
             last_confirm_press: None,
-            confirm_launch_latched: false,
+            confirm_launch_latched: None,
             pending_launch_cause: "ui",
             uninstall_confirm_armed: None,
             library_revision: 0,
