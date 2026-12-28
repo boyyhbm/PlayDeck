@@ -466,6 +466,41 @@ impl PlayDeck {
             }
             None => self.t("diag_pad_none").to_string(),
         });
+        if self.pads.name.is_none() {
+            lines.push(self.t("diag_pad_hint").to_string());
+        }
+        {
+            // «Кнопка PS»: вооружён ли фоновый возврат, какая игра
+            // и когда последний раз срабатывал — чтобы по этой
+            // строке и playdeck.log было видно, где цепочка рвётся.
+            let status = self.home_watcher.status();
+            let fired = match status.last_fired {
+                Some(at) => self.tf(
+                    "diag_home_ago",
+                    &[("secs", &at.elapsed().as_secs().to_string())],
+                ),
+                None => self.t("diag_home_never").to_string(),
+            };
+            let state = if status.armed {
+                let game = self
+                    .home_armed_game
+                    .as_ref()
+                    .map(|(_, title, _)| title.clone())
+                    .unwrap_or_else(|| "—".to_string());
+                self.tf(
+                    "diag_home_armed",
+                    &[
+                        ("combo", status.combo.map(|c| c.code()).unwrap_or("—")),
+                        ("game", &game),
+                        ("pads", &status.pads.to_string()),
+                        ("fired", &fired),
+                    ],
+                )
+            } else {
+                self.tf("diag_home_disarmed", &[("fired", &fired)])
+            };
+            lines.push(self.tf("diag_home_return", &[("state", &state)]));
+        }
         if let SelfUpdateState::Installed {
             version,
             hash_verified,

@@ -815,13 +815,13 @@ impl PlayDeck {
         if self.boot_active() {
             return None;
         }
-        if self.any_game_running() {
-            // «Кнопка PS» слушает геймпад в фоне: удержание 0.8 с
-            // нужно засекать и без фокуса окна, опрос 50 мс.
-            if self.lib.settings().home_button {
-                return Some(Duration::from_millis(50));
-            }
-            return Some(Duration::from_millis(if focused { 250 } else { 1000 }));
+        if self.any_game_running() || self.home_armed_game.is_some() {
+            // «Кнопка PS» опрашивает геймпад в фоновом потоке и
+            // будит UI при срабатывании: кадры здесь нужны только
+            // наблюдателям процессов, не детекту удержания.
+            // Раньше опрос жил в кадре (50 мс) и умирал, когда
+            // полноэкранная игра перекрывала окно PlayDeck.
+            return Some(Duration::from_millis(if focused { 250 } else { 500 }));
         }
         if !focused {
             return Some(Duration::from_millis(500));
