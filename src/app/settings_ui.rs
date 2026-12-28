@@ -73,6 +73,7 @@ impl PlayDeck {
                                     });
                                 });
                             }
+                            SettingsMode::Rows => self.settings_library_rows(ui),
                             SettingsMode::Deadzone => self.settings_deadzone(ui),
                             SettingsMode::Tester => self.settings_tester(ui),
                             SettingsMode::Remap(action) => self.settings_remap(ui, &action),
@@ -239,11 +240,12 @@ impl PlayDeck {
                     self.theme.muted
                 },
             );
-            if resp.hovered() && self.mouse_moved {
-                // Мышь только подсвечивает при реальном движении.
-                if self.last_input_kind == InputKind::Mouse {
-                    clicked = Some(section);
-                }
+            if resp.hovered() && self.hover_select() {
+                // Ховер сразу переключает раздел, и фокус — на
+                // колонке разделов: геймпад/клавиатура после мыши
+                // продолжают с этого раздела, а не из списка.
+                clicked = Some(section);
+                self.settings_focus_sections = true;
             }
             if resp.clicked() {
                 clicked = Some(section);
@@ -273,16 +275,23 @@ impl PlayDeck {
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, CornerRadius::same(14), alpha(self.theme.ink, 16));
+        // Поиск — кнопка без фокусного слота (открывается
+        // Nav::Search/кликом): ховер только подсвечивает.
+        let hovered = resp.hovered() && self.hover_highlight();
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(14),
+            alpha(self.theme.ink, if hovered { 28 } else { 16 }),
+        );
         painter.rect_stroke(
             rect,
             CornerRadius::same(14),
             Stroke::new(
                 1.2_f32,
-                if self.settings_query.is_empty() {
-                    alpha(self.theme.ink, 40)
-                } else {
+                if !self.settings_query.is_empty() || hovered {
                     self.theme.accent
+                } else {
+                    alpha(self.theme.ink, 40)
                 },
             ),
             egui::StrokeKind::Inside,
@@ -362,6 +371,7 @@ impl PlayDeck {
     pub(super) fn settings_header(&mut self, ui: &mut egui::Ui) {
         let title = match &self.settings_mode {
             SettingsMode::List => self.t("settings"),
+            SettingsMode::Rows => self.t("set_library_rows"),
             SettingsMode::Deadzone => self.t("mode_deadzone"),
             SettingsMode::Tester => self.t("mode_tester"),
             SettingsMode::Remap(_) => self.t("mode_remap"),
@@ -427,17 +437,22 @@ impl PlayDeck {
                 ("confirm", self.t("settings_choose"), "Enter"),
                 ("back", self.t("settings_close_hint"), "Esc"),
             ],
+            SettingsMode::Rows => [
+                ("confirm", self.t("rows_toggle_hint"), "Enter"),
+                ("back", self.t("settings_back_hint"), "Esc"),
+            ],
             _ => [
                 ("confirm", "—", "Enter"),
                 ("back", self.t("settings_back_hint"), "Esc"),
             ],
         };
         // В отдельных режимах Confirm не работает — показываем только Back.
-        let show: &[(&str, &str, &str)] = if self.settings_mode == SettingsMode::List {
-            &items
-        } else {
-            &items[1..]
-        };
+        let show: &[(&str, &str, &str)] =
+            if matches!(self.settings_mode, SettingsMode::List | SettingsMode::Rows) {
+                &items
+            } else {
+                &items[1..]
+            };
         for (action, label, key) in show {
             let bw = badge_width(self.pads.kind, key, 13.0);
             draw_button_badge(
@@ -465,6 +480,15 @@ impl PlayDeck {
                 self.theme.muted,
             );
             x += bw + 9.0 + label_w + 32.0;
+        }
+        if self.settings_mode == SettingsMode::Rows {
+            painter.text(
+                Pos2::new(x, y),
+                Align2::LEFT_CENTER,
+                self.t("rows_move_hint"),
+                font(type_scale::CAPTION),
+                self.theme.muted,
+            );
         }
         if self.settings_mode == SettingsMode::List {
             painter.text(
@@ -504,6 +528,14 @@ impl PlayDeck {
             } else {
                 base_rect
             };
+            // Виртуализация: строки вне видимой области списка не
+            // рисуем (подписи, ellipsize, формы) — только занимаем
+            // место. Фокусная строка со скроллом к ней рисуется
+            // всегда, иначе scroll_to_me не сработает.
+            if !ui.clip_rect().intersects(base_rect) && !(focused && self.settings_scroll_pending) {
+                ui.add_space(6.0);
+                continue;
+            }
             let painter = ui.painter().clone();
             let danger = *row == SettingsRow::Uninstall;
             if focused {
@@ -614,7 +646,7 @@ impl PlayDeck {
                     },
                 );
             }
-            if resp.hovered() && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if resp.hovered() && self.hover_select() {
                 self.settings_focus = i;
                 self.settings_focus_sections = false;
             }
