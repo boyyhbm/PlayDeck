@@ -511,6 +511,7 @@ pub const ALL_KEYS: &[&str] = &[
     "diag_tasks",
     "diag_cache",
     "diag_perf_label",
+    "diag_repaint",
     "diag_cache_unlimited",
     "diag_cache_mb",
     "diag_pad",

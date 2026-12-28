@@ -69,6 +69,13 @@ pub struct Gamepads {
     page_repeater: DirectionRepeater,
     /// Сейчас нажатые кнопки последнего активного (для тестера).
     pub pressed: HashSet<Button>,
+    /// Объединение нажатых кнопок ВСЕХ геймпадов: edge-детект
+    /// Confirm/Context в app. `pressed` только последнего
+    /// активного мерцал при двух подключённых геймпадах
+    /// (Manba + DualSense): last_active переключался, множество
+    /// «отпускало» и снова «нажимало» удерживаемую кнопку, и
+    /// Confirm срабатывал повторно без отпускания.
+    pub pressed_any: HashSet<Button>,
     /// Откалиброванные значения осей последнего активного —
     /// те же, что видит навигация (тестер показывает их честно).
     pub left_stick: (f32, f32),
@@ -141,6 +148,7 @@ impl Gamepads {
             repeater: DirectionRepeater::new(),
             page_repeater: DirectionRepeater::new(),
             pressed: HashSet::new(),
+            pressed_any: HashSet::new(),
             left_stick: (0.0, 0.0),
             right_stick: (0.0, 0.0),
             triggers: (0.0, 0.0),
@@ -706,6 +714,12 @@ impl Gamepads {
             }
         }
 
+        // Объединение кнопок всех геймпадов для edge-детекта.
+        self.pressed_any = self
+            .pads
+            .values()
+            .flat_map(|state| state.pressed.iter().copied())
+            .collect();
         // Публичное состояние — последнего активного геймпада.
         match self.last_active.as_ref().and_then(|id| self.pads.get(id)) {
             Some(state) => {
