@@ -113,9 +113,19 @@ pub struct Settings {
     /// не выдумывает).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub discord_app_id: String,
+    /// Стиль фона выбранной игры: "accent" — арт акцентом в
+    /// верхней правой зоне с растворением краёв (дефолт, как
+    /// PS5), "full" — во весь экран, "none" — без арта,
+    /// спокойный фон темы.
+    #[serde(default = "default_backdrop_style")]
+    pub backdrop_style: String,
     /// Фон библиотеки из галереи скриншотов (путь к картинке).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_backdrop: Option<String>,
+}
+
+fn default_backdrop_style() -> String {
+    "accent".into()
 }
 
 fn default_screensaver_minutes() -> u32 {
@@ -203,6 +213,7 @@ impl Default for Settings {
             session_limit_minutes: 0,
             remote_enabled: false,
             discord_app_id: String::new(),
+            backdrop_style: default_backdrop_style(),
             custom_backdrop: None,
         }
     }
@@ -248,6 +259,9 @@ impl Settings {
             self.accent = default_accent();
         }
         self.sound_volume = self.sound_volume.clamp(0.0, 1.0);
+        if !matches!(self.backdrop_style.as_str(), "accent" | "full" | "none") {
+            self.backdrop_style = default_backdrop_style();
+        }
         if !matches!(self.hold_mode.as_str(), "hold" | "double" | "confirm") {
             self.hold_mode = default_hold_mode();
         }
