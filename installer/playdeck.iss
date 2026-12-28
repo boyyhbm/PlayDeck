@@ -7,7 +7,7 @@
 ; и нажать Compile — получится Output\PlayDeck-Setup.exe.
 
 #define MyAppName "PlayDeck"
-#define MyAppVersion "0.6.4"
+#define MyAppVersion "0.6.5"
 #define MyAppExeName "playdeck.exe"
 
 [Setup]
