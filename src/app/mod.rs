@@ -443,6 +443,7 @@ enum SettingsRow {
     RepeatSpeed,
     InvertStickX,
     InvertStickY,
+    SwapPadAxes,
     CacheLimit,
     ClearCache,
     UpdateCheck,
