@@ -522,6 +522,7 @@ impl PlayDeck {
             self.t("diag_perf_label"),
             self.perf.summary_line()
         ));
+        lines.push(self.tf("diag_repaint", &[("mode", self.repaint_mode.label())]));
         lines.push(String::new());
         lines.push(self.t("diag_recent_errors").to_string());
         if diag.recent_errors.is_empty() {
