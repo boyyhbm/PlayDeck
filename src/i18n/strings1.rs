@@ -4,6 +4,7 @@
 pub(super) fn lookup(key: &str) -> Option<(&'static str, &'static str)> {
     Some(match key {
         // Ряды библиотеки
+        "row_all" => ("Все игры", "All games"),
         "row_continue" => ("Продолжить играть", "Continue playing"),
         "row_favorites" => ("Избранное", "Favorites"),
         "row_steam" => ("Steam", "Steam"),
@@ -219,7 +220,7 @@ pub(super) fn lookup(key: &str) -> Option<(&'static str, &'static str)> {
         "set_open_data" => ("Открыть папку данных", "Open data folder"),
         "set_about" => ("О программе PlayDeck", "About PlayDeck"),
         "about_text" => ("Премиальная консольная оболочка для библиотеки игр на ПК: Steam, Epic, GOG, Xbox, локальные и браузерные игры, управление с геймпада, профили как на приставке.", "A premium console-style shell for your PC game library: Steam, Epic, GOG, Xbox, local and browser games, gamepad control, console-like profiles."),
-        "about_license" => ("Лицензия MIT · шрифт Onest (SIL OFL 1.1)", "MIT license · Onest font (SIL OFL 1.1)"),
+        "about_license" => ("Лицензия MIT · шрифты Inter Tight и Unbounded (SIL OFL 1.1)", "MIT license · Inter Tight and Unbounded fonts (SIL OFL 1.1)"),
         "about_version" => ("Версия {v}", "Version {v}"),
         // Описания пунктов настроек
         "desc_profile" => ("Свой профиль: библиотека, настройки и статистика у каждого свои", "Your profile: each one has its own library, settings and stats"),
