@@ -140,6 +140,30 @@ pub fn process_alive(processes: &[ProcInfo], pid: u32) -> bool {
     processes.iter().any(|p| p.pid == pid)
 }
 
+/// Тот ли это процесс, что мы нашли для игры: pid мог быть
+/// переиспользован ОС под чужую программу, и тогда наблюдение
+/// висело бы вечно («игра запущена» после её закрытия, троттлинг
+/// repaint и блокировка запусков). Сверяем идентичность с target.
+pub fn process_matches_target(processes: &[ProcInfo], pid: u32, target: &str) -> bool {
+    let Some(proc) = processes.iter().find(|p| p.pid == pid) else {
+        return false;
+    };
+    if target.to_lowercase().ends_with(".exe") {
+        let target_norm = normalize_path(target);
+        let target_name = target_norm.rsplit('/').next().unwrap_or("");
+        proc.exe_name.to_lowercase() == target_name
+            || proc
+                .exe_path
+                .as_deref()
+                .is_some_and(|path| normalize_path(path) == target_norm)
+    } else {
+        let dir = normalize_path(target);
+        proc.exe_path
+            .as_deref()
+            .is_some_and(|path| normalize_path(path).starts_with(&format!("{dir}/")))
+    }
+}
+
 // --- Несколько игр одновременно (B10) -------------------------------------
 //
 // Раньше приложение держало один detached_watch и один child:
@@ -290,7 +314,7 @@ impl DetachedWatcher {
                     }
                 }
                 Some(pid) => {
-                    if !process_alive(processes, pid) {
+                    if !process_matches_target(processes, pid, &watch.target) {
                         let secs = watch
                             .found_at
                             .map(|at| now.duration_since(at).as_secs())
