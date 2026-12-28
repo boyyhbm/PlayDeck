@@ -100,6 +100,19 @@ impl PlayDeck {
     }
 
     pub(super) fn launch_selected(&mut self) {
+        // Защёлка запуска: во время анимации/запуска игры ввод
+        // запуска игнорируется полностью, каким бы путём он ни
+        // пришёл (Confirm, Enter, клик, двойной клик). Остаточная
+        // очередь ввода запускала вторую игру, которую никто
+        // не выбирал.
+        if self.confirm_launch_latched.is_some() {
+            crate::log::warn(format!(
+                "запуск проигнорирован: защёлка запуска активна (причина события: {})",
+                self.pending_launch_cause
+            ));
+            self.pending_launch_cause = "ui";
+            return;
+        }
         // Родительский лимит сессии: запуск закрыт до PIN.
         if crate::product::session_limit_reached(
             self.lib.settings(),
@@ -149,6 +162,16 @@ impl PlayDeck {
     }
 
     fn launch_game(&mut self, game: &Game) {
+        // Единая точка всех путей запуска: защёлка активна —
+        // запуск игнорируется, каким бы событием он ни пришёл.
+        if self.confirm_launch_latched.is_some() {
+            crate::log::warn(format!(
+                "запуск игры «{}» проигнорирован: защёлка запуска активна (причина события: {})",
+                game.title, self.pending_launch_cause
+            ));
+            self.pending_launch_cause = "ui";
+            return;
+        }
         // Каждый запуск в лог с причиной: какое событие его
         // вызвало. Повторные запуски подряд при лагах должны
         // быть видны и объяснимы по playdeck.log.
@@ -170,6 +193,13 @@ impl PlayDeck {
             self.feedback_error();
             return;
         }
+        // Защёлка с самого начала запуска, а не после успеха:
+        // анимация запуска и ожидание лаунчера — именно то окно,
+        // в которое остаточный ввод запускал вторую игру.
+        self.confirm_launch_latched = Some(Instant::now());
+        // Очередь событий геймпада, накопленная к этому моменту,
+        // сбрасывается: она не должна доиграть после анимации.
+        self.pads.drain_events();
         // Pid уже существующих копий exe: наблюдатель за процессом
         // игры не должен принять чужую копию за нашу.
         let will_detach = game.launch_uri.is_some()
@@ -264,9 +294,6 @@ impl PlayDeck {
                     "PlayDeck".into(),
                 );
                 self.lib.mark_launched(&game.id);
-                // Защёлка: Confirm не сработает повторно, пока
-                // кнопку/Enter полностью не отпустят.
-                self.confirm_launch_latched = true;
                 self.restore_selection(Some(game.id.clone()));
                 self.feedback(UiSound::Launch);
                 // «Кнопка PS» вооружается от факта запуска, а не
@@ -317,6 +344,9 @@ impl PlayDeck {
             }
             Err(e) => {
                 self.launch_guard.mark_finished(&game.id);
+                // Запуск не состоялся: защёлку снимаем, чтобы
+                // пользователь мог повторить осознанно.
+                self.confirm_launch_latched = None;
                 crate::log::error(format!("запуск игры {}: {e}", game.title));
                 self.toast_backend_error(&e);
             }
