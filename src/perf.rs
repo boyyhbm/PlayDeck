@@ -12,8 +12,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// Сколько кадров помним (при 60 fps — последние 4 секунды).
-const RING: usize = 240;
+/// Сколько кадров помним (при 60 fps — 8 секунд, при 240 — 2).
+const RING: usize = 480;
 /// Порог «медленного» кадра для лога.
 pub const SLOW_FRAME_MS: f32 = 25.0;
 /// Не чаще одного медленного кадра в лог за этот интервал:
@@ -34,6 +34,12 @@ pub struct FrameSample {
     /// Фаза отрисовки: сцена и все оверлеи (построение egui-форм;
     /// растеризация GPU — после update, в интервал кадра).
     pub draw_ms: f32,
+    /// Полный CPU прошлого кадра по eframe (update, тесселяция
+    /// и рендер, без ожидания vsync), мс; 0 — неизвестно.
+    /// Приписывается текущему кадру, потому что eframe отдаёт цифру только
+    /// на следующем. Без неё диагностика врала бы на 240 Гц,
+    /// где update 1 мс при тесселяции 3 мс в бюджет не влезает.
+    pub total_ms: f32,
 }
 
 impl FrameSample {
@@ -59,6 +65,9 @@ pub struct PerfSummary {
     pub cpu_avg_ms: f32,
     pub cpu_p95_ms: f32,
     pub cpu_max_ms: f32,
+    pub interval_p95_ms: f32,
+    pub total_avg_ms: f32,
+    pub total_p95_ms: f32,
     pub pre_avg_ms: f32,
     pub input_avg_ms: f32,
     pub draw_avg_ms: f32,
@@ -131,6 +140,15 @@ impl Perf {
         self.samples.push_back(sample);
     }
 
+    /// Сбросить образцы (dev-замеры после прогрева: старт и
+    /// загрузка текстур не должны загрязнять p95 установившегося
+    /// кадра). Счётчики медленных/всех кадров сохраняются.
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    pub fn reset_samples(&mut self) {
+        self.samples.clear();
+        self.last_frame_start = None;
+    }
+
     pub fn summary(&self) -> PerfSummary {
         let n = self.samples.len();
         if n == 0 {
@@ -154,7 +172,32 @@ impl Perf {
         } else {
             intervals.iter().sum::<f32>() / intervals.len() as f32
         };
+        let mut sorted_intervals = intervals.clone();
+        sorted_intervals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let interval_p95_ms = if sorted_intervals.is_empty() {
+            0.0
+        } else {
+            sorted_intervals
+                [((sorted_intervals.len() as f32 * 0.95) as usize).min(sorted_intervals.len() - 1)]
+        };
         let avg = |f: fn(&FrameSample) -> f32| self.samples.iter().map(f).sum::<f32>() / n as f32;
+        let mut totals: Vec<f32> = self
+            .samples
+            .iter()
+            .map(|s| s.total_ms)
+            .filter(|ms| *ms > 0.0)
+            .collect();
+        totals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let total_avg_ms = if totals.is_empty() {
+            0.0
+        } else {
+            totals.iter().sum::<f32>() / totals.len() as f32
+        };
+        let total_p95_ms = if totals.is_empty() {
+            0.0
+        } else {
+            totals[((totals.len() as f32 * 0.95) as usize).min(totals.len() - 1)]
+        };
         PerfSummary {
             frames: n,
             fps: if avg_interval > 0.0 {
@@ -165,6 +208,9 @@ impl Perf {
             cpu_avg_ms: avg(|s| s.cpu_ms),
             cpu_p95_ms: cpu[p95_idx],
             cpu_max_ms: *cpu.last().unwrap_or(&0.0),
+            interval_p95_ms,
+            total_avg_ms,
+            total_p95_ms,
             pre_avg_ms: avg(|s| s.pre_ms),
             input_avg_ms: avg(|s| s.input_ms),
             draw_avg_ms: avg(|s| s.draw_ms),
@@ -177,15 +223,19 @@ impl Perf {
     pub fn summary_line(&self) -> String {
         let s = self.summary();
         format!(
-            "кадр: {:.0} fps, CPU среднее {:.2} мс, p95 {:.2} мс, макс {:.2} мс \
-             (подготовка {:.2}, ввод {:.2}, отрисовка {:.2}); медленных кадров {} из {}",
+            "кадр: {:.0} fps (интервал p95 {:.1} мс), CPU update среднее {:.2} мс, p95 {:.2} мс, макс {:.2} мс \
+             (подготовка {:.2}, ввод {:.2}, отрисовка {:.2}), с рендером среднее {:.2} мс, p95 {:.2} мс; \
+             медленных кадров {} из {}",
             s.fps,
+            s.interval_p95_ms,
             s.cpu_avg_ms,
             s.cpu_p95_ms,
             s.cpu_max_ms,
             s.pre_avg_ms,
             s.input_avg_ms,
             s.draw_avg_ms,
+            s.total_avg_ms,
+            s.total_p95_ms,
             s.slow_frames,
             s.total_frames
         )
@@ -203,6 +253,7 @@ mod tests {
             pre_ms: cpu * 0.2,
             input_ms: cpu * 0.1,
             draw_ms: cpu * 0.7,
+            total_ms: cpu * 1.4,
         }
     }
 

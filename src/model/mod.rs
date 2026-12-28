@@ -284,6 +284,33 @@ mod tests {
     }
 
     #[test]
+    fn settings_library_rows_default_migration_and_sanitize() {
+        // Старый профиль без поля: ровно «Все игры» + «Избранное».
+        let mut old: Settings = serde_json::from_str(r#"{"version":3,"fullscreen":true}"#).unwrap();
+        old.migrate_and_sanitize();
+        assert_eq!(old.library_rows, vec!["all", "favorites"]);
+        // Свой набор и порядок сохраняются как есть.
+        let mut custom: Settings =
+            serde_json::from_str(r#"{"version":3,"library_rows":["steam","collection:c1","all"]}"#)
+                .unwrap();
+        custom.migrate_and_sanitize();
+        assert_eq!(custom.library_rows, vec!["steam", "collection:c1", "all"]);
+        // Дубли/мусор вычищаются, пустой список — fallback «all».
+        let mut garbage: Settings =
+            serde_json::from_str(r#"{"version":3,"library_rows":["all","all","нет"]}"#).unwrap();
+        garbage.migrate_and_sanitize();
+        assert_eq!(garbage.library_rows, vec!["all"]);
+        let mut empty: Settings =
+            serde_json::from_str(r#"{"version":3,"library_rows":[]}"#).unwrap();
+        empty.migrate_and_sanitize();
+        assert_eq!(empty.library_rows, vec!["all"]);
+        // Round-trip через JSON не теряет ряды.
+        let text = serde_json::to_string(&custom).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.library_rows, custom.library_rows);
+    }
+
+    #[test]
     fn game_extra_merge_keeps_known_and_clears_update() {
         let mut extra = GameExtra {
             achievements_unlocked: Some(12),

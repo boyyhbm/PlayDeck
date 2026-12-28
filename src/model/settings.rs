@@ -122,6 +122,15 @@ pub struct Settings {
     /// Фон библиотеки из галереи скриншотов (путь к картинке).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_backdrop: Option<String>,
+    /// Видимые ряды библиотеки: id рядов в порядке показа
+    /// (встроенные — `all`/`favorites`/`steam`/…, коллекции —
+    /// `collection:<id>`, жанры — `genre:<имя>`). Дефолт —
+    /// только «Все игры» и «Избранное» (v0.6.3): у старых
+    /// профилей поля нет, и они получают ровно два ряда, без
+    /// автоматического распределения. Остальное пользователь
+    /// включает сам в настройках рядов.
+    #[serde(default = "crate::rows::default_library_rows")]
+    pub library_rows: Vec<String>,
 }
 
 fn default_backdrop_style() -> String {
@@ -215,6 +224,7 @@ impl Default for Settings {
             discord_app_id: String::new(),
             backdrop_style: default_backdrop_style(),
             custom_backdrop: None,
+            library_rows: crate::rows::default_library_rows(),
         }
     }
 }
@@ -277,5 +287,11 @@ impl Settings {
             .filter(|c| c.is_ascii_digit())
             .take(20)
             .collect();
+        // Ряды библиотеки: дубли/мусор убрать, пустой список —
+        // fallback «Все игры» (см. rows::sanitize_library_rows).
+        // Отсутствующее поле старых профилей serde уже заполнил
+        // дефолтом «Все игры» + «Избранное».
+        self.library_rows =
+            crate::rows::sanitize_library_rows(std::mem::take(&mut self.library_rows));
     }
 }
