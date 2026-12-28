@@ -698,6 +698,11 @@ impl eframe::App for PlayDeck {
                 None => self.apply_scan_failure(manual),
             }
         }
+        // Ручной скан, запрошенный во время фонового, не теряется:
+        // повторяем сразу после завершения фонового.
+        if self.scan.take_rerun_request() && !self.scan.is_pending() {
+            self.queue_scan(true);
+        }
         for (result, manual) in self.updates.poll() {
             match result {
                 Ok(info) => {
@@ -1186,16 +1191,31 @@ impl eframe::App for PlayDeck {
                 key_navs.retain(|nav| *nav == Nav::Back);
                 direct_actions.clear();
             }
-            // Защёлка запуска: после запуска игры Confirm мёртв,
-            // пока кнопку геймпада и Enter полностью не отпустят.
-            if self.confirm_launch_latched {
+            // Защёлка запуска: ввод запуска мёртв, пока все
+            // кнопки подтверждения не отпущены И запуск не осел
+            // (минимум 1,5 с анимации и guard больше не занят:
+            // игра найдена/завершилась или истёк кулдаун).
+            // Раньше защёлка снималась первым же кадром с
+            // отпущенной кнопкой, и остаточный Confirm из
+            // очереди во время анимации запуска Steam открывал
+            // вторую игру.
+            if let Some(latched_at) = self.confirm_launch_latched {
                 let confirm_button = bound_button(self.lib.settings(), "confirm");
                 let pad_held =
                     confirm_button.is_some_and(|button| self.pads.pressed_any.contains(&button));
                 let enter_held = ctx.input(|i| i.keys_down.contains(&egui::Key::Enter));
-                if !pad_held && !enter_held {
-                    self.confirm_launch_latched = false;
-                    crate::log::info("ввод: Confirm отпущен, защёлка запуска снята");
+                let mouse_held = ctx.input(|i| i.pointer.primary_down());
+                let now_ms = self.started.elapsed().as_millis() as u64;
+                let settled = latched_at.elapsed() > Duration::from_millis(1500)
+                    && !self.launch_guard.is_busy(now_ms);
+                if !pad_held && !enter_held && !mouse_held && settled {
+                    self.confirm_launch_latched = None;
+                    // Очередь, накопленная за время защёлки, не
+                    // доигрывает после её снятия.
+                    self.pads.drain_events();
+                    navs.retain(|nav| *nav != Nav::Confirm);
+                    key_navs.retain(|nav| *nav != Nav::Confirm);
+                    crate::log::info("ввод: кнопки отпущены и запуск осел, защёлка запуска снята");
                 } else {
                     let dropped = navs
                         .iter()
@@ -1204,11 +1224,12 @@ impl eframe::App for PlayDeck {
                         .count();
                     if dropped > 0 {
                         crate::log::warn(format!(
-                            "ввод: {dropped} повторных Confirm после запуска игры проигнорировано (кнопка ещё не отпущена)"
+                            "ввод: {dropped} Confirm во время запуска игры проигнорировано (защёлка активна)"
                         ));
                     }
                     navs.retain(|nav| *nav != Nav::Confirm);
                     key_navs.retain(|nav| *nav != Nav::Confirm);
+                    direct_actions.clear();
                 }
             }
             // Санитайзер очереди кадра: не больше одного Confirm
