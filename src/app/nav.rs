@@ -584,6 +584,73 @@ impl PlayDeck {
                     _ => {}
                 }
             }
+            // Подэкран рядов: вверх/вниз — фокус, Confirm и ←/→ —
+            // переключатель, LT/RT (PgUp/PgDn) — порядок включённого
+            // ряда, Back — в список настроек.
+            SettingsMode::Rows => {
+                let candidates = self.library_row_candidates();
+                let focused_id = candidates
+                    .get(self.rows_focus)
+                    .map(|candidate| candidate.id.clone());
+                match nav {
+                    Nav::Up => {
+                        let before = self.rows_focus;
+                        self.rows_focus = self.rows_focus.saturating_sub(1);
+                        self.rows_scroll_pending = true;
+                        if self.rows_focus != before {
+                            self.feedback(UiSound::Move);
+                        } else {
+                            self.bump_edge(0.0, -1.0);
+                        }
+                    }
+                    Nav::Down => {
+                        let before = self.rows_focus;
+                        self.rows_focus =
+                            (self.rows_focus + 1).min(candidates.len().saturating_sub(1));
+                        self.rows_scroll_pending = true;
+                        if self.rows_focus != before {
+                            self.feedback(UiSound::Move);
+                        } else {
+                            self.bump_edge(0.0, 1.0);
+                        }
+                    }
+                    Nav::First => {
+                        self.rows_focus = 0;
+                        self.rows_scroll_pending = true;
+                    }
+                    Nav::Last => {
+                        self.rows_focus = candidates.len().saturating_sub(1);
+                        self.rows_scroll_pending = true;
+                    }
+                    Nav::Confirm => {
+                        if let Some(id) = focused_id {
+                            self.toggle_library_row(&id);
+                        }
+                    }
+                    Nav::Left | Nav::Right => {
+                        if let Some(id) = focused_id {
+                            self.set_library_row_enabled(&id, nav == Nav::Right);
+                        }
+                    }
+                    Nav::PageLeft => {
+                        if let Some(id) = focused_id {
+                            self.move_library_row(&id, -1);
+                        }
+                    }
+                    Nav::PageRight => {
+                        if let Some(id) = focused_id {
+                            self.move_library_row(&id, 1);
+                        }
+                    }
+                    Nav::Back => {
+                        self.settings_mode = SettingsMode::List;
+                        self.pads.last_pressed = None;
+                        self.save_settings_now();
+                        self.feedback(UiSound::Back);
+                    }
+                    _ => {}
+                }
+            }
             // Отдельные режимы: выход только кнопкой «назад» (B/○ / Esc),
             // навигация списка здесь не работает и не перехватывается.
             SettingsMode::Deadzone
@@ -728,39 +795,64 @@ impl PlayDeck {
         Some(loaded.frames[self.frame_idx % loaded.frames.len()].clone())
     }
 
-    /// Период перерисовки. Активный интерфейс — 16 мс (60 fps):
-    /// прежние 8 мс гнали полный update+draw на каждой развёртке
-    /// и грели CPU/GPU без видимой пользы на 60 Гц, а на
-    /// 120/144 Гц vsync всё равно резал темп. Покой с видимым
-    /// Ken Burns — ~30 fps; троттлинг сильнее — игра запущена,
-    /// окно без фокуса или долгий простой.
-    pub(super) fn repaint_interval(&self, focused: bool) -> Duration {
+    /// Период перерисовки. `None` — перерисовать сразу:
+    /// темп задаёт vsync дисплея (eframe vsync включён по
+    /// умолчанию), поэтому активный интерфейс идёт в частоту
+    /// монитора — 60, 144 или 240 Гц без judder и без капа
+    /// таймером. Прежние фиксированные 16 мс резали 144/240 Гц
+    /// до ~62 fps, а на Windows ещё и квантовались разрешением
+    /// системного таймера. egui частоту дисплея не отдаёт
+    /// (только размер монитора), поэтому «сразу + vsync» —
+    /// единственный честный способ попасть в развёртку.
+    /// Если vsync не пейсит (драйвер/композитор), update.rs
+    /// включает пол 3 мс по измеренным интервалам — busy-loop
+    /// не будет, а 240 Гц пол не режет.
+    /// Покой: Ken Burns ~30 fps (медленный зум не дёргается,
+    /// CPU не жжётся на 240 кадрах ради миллиметра панорамы);
+    /// троттлинг сильнее — игра запущена, окно без фокуса или
+    /// долгий простой.
+    pub(super) fn repaint_interval(&self, focused: bool) -> Option<Duration> {
         if self.boot_active() {
-            return Duration::from_millis(16);
+            return None;
         }
         if self.any_game_running() {
-            return Duration::from_millis(if focused { 250 } else { 1000 });
+            return Some(Duration::from_millis(if focused { 250 } else { 1000 }));
         }
         if !focused {
-            return Duration::from_millis(500);
+            return Some(Duration::from_millis(500));
         }
         if self.show_settings && self.settings_mode != SettingsMode::List {
-            return Duration::from_millis(16);
+            return None;
+        }
+        // Анимации поверх покоя (тост, переход, вуаль закрытия)
+        // идут в частоту дисплея, а не в idle-троттлинг.
+        // Тост после TTL не очищается из поля, поэтому смотрим
+        // возраст, а не сам факт наличия.
+        let toast_animating = self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(6));
+        if toast_animating || self.transition.is_some() || self.close_veil.is_some() {
+            return None;
         }
         let idle = self.last_input.elapsed();
         if idle > Duration::from_secs(180) {
             // Скринсейверный простой: часы/фон редкими кадрами.
-            return Duration::from_millis(250);
+            return Some(Duration::from_millis(250));
         }
         if idle > Duration::from_secs(4) {
-            // Ken Burns в покое: минимум ~30 fps при видимом фоне
-            // без reduce_motion; без движения можно реже.
+            // Ken Burns в покое: ~30 fps при видимом фоне без
+            // reduce_motion; без движения можно реже.
             let backdrop_moving = !self.lib.settings().reduce_motion
                 && self.current_frame().is_some()
                 && self.dialog.is_none()
                 && !self.show_settings;
-            return Duration::from_millis(if backdrop_moving { 33 } else { 120 });
+            return Some(Duration::from_millis(if backdrop_moving {
+                33
+            } else {
+                120
+            }));
         }
-        Duration::from_millis(16)
+        None
     }
 }

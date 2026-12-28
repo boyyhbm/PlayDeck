@@ -287,7 +287,7 @@ impl PlayDeck {
                     .unwrap_or(false);
                 (hovered, hovered && input.pointer.primary_clicked())
             });
-            if hovered && self.mouse_moved {
+            if hovered && self.hover_select() {
                 if let Some(ob) = &mut self.onboarding {
                     ob.focus = i + offset;
                 }

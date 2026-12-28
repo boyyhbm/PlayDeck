@@ -607,7 +607,7 @@ impl PlayDeck {
         }
 
         if let Some(index) = hovered {
-            if self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if self.hover_select() {
                 if let Some(picker) = &mut self.profile_picker {
                     picker.focus = index;
                 }
