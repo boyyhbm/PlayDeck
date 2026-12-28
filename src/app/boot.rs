@@ -1,3 +1,4 @@
+use super::draw::widgets::radial_glow;
 use super::*;
 
 impl PlayDeck {
@@ -32,14 +33,9 @@ impl PlayDeck {
             };
             let cx = rect.center().x + phase.sin() * rect.width() * 0.30;
             let cy = rect.center().y + (phase * 0.8).cos() * rect.height() * 0.22;
-            for step in 0..28 {
-                let f = step as f32 / 28.0;
-                painter.circle_filled(
-                    Pos2::new(cx, cy),
-                    430.0 * (1.0 - f * 0.6),
-                    alpha(*color, a((11.0 * (1.0 - f)) as u8)),
-                );
-            }
+            // Один glow-меш вместо 28 концентрических кругов:
+            // суммарная заливка была ~11 экранов alpha на кадр.
+            radial_glow(&painter, Pos2::new(cx, cy), 430.0, *color, a(90));
         }
         let appear = if reduce_motion {
             1.0
@@ -58,14 +54,13 @@ impl PlayDeck {
         } else {
             0.75 + 0.25 * (t * 2.2).sin()
         };
-        for step in 0..12 {
-            let f = step as f32 / 12.0;
-            painter.circle_filled(
-                center,
-                logo_size * (0.95 - f * 0.35),
-                alpha(self.theme.accent, a((16.0 * pulse * (1.0 - f)) as u8)),
-            );
-        }
+        radial_glow(
+            &painter,
+            center,
+            logo_size * 0.95,
+            self.theme.accent,
+            a((70.0 * pulse) as u8),
+        );
         if let Some(tex) = &self.boot_icon {
             let logo_rect = Rect::from_center_size(center, Vec2::splat(logo_size));
             painter.image(
