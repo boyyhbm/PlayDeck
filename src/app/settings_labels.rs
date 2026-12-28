@@ -135,6 +135,10 @@ impl PlayDeck {
                 self.t("set_invert_y").into(),
                 on_off(self.lib.settings().invert_stick_y),
             ),
+            SettingsRow::SwapPadAxes => (
+                self.t("set_swap_axes").into(),
+                on_off(self.lib.settings().swap_pad_axes),
+            ),
             SettingsRow::CacheLimit => {
                 let limit = self.lib.settings().art_cache_limit_mb;
                 (
@@ -294,6 +298,7 @@ impl PlayDeck {
             SettingsRow::Ambient => settings.ambient,
             SettingsRow::InvertStickX => settings.invert_stick_x,
             SettingsRow::InvertStickY => settings.invert_stick_y,
+            SettingsRow::SwapPadAxes => settings.swap_pad_axes,
             _ => return None,
         })
     }

@@ -245,20 +245,27 @@ impl Gamepads {
             }
         }
         for state in &states {
-            for (button, dir) in [
-                (Button::DPadLeft, Nav::Left),
-                (Button::DPadRight, Nav::Right),
-                (Button::DPadUp, Nav::Up),
-                (Button::DPadDown, Nav::Down),
+            for button in [
+                Button::DPadLeft,
+                Button::DPadRight,
+                Button::DPadUp,
+                Button::DPadDown,
             ] {
                 if state.pressed.contains(&button) {
-                    return Some(dir);
+                    return dpad_direction(button, settings.swap_pad_axes);
                 }
             }
         }
         // Инверсия стиков из настроек доступности применяется к
         // обоим стикам; крестовина не инвертируется (она дискретная).
         let inv = |stick: (f32, f32)| {
+            // Обмен осей применяется до инверсий: драйвер отдал
+            // (y, x) вместо (x, y), возвращаем исходный порядок.
+            let stick = if settings.swap_pad_axes {
+                (stick.1, stick.0)
+            } else {
+                stick
+            };
             (
                 if settings.invert_stick_x {
                     -stick.0
@@ -290,12 +297,8 @@ impl Gamepads {
     /// Удерживаемый триггер быстрой прокрутки любого геймпада.
     fn held_page(&self) -> Option<Nav> {
         for state in self.pads.values() {
-            let triggers = state.calibrated_triggers();
-            if triggers.1 > TRIGGER_THRESHOLD {
-                return Some(Nav::PageRight);
-            }
-            if triggers.0 > TRIGGER_THRESHOLD {
-                return Some(Nav::PageLeft);
+            if let Some(dir) = page_direction(state.calibrated_triggers()) {
+                return Some(dir);
             }
         }
         None
@@ -731,5 +734,62 @@ pub fn pattern_steps(pattern: VibratePattern) -> &'static [(u16, u32, u32)] {
         VibratePattern::Error => &[(34_000, 110, 0), (34_000, 140, 170)],
         VibratePattern::RowEdge => &[(20_000, 130, 0)],
         VibratePattern::Launch => &[(22_000, 90, 0), (44_000, 220, 140)],
+    }
+}
+
+/// Крестовина -> направление навигации. Чистая функция для
+/// тестов маппинга: влево — влево, вниз — вниз. `swap_axes` —
+/// компенсация драйвера, переставившего оси местами (физическое
+/// «вправо» приходит как DPadUp и т.д.).
+pub fn dpad_direction(button: Button, swap_axes: bool) -> Option<Nav> {
+    Some(match (button, swap_axes) {
+        (Button::DPadLeft, false) | (Button::DPadDown, true) => Nav::Left,
+        (Button::DPadRight, false) | (Button::DPadUp, true) => Nav::Right,
+        (Button::DPadUp, false) | (Button::DPadRight, true) => Nav::Up,
+        (Button::DPadDown, false) | (Button::DPadLeft, true) => Nav::Down,
+        _ => return None,
+    })
+}
+
+/// Триггеры быстрой прокрутки: LT — прыжок влево, RT — вправо.
+pub fn page_direction(triggers: (f32, f32)) -> Option<Nav> {
+    if triggers.1 > TRIGGER_THRESHOLD {
+        Some(Nav::PageRight)
+    } else if triggers.0 > TRIGGER_THRESHOLD {
+        Some(Nav::PageLeft)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+
+    #[test]
+    fn dpad_maps_to_same_direction_by_default() {
+        assert_eq!(dpad_direction(Button::DPadLeft, false), Some(Nav::Left));
+        assert_eq!(dpad_direction(Button::DPadRight, false), Some(Nav::Right));
+        assert_eq!(dpad_direction(Button::DPadUp, false), Some(Nav::Up));
+        assert_eq!(dpad_direction(Button::DPadDown, false), Some(Nav::Down));
+        assert_eq!(dpad_direction(Button::South, false), None);
+    }
+
+    #[test]
+    fn dpad_swap_axes_undoes_rotated_driver() {
+        // Драйвер переставил оси: физическое вправо приходит
+        // как Up, вверх — как Right. Обмен возвращает смысл.
+        assert_eq!(dpad_direction(Button::DPadUp, true), Some(Nav::Right));
+        assert_eq!(dpad_direction(Button::DPadRight, true), Some(Nav::Up));
+        assert_eq!(dpad_direction(Button::DPadDown, true), Some(Nav::Left));
+        assert_eq!(dpad_direction(Button::DPadLeft, true), Some(Nav::Down));
+    }
+
+    #[test]
+    fn triggers_page_left_and_right() {
+        assert_eq!(page_direction((0.9, 0.0)), Some(Nav::PageLeft));
+        assert_eq!(page_direction((0.0, 0.9)), Some(Nav::PageRight));
+        assert_eq!(page_direction((0.0, 0.0)), None);
+        assert_eq!(page_direction((0.2, 0.2)), None);
     }
 }
