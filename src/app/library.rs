@@ -165,20 +165,43 @@ impl PlayDeck {
         // игры не должен принять чужую копию за нашу.
         let will_detach = game.launch_uri.is_some()
             || matches!(game.source, Source::Steam | Source::SteamShortcut);
-        let preexisting_pids: Vec<u32> = match (&game.target, will_detach) {
-            (Some(target), true) => crate::proc_watch::list_processes_fresh()
-                .iter()
-                .filter(|proc| {
-                    proc.exe_name.to_lowercase()
-                        == target
-                            .replace('\\', "/")
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("")
-                            .to_lowercase()
-                })
-                .map(|proc| proc.pid)
-                .collect(),
+        // Эффективная цель поиска процесса: exe, а у Steam-игр,
+        // где target нет (запуск через steam://), — папка
+        // установки. Без этого процесс Steam-игры не находился
+        // никогда и кнопке PS нечего было закрывать.
+        let process_target: Option<String> = game
+            .target
+            .clone()
+            .filter(|target| !target.contains("://"))
+            .or_else(|| {
+                game.install_dir
+                    .as_ref()
+                    .map(|dir| dir.display().to_string())
+            });
+        let preexisting_pids: Vec<u32> = match (&process_target, will_detach) {
+            (Some(target), true) => {
+                let processes = crate::proc_watch::list_processes_fresh();
+                if target.to_lowercase().ends_with(".exe") {
+                    processes
+                        .iter()
+                        .filter(|proc| {
+                            proc.exe_name.to_lowercase()
+                                == target
+                                    .replace('\\', "/")
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_lowercase()
+                        })
+                        .map(|proc| proc.pid)
+                        .collect()
+                } else {
+                    crate::proc_watch::processes_in_install_dir(&processes, target, &[])
+                        .iter()
+                        .map(|proc| proc.pid)
+                        .collect()
+                }
+            }
             _ => Vec::new(),
         };
         match launch(game) {
@@ -201,10 +224,8 @@ impl PlayDeck {
                         // чтобы время в игре считалось для всех
                         // источников одинаково. Несколько игр могут
                         // отслеживаться одновременно.
-                        if let Some(target) = &game.target {
-                            let is_exe =
-                                target.to_lowercase().ends_with(".exe") || !target.contains("://");
-                            if is_exe && game.source != Source::Browser {
+                        if let Some(target) = &process_target {
+                            if game.source != Source::Browser {
                                 self.detached_watcher.add(
                                     profile_id,
                                     game.id.clone(),
@@ -242,7 +263,7 @@ impl PlayDeck {
                 // раньше возврат молча не работал. Pid при
                 // срабатывании ищем ещё раз по target.
                 self.home_armed_game =
-                    Some((game.id.clone(), game.title.clone(), game.target.clone()));
+                    Some((game.id.clone(), game.title.clone(), process_target.clone()));
                 crate::log::info(format!(
                     "кнопка PS: игра «{}» запущена из PlayDeck, возврат будет вооружён",
                     game.title
@@ -378,16 +399,23 @@ impl PlayDeck {
     /// вызываться вовсе. Здесь только синхронизируем
     /// вооружение и забираем срабатывание.
     pub(super) fn poll_home_button(&mut self, ctx: &egui::Context) {
+        self.poll_return_restore(ctx);
         // Исход фонового закрытия — тост.
         if let Some((title, rx)) = &self.home_close_rx {
             match rx.try_recv() {
                 Ok(outcome) => {
                     let title = title.clone();
                     self.home_close_rx = None;
-                    if self
-                        .home_armed_game
-                        .as_ref()
-                        .is_some_and(|(_, armed_title, _)| *armed_title == title)
+                    // Игра закрыта (или честно не закрылась) —
+                    // только теперь PlayDeck на передний план в
+                    // fullscreen. Раньше окно поднималось до
+                    // закрытия и висело оконным поверх игры.
+                    self.bring_to_front(ctx);
+                    if outcome != crate::game_close::CloseOutcome::Failed
+                        && self
+                            .home_armed_game
+                            .as_ref()
+                            .is_some_and(|(_, armed_title, _)| *armed_title == title)
                     {
                         self.home_armed_game = None;
                     }
@@ -451,8 +479,8 @@ impl PlayDeck {
         running.extend(self.detached_watcher.running());
         running.sort_by_key(|(_, _, _, started)| *started);
         let (game_id, title, pid) = match running.pop() {
-            Some((game_id, title, pid, _)) => (game_id, title, pid),
-            None => {
+            Some((game_id, title, Some(pid), _)) => (game_id, title, Some(pid)),
+            _ => {
                 // Наблюдатель процесс не нашёл, но игра запускалась
                 // из PlayDeck: ищем pid сейчас по target.
                 let Some((game_id, title, target)) = self.home_armed_game.clone() else {
@@ -461,7 +489,7 @@ impl PlayDeck {
                 };
                 let pid = target.as_deref().and_then(|target| {
                     let processes = crate::proc_watch::list_processes_fresh();
-                    crate::proc_watch::find_game_process(&processes, target, &[])
+                    crate::proc_watch::find_game_process_any(&processes, target, &[])
                         .map(|proc| proc.pid)
                 });
                 crate::log::info(format!(
@@ -470,11 +498,14 @@ impl PlayDeck {
                 (game_id, title, pid)
             }
         };
-        crate::log::info(format!("кнопка PS: возврат из игры «{title}»"));
-        self.bring_to_front(ctx);
+        crate::log::info(format!(
+            "кнопка PS: возврат из игры «{title}», pid {pid:?}, действие {}",
+            self.lib.settings().home_action
+        ));
         self.feedback(UiSound::Enter);
         self.pads.vibrate_light();
         let Some(pid) = pid else {
+            self.bring_to_front(ctx);
             // Detached-игра ещё не нашлась в процессах (лаунчер
             // думает): закрывать нечего, честно говорим.
             self.toast_error(self.tf("toast_game_not_found_yet", &[("title", &title)]));
@@ -486,6 +517,7 @@ impl PlayDeck {
             return;
         };
         if self.lib.settings().home_action == "confirm" {
+            self.bring_to_front(ctx);
             self.dialog = Some(Dialog::Confirm {
                 title: self.tf("dlg_close_game_title", &[("title", &title)]),
                 subtitle: self.t("dlg_close_game_sub").to_string(),
@@ -499,33 +531,97 @@ impl PlayDeck {
             let origin = self.screen_rect.center();
             self.start_transition(ScreenKind::Dialog, origin);
         } else {
-            self.close_running_game(pid, title);
+            // Сначала закрыть игру, PlayDeck выйдет вперёд по
+            // исходу закрытия (poll_home_button), а не оконным
+            // поверх ещё живой игры.
+            self.close_running_game(ctx, pid, title);
         }
     }
 
     /// Закрыть игру в фоне (WM_CLOSE, затем TerminateProcess
-    /// дерева) и остаться на переднем плане с фокусом на игре.
-    pub(super) fn close_running_game(&mut self, pid: u32, title: String) {
+    /// дерева). PlayDeck вперёд не выходит, пока игра не
+    /// закрылась: исход заберёт poll_home_button и поднимет
+    /// окно в fullscreen.
+    pub(super) fn close_running_game(&mut self, ctx: &egui::Context, pid: u32, title: String) {
         if self.home_close_rx.is_some() {
+            crate::log::info("кнопка PS: закрытие уже идёт, повторное удержание игнорируем");
             return;
         }
-        self.toast(self.tf("toast_game_closing", &[("title", &title)]));
+        // Папка установки для добивания оторвавшихся процессов
+        // Steam-игры: target вооружённой игры, если это папка.
+        let install_dir = self
+            .home_armed_game
+            .as_ref()
+            .and_then(|(_, _, target)| target.clone())
+            .filter(|target| !target.to_lowercase().ends_with(".exe"));
+        crate::log::info(format!(
+            "кнопка PS: начинаем закрытие «{title}» pid {pid}, папка {install_dir:?}"
+        ));
+        let wake_ctx = ctx.clone();
         self.home_close_rx = Some((
             title.clone(),
-            crate::game_close::close_game_async(pid, title),
+            crate::game_close::close_game_async(
+                pid,
+                title,
+                install_dir,
+                std::sync::Arc::new(move || wake_ctx.request_repaint()),
+            ),
         ));
     }
 
-    /// PlayDeck на передний план: развернуть, фокус, fullscreen
-    /// по настройке. Фокус библиотеки не трогаем — та же игра.
+    /// PlayDeck на передний план в полноэкранном режиме.
+    /// Последовательность по кадрам (poll_return_restore):
+    /// восстановить окно, сбросить fullscreen в winit,
+    /// следующим кадром включить заново и забрать foreground
+    /// нативно. Одна команда Fullscreen(true) не работала:
+    /// winit считал окно уже fullscreen (хотя ОС вывела его
+    /// в оконный режим под игрой) и игнорировал её, а Focus
+    /// упирался в foreground lock Windows.
     pub(super) fn bring_to_front(&mut self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        if self.lib.settings().fullscreen || self.lib.settings().kiosk {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-        }
+        self.pending_return_restore = Some(3);
+        self.poll_return_restore(ctx);
         self.last_input = Instant::now();
+    }
+
+    fn poll_return_restore(&mut self, ctx: &egui::Context) {
+        let Some(step) = self.pending_return_restore else {
+            return;
+        };
+        let want_fullscreen = self.lib.settings().fullscreen || self.lib.settings().kiosk;
+        match step {
+            3 => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                if want_fullscreen {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                    // Сброс состояния winit: без него повторный
+                    // Fullscreen(true) — no-op.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+                self.pending_return_restore = Some(2);
+            }
+            2 => {
+                if want_fullscreen {
+                    if self.lib.settings().monitor_index > 0 {
+                        self.apply_monitor(ctx);
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                    }
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                crate::foreground::bring_own_window_to_front();
+                self.pending_return_restore = Some(1);
+            }
+            _ => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                crate::foreground::bring_own_window_to_front();
+                self.pending_return_restore = None;
+                crate::log::info(format!(
+                    "кнопка PS: PlayDeck возвращён на передний план (fullscreen={want_fullscreen})"
+                ));
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// Запуск самообновления после подтверждения в диалоге.
