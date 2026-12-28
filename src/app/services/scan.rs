@@ -54,6 +54,13 @@ impl ScanBundle {
 
 pub(crate) struct ScanService {
     pending: Arc<AtomicBool>,
+    /// Ручной скан запросили, пока фоновый уже шёл: после его
+    /// завершения нужен повторный скан, иначе игра, установленная
+    /// после старта фонового скана, «не появляется» до
+    /// следующего автоскана.
+    rerun_manual: bool,
+    /// Сводка последнего скана по источникам — для диагностики.
+    last_summary: Option<String>,
     last_scan: Instant,
     tx: Sender<(Option<ScanBundle>, bool)>,
     rx: Receiver<(Option<ScanBundle>, bool)>,
@@ -64,10 +71,21 @@ impl ScanService {
         let (tx, rx) = channel();
         Self {
             pending: Arc::new(AtomicBool::new(false)),
+            rerun_manual: false,
+            last_summary: None,
             last_scan: Instant::now(),
             tx,
             rx,
         }
+    }
+
+    pub(crate) fn last_summary(&self) -> Option<&str> {
+        self.last_summary.as_deref()
+    }
+
+    /// Забрать запрос повторного ручного скана (см. rerun_manual).
+    pub(crate) fn take_rerun_request(&mut self) -> bool {
+        std::mem::take(&mut self.rerun_manual)
     }
 
     pub(crate) fn is_pending(&self) -> bool {
@@ -90,8 +108,21 @@ impl ScanService {
         tasks: &TaskPool,
     ) -> bool {
         if self.is_pending() {
+            if manual {
+                // Не теряем ручной запрос: фоновый скан мог
+                // стартовать до установки игры.
+                self.rerun_manual = true;
+                crate::log::info(
+                    "скан библиотек: ручной запрос во время фонового скана, повторим после него",
+                );
+                return true;
+            }
             return false;
         }
+        // Pending ставим ДО отправки задачи: быстрая задача могла
+        // завершиться и сбросить флаг раньше, чем queue() его
+        // выставит, и скан навсегда остался бы «идущим».
+        self.pending.store(true, Ordering::Relaxed);
         let tx = self.tx.clone();
         let done_tx = self.tx.clone();
         let pending = self.pending.clone();
@@ -114,6 +145,9 @@ impl ScanService {
                     xbox: importers::scan_xbox_outcome_known(&known_xbox_dirs),
                 };
                 log_scan_summary(&bundle, manual);
+                // Сводка для диагностики едет вместе с бандлом
+                // через лог: last_summary заполняет poll() по
+                // самому бандлу (см. scan_summary).
                 sent_in_job.store(true, Ordering::Relaxed);
                 let _ = tx.send((Some(bundle), manual));
                 Ok(())
@@ -125,8 +159,8 @@ impl ScanService {
                 }
             },
         );
-        if submitted {
-            self.pending.store(true, Ordering::Relaxed);
+        if !submitted {
+            self.pending.store(false, Ordering::Relaxed);
         }
         submitted
     }
@@ -137,13 +171,17 @@ impl ScanService {
         let mut results = Vec::new();
         while let Ok(result) = self.rx.try_recv() {
             self.last_scan = Instant::now();
+            if let (Some(bundle), manual) = &result {
+                self.last_summary = Some(scan_summary(bundle, *manual));
+            }
             results.push(result);
         }
         results
     }
 }
 
-fn log_scan_summary(bundle: &ScanBundle, manual: bool) {
+/// Сводка скана по источникам одной строкой: лог + диагностика.
+fn scan_summary(bundle: &ScanBundle, manual: bool) -> String {
     let describe = |name: &str, outcome: &ScanOutcome| match outcome {
         ScanOutcome::NotFound => format!("{name}=не найден"),
         ScanOutcome::Partial { games, missing } => {
@@ -155,14 +193,22 @@ fn log_scan_summary(bundle: &ScanBundle, manual: bool) {
         }
         ScanOutcome::Complete(games) => format!("{name}={}", games.len()),
     };
-    let summary = format!(
-        "скан библиотек{}: {}, {}, {}, {}, {}",
-        if manual { " (ручной)" } else { "" },
+    let _ = manual;
+    format!(
+        "{}, {}, {}, {}, {}",
         describe("Steam", &bundle.steam),
         describe("ярлыки Steam", &bundle.shortcuts),
         describe("Epic", &bundle.epic),
         describe("GOG", &bundle.gog),
         describe("Xbox", &bundle.xbox),
+    )
+}
+
+fn log_scan_summary(bundle: &ScanBundle, manual: bool) {
+    let summary = format!(
+        "скан библиотек{}: {}",
+        if manual { " (ручной)" } else { "" },
+        scan_summary(bundle, manual)
     );
     if manual && !bundle.any_found() {
         crate::log::warn(format!("{summary}; ни одного источника игр не найдено"));
