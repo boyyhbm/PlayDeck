@@ -227,6 +227,8 @@ pub(super) fn lookup(key: &str) -> Option<(&'static str, &'static str)> {
         "diag_cache" => ("Кэш арта: {size} (лимит: {limit})", "Art cache: {size} (limit: {limit})"),
         "diag_perf_label" => ("Производительность", "Performance"),
         "diag_repaint" => ("Режим перерисовки: {mode}", "Repaint mode: {mode}"),
+        "diag_scan" => ("Последний скан библиотек: {summary}", "Last library scan: {summary}"),
+        "diag_scan_none" => ("Скан библиотек ещё не завершался", "Library scan has not finished yet"),
         "diag_cache_unlimited" => ("без лимита", "unlimited"),
         "diag_cache_mb" => ("{n} МБ", "{n} MB"),
         "diag_pad" => ("Геймпад: {name}{power}", "Gamepad: {name}{power}"),

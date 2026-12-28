@@ -20,37 +20,80 @@ use std::path::{Path, PathBuf};
 
 // --- Epic Games -----------------------------------------------------------
 
-/// Одна игра из манифеста Epic (`*.item`, JSON).
+/// Причина пропуска манифеста Epic — для лога скана: игра,
+/// которая «не появилась», должна объясняться по playdeck.log,
+/// а не гаданием.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn game_from_epic_manifest(text: &str) -> Option<Game> {
-    let json: serde_json::Value = serde_json::from_str(text).ok()?;
-    let display_name = json["DisplayName"].as_str()?.trim().to_string();
-    let app_name = json["AppName"].as_str()?.trim().to_string();
-    if display_name.is_empty() || app_name.is_empty() {
-        return None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EpicSkip {
+    /// Не JSON / нет обязательных полей.
+    Broken,
+    /// DLC/дополнение: MainGameAppName указывает на другую игру.
+    Dlc,
+    /// Не приложение (bIsApplication=false): движок, плагин, тулза.
+    NotApplication,
+}
+
+/// Одна игра из манифеста Epic (`*.item`, JSON) с причиной
+/// пропуска. Фильтр намеренно мягкий: раньше игра отсекалась
+/// одним пустым `LaunchExecutable`, хотя запуск всё равно идёт
+/// через URI лаунчера, а exe нужен только для поиска процесса.
+/// DLC отсекаем по явным признакам (MainGameAppName ≠ AppName,
+/// bIsApplication=false), а не по отсутствию exe.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_epic_manifest(text: &str) -> Result<Game, EpicSkip> {
+    // Манифесты Epic иногда пишутся с BOM — serde_json его не ест.
+    let json: serde_json::Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| EpicSkip::Broken)?;
+    let field = |name: &str| json[name].as_str().unwrap_or("").trim().to_string();
+    let app_name = field("AppName");
+    if app_name.is_empty() {
+        return Err(EpicSkip::Broken);
     }
-    // DLC и дополнения не имеют собственного исполняемого файла.
-    let launch_exe = json["LaunchExecutable"].as_str().unwrap_or("").trim();
-    if launch_exe.is_empty() {
-        return None;
+    // DLC и дополнения: основная игра — другая. У самой игры
+    // MainGameAppName либо пуст, либо равен AppName.
+    let main_game = field("MainGameAppName");
+    if !main_game.is_empty() && main_game != app_name {
+        return Err(EpicSkip::Dlc);
     }
-    let install_location = json["InstallLocation"].as_str().unwrap_or("").trim();
-    let catalog_id = json["CatalogItemId"].as_str().unwrap_or(&app_name);
+    if json["bIsApplication"].as_bool() == Some(false) {
+        return Err(EpicSkip::NotApplication);
+    }
+    let mut display_name = field("DisplayName");
+    if display_name.is_empty() {
+        display_name = field("FullAppName");
+    }
+    if display_name.is_empty() {
+        display_name = app_name.clone();
+    }
+    let launch_exe = field("LaunchExecutable");
+    let install_location = field("InstallLocation");
+    let catalog_id_owned = field("CatalogItemId");
+    let catalog_id = if catalog_id_owned.is_empty() {
+        app_name.as_str()
+    } else {
+        catalog_id_owned.as_str()
+    };
     let mut game = Game::imported(Source::Epic, catalog_id, display_name);
     if !install_location.is_empty() {
-        game.install_dir = Some(PathBuf::from(install_location));
-        game.target = Some(
-            PathBuf::from(install_location)
-                .join(launch_exe)
-                .display()
-                .to_string(),
-        );
+        game.install_dir = Some(PathBuf::from(&install_location));
+        if !launch_exe.is_empty() {
+            game.target = Some(
+                PathBuf::from(&install_location)
+                    .join(&launch_exe)
+                    .display()
+                    .to_string(),
+            );
+        }
     }
     game.launch_uri = Some(format!(
         "com.epicgames.launcher://apps/{}?action=launch&silent=true",
         url_encode_segment(&app_name)
     ));
-    game.size_on_disk = json["InstallSize"].as_u64().filter(|&s| s > 0);
+    game.size_on_disk = json["InstallSize"]
+        .as_u64()
+        .or_else(|| json["InstallSize"].as_f64().map(|s| s as u64))
+        .filter(|&s| s > 0);
     // Параметры запуска из манифеста: при запуске через Epic
     // лаунчер применит их сам, PlayDeck показывает их в меню игры
     // и не дублирует. Незавершённая установка честно помечается.
@@ -68,7 +111,13 @@ pub fn game_from_epic_manifest(text: &str) -> Option<Game> {
     if json["bIsIncompleteInstall"].as_bool().unwrap_or(false) {
         game.extra.install_incomplete = true;
     }
-    Some(game)
+    Ok(game)
+}
+
+/// Совместимая обёртка: игра или None.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn game_from_epic_manifest(text: &str) -> Option<Game> {
+    parse_epic_manifest(text).ok()
 }
 
 /// Скан Epic с контрактом частичности (B1): нечитаемый или битый
@@ -79,19 +128,110 @@ pub fn game_from_epic_manifest(text: &str) -> Option<Game> {
 pub fn scan_epic_outcome() -> ScanOutcome {
     #[cfg(windows)]
     {
-        let Some(program_data) = std::env::var_os("ProgramData") else {
-            return ScanOutcome::NotFound;
-        };
-        let manifests = PathBuf::from(program_data)
-            .join("Epic")
-            .join("EpicGamesLauncher")
-            .join("Data")
-            .join("Manifests");
-        scan_epic_dir(&manifests)
+        scan_epic_dirs(&epic_manifest_dirs())
     }
     #[cfg(not(windows))]
     {
         ScanOutcome::NotFound
+    }
+}
+
+/// Все папки манифестов Epic, которые стоит проверить: реестр
+/// (`AppDataPath` — лаунчер мог переехать с ProgramData),
+/// `%ProgramData%` и запасной `C:\ProgramData`, если переменная
+/// окружения в процессе не задана. Раньше проверялась только
+/// одна папка из env, и игра из переехавшего лаунчера молча
+/// не находилась.
+#[cfg(windows)]
+fn epic_manifest_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for branch in [
+        r"SOFTWARE\WOW6432Node\Epic Games\EpicGamesLauncher",
+        r"SOFTWARE\Epic Games\EpicGamesLauncher",
+    ] {
+        if let Ok(key) = hklm.open_subkey(branch) {
+            if let Ok(app_data) = key.get_value::<String, _>("AppDataPath") {
+                let app_data = app_data.trim();
+                if !app_data.is_empty() {
+                    push(PathBuf::from(app_data).join("Manifests"));
+                }
+            }
+        }
+    }
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        push(
+            PathBuf::from(program_data)
+                .join("Epic")
+                .join("EpicGamesLauncher")
+                .join("Data")
+                .join("Manifests"),
+        );
+    }
+    push(PathBuf::from(
+        r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests",
+    ));
+    dirs
+}
+
+/// Скан нескольких папок манифестов с объединением: игра из
+/// любой папки попадает в результат, дубли по id схлопываются
+/// (предпочтение — записи с exe и завершённой установкой).
+/// Ни одной существующей папки — `NotFound`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn scan_epic_dirs(dirs: &[PathBuf]) -> ScanOutcome {
+    let mut games: Vec<Game> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut found_any_dir = false;
+    for dir in dirs {
+        match scan_epic_dir(dir) {
+            ScanOutcome::NotFound => {}
+            ScanOutcome::Complete(found) => {
+                found_any_dir = true;
+                games.extend(found);
+            }
+            ScanOutcome::Partial {
+                games: found,
+                missing: dir_missing,
+            } => {
+                found_any_dir = true;
+                games.extend(found);
+                missing.extend(dir_missing);
+            }
+        }
+    }
+    if !found_any_dir {
+        crate::log::warn(format!(
+            "скан Epic: папки манифестов не найдены (проверено: {})",
+            dirs.iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+        return ScanOutcome::NotFound;
+    }
+    // Дедуп по id, а не по соседству после сортировки по
+    // названию: base-игра и её DLC/дубль из второй папки с тем
+    // же CatalogItemId не должны плодить две карточки, а
+    // запись с exe не должна проиграть записи без него.
+    games.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| b.target.is_some().cmp(&a.target.is_some()))
+            .then_with(|| a.extra.install_incomplete.cmp(&b.extra.install_incomplete))
+    });
+    games.dedup_by(|a, b| a.id == b.id);
+    games.sort_by_key(|a| a.title.to_lowercase());
+    if missing.is_empty() {
+        ScanOutcome::Complete(games)
+    } else {
+        ScanOutcome::Partial { games, missing }
     }
 }
 
@@ -117,23 +257,38 @@ fn scan_epic_dir(manifests: &Path) -> ScanOutcome {
             }
         };
         let path = entry.path();
-        if !path.extension().map(|e| e == "item").unwrap_or(false) {
+        if !path
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("item"))
+            .unwrap_or(false)
+        {
             continue;
         }
         match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                if serde_json::from_str::<serde_json::Value>(&text).is_err() {
-                    missing.push(format!("манифест {} повреждён", path.display()));
-                } else if let Some(game) = game_from_epic_manifest(&text) {
-                    games.push(game);
+            Ok(text) => match parse_epic_manifest(&text) {
+                Ok(game) => games.push(game),
+                Err(EpicSkip::Broken) => {
+                    missing.push(format!("манифест {} повреждён", path.display()))
                 }
-                // Валидный JSON без LaunchExecutable — DLC, пропуск.
-            }
+                Err(skip) => {
+                    // DLC/не-приложение — нормальный пропуск, но
+                    // в лог: «игра не появилась» должно
+                    // объясняться одной строкой playdeck.log.
+                    crate::log::info(format!(
+                        "скан Epic: манифест {} пропущен ({})",
+                        path.display(),
+                        match skip {
+                            EpicSkip::Dlc => "DLC, основная игра другая",
+                            EpicSkip::NotApplication => "не приложение",
+                            EpicSkip::Broken => "повреждён",
+                        }
+                    ));
+                }
+            },
             Err(e) => missing.push(format!("манифест {} не читается: {e}", path.display())),
         }
     }
     games.sort_by_key(|a| a.title.to_lowercase());
-    games.dedup_by(|a, b| a.id == b.id);
     if missing.is_empty() {
         ScanOutcome::Complete(games)
     } else {
@@ -477,13 +632,115 @@ mod tests {
                 .extra
                 .install_incomplete
         );
-        // DLC без LaunchExecutable пропускается.
+        // DLC: основная игра другая (MainGameAppName) — пропуск
+        // с причиной, даже если exe у дополнения есть.
         let dlc = EPIC_MANIFEST.replace(
+            "\"AppName\": \"Fortnite\"",
+            "\"AppName\": \"FortniteDlc\", \"MainGameAppName\": \"Fortnite\"",
+        );
+        assert!(matches!(parse_epic_manifest(&dlc), Err(EpicSkip::Dlc)));
+        // Не приложение (движок/плагин) — пропуск.
+        let tool = EPIC_MANIFEST.replace(
+            "\"DisplayName\": \"Fortnite\"",
+            "\"DisplayName\": \"Fortnite\", \"bIsApplication\": false",
+        );
+        assert!(matches!(
+            parse_epic_manifest(&tool),
+            Err(EpicSkip::NotApplication)
+        ));
+        // Пустой LaunchExecutable у приложения игру НЕ отсекает:
+        // запуск идёт через URI лаунчера (регрессия «игра из
+        // Epic не появилась»).
+        let no_exe = EPIC_MANIFEST.replace(
             "FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe",
             "",
         );
-        assert!(game_from_epic_manifest(&dlc).is_none());
+        let game = game_from_epic_manifest(&no_exe).expect("игра без exe");
+        assert!(game.target.is_none());
+        assert!(game.launch_uri.is_some());
         assert!(game_from_epic_manifest("не json").is_none());
+    }
+
+    #[test]
+    fn parses_hogwarts_legacy_with_dlc_neighbours() {
+        // Форма манифеста Hogwarts Legacy и соседнего DLC.
+        let base = r#"{
+            "FormatVersion": 0,
+            "bIsIncompleteInstall": false,
+            "LaunchExecutable": "Phoenix/Binaries/Win64/HogwartsLegacy.exe",
+            "DisplayName": "Hogwarts Legacy",
+            "InstallLocation": "D:\\Epic Games\\HogwartsLegacy",
+            "InstallSize": 75000000000,
+            "AppName": "HogwartsLegacy",
+            "CatalogItemId": "hogwarts-catalog-id",
+            "CatalogNamespace": "hogwarts-namespace",
+            "MainGameAppName": "HogwartsLegacy",
+            "bIsApplication": true,
+            "bIsExecutable": true
+        }"#;
+        let game = game_from_epic_manifest(base).expect("Hogwarts Legacy");
+        assert_eq!(game.title, "Hogwarts Legacy");
+        assert!(game.target.unwrap().ends_with("HogwartsLegacy.exe"));
+        // DLC рядом: тот же DisplayName, основная игра другая.
+        let dlc = base
+            .replace(
+                "\"AppName\": \"HogwartsLegacy\"",
+                "\"AppName\": \"HogwartsDlc\"",
+            )
+            .replace("hogwarts-catalog-id", "hogwarts-dlc-id");
+        assert!(matches!(parse_epic_manifest(&dlc), Err(EpicSkip::Dlc)));
+        // Незавершённая установка игру не прячет, а помечает.
+        let incomplete = base.replace(
+            "\"bIsIncompleteInstall\": false",
+            "\"bIsIncompleteInstall\": true",
+        );
+        assert!(
+            game_from_epic_manifest(&incomplete)
+                .unwrap()
+                .extra
+                .install_incomplete
+        );
+        // BOM и пустой DisplayName не теряют игру.
+        let bom = format!("\u{feff}{}", base.replace("Hogwarts Legacy", ""));
+        assert_eq!(
+            game_from_epic_manifest(&bom).unwrap().title,
+            "HogwartsLegacy"
+        );
+    }
+
+    #[test]
+    fn epic_scan_merges_dirs_and_dedups_by_id() {
+        let root = std::env::temp_dir().join(format!("playdeck-epic-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        // В первой папке — дубль без exe, во второй — полная
+        // запись и ещё одна игра с расширением .ITEM.
+        let no_exe = EPIC_MANIFEST.replace(
+            "FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe",
+            "",
+        );
+        std::fs::write(dir_a.join("dup.item"), no_exe).unwrap();
+        std::fs::write(dir_b.join("good.item"), EPIC_MANIFEST).unwrap();
+        let other = EPIC_MANIFEST
+            .replace("Fortnite", "OtherGame")
+            .replace("4fe75bbc5a674f4f9b356b5c90567da5", "other-catalog-id");
+        std::fs::write(dir_b.join("other.ITEM"), other).unwrap();
+        match scan_epic_dirs(&[root.join("нет-такой"), dir_a, dir_b]) {
+            ScanOutcome::Complete(games) => {
+                assert_eq!(games.len(), 2);
+                let fortnite = games.iter().find(|g| g.title == "Fortnite").unwrap();
+                assert!(fortnite.target.is_some(), "запись с exe выигрывает дубль");
+            }
+            other => panic!("ожидался Complete, получен {other:?}"),
+        }
+        assert!(matches!(
+            scan_epic_dirs(&[root.join("нет-такой")]),
+            ScanOutcome::NotFound
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -519,11 +776,11 @@ mod tests {
             }
             other => panic!("ожидался Partial, получен {other:?}"),
         }
-        // DLC (валидный JSON без exe) частичности не создаёт.
+        // DLC (MainGameAppName — другая игра) частичности не создаёт.
         std::fs::remove_file(dir.join("broken.item")).unwrap();
         let dlc = EPIC_MANIFEST.replace(
-            "FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe",
-            "",
+            "\"AppName\": \"Fortnite\"",
+            "\"AppName\": \"FortniteDlc\", \"MainGameAppName\": \"Fortnite\"",
         );
         std::fs::write(dir.join("dlc.item"), dlc).unwrap();
         assert!(matches!(scan_epic_dir(&dir), ScanOutcome::Complete(g) if g.len() == 1));
