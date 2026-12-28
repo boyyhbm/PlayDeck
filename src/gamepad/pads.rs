@@ -1,6 +1,7 @@
 //! Опрос геймпадов и вибрация (разрезано из gamepad.rs).
 
 use super::bindings::{button_name, default_binding, ACTIONS};
+use super::calibration::PadCalibration;
 use super::repeater::{stick_direction, DirectionRepeater};
 use super::{Capture, Nav, PadEvent, PadKind, PadPower};
 use crate::model::Settings;
@@ -16,14 +17,33 @@ struct PadState {
     kind: PadKind,
     name: String,
     pressed: HashSet<Button>,
+    /// Сырые значения осей как отдаёт gilrs. Навигация и тестер
+    /// смотрят не сюда, а в откалиброванные (см. calibration.rs):
+    /// при горячем подключении сырое значение может быть
+    /// устаревшим смещением, а не удержанием стика.
     left_stick: (f32, f32),
     right_stick: (f32, f32),
     triggers: (f32, f32),
+    calibration: PadCalibration,
     ff_supported: bool,
     power: Option<PadPower>,
     /// Когда нажата кнопка Confirm (для удержания = меню игры).
     confirm_since: Option<Instant>,
     confirm_fired_context: bool,
+}
+
+impl PadState {
+    fn calibrated_left(&self) -> (f32, f32) {
+        self.calibration.left_stick(self.left_stick)
+    }
+
+    fn calibrated_right(&self) -> (f32, f32) {
+        self.calibration.right_stick(self.right_stick)
+    }
+
+    fn calibrated_triggers(&self) -> (f32, f32) {
+        self.calibration.triggers(self.triggers)
+    }
 }
 
 /// Сколько держать Confirm, чтобы открылось меню игры вместо запуска.
@@ -40,10 +60,19 @@ pub struct Gamepads {
     page_repeater: DirectionRepeater,
     /// Сейчас нажатые кнопки последнего активного (для тестера).
     pub pressed: HashSet<Button>,
-    /// Значения осей последнего активного: стики и триггеры.
+    /// Откалиброванные значения осей последнего активного —
+    /// те же, что видит навигация (тестер показывает их честно).
     pub left_stick: (f32, f32),
     pub right_stick: (f32, f32),
     pub triggers: (f32, f32),
+    /// Сырые значения стиков последнего активного: тестер рисует
+    /// их бледной точкой, чтобы калибровка центра не прятала
+    /// реальный дрейф или устаревшее значение при подключении.
+    pub raw_left_stick: (f32, f32),
+    pub raw_right_stick: (f32, f32),
+    /// Откалиброваны ли стики последнего активного. Пока нет,
+    /// стики навигацию не двигают (ждём возврата в центр).
+    pub sticks_calibrated: bool,
     /// Последняя нажатая кнопка — для переназначения.
     pub last_pressed: Option<Button>,
     pub ff_supported: bool,
@@ -99,6 +128,9 @@ impl Gamepads {
             left_stick: (0.0, 0.0),
             right_stick: (0.0, 0.0),
             triggers: (0.0, 0.0),
+            raw_left_stick: (0.0, 0.0),
+            raw_right_stick: (0.0, 0.0),
+            sticks_calibrated: false,
             last_pressed: None,
             ff_supported: false,
             pads: HashMap::new(),
@@ -241,8 +273,11 @@ impl Gamepads {
             )
         };
         for state in &states {
-            let left = inv(state.left_stick);
-            let right = inv(state.right_stick);
+            // Только откалиброванные значения: некалиброванная
+            // ось (горячее подключение, стик ещё не побывал в
+            // центре) направления не даёт и не автоповторяет.
+            let left = inv(state.calibrated_left());
+            let right = inv(state.calibrated_right());
             if let Some(dir) = stick_direction(left.0, left.1, deadzone)
                 .or_else(|| stick_direction(right.0, right.1, deadzone))
             {
@@ -255,10 +290,11 @@ impl Gamepads {
     /// Удерживаемый триггер быстрой прокрутки любого геймпада.
     fn held_page(&self) -> Option<Nav> {
         for state in self.pads.values() {
-            if state.triggers.1 > TRIGGER_THRESHOLD {
+            let triggers = state.calibrated_triggers();
+            if triggers.1 > TRIGGER_THRESHOLD {
                 return Some(Nav::PageRight);
             }
-            if state.triggers.0 > TRIGGER_THRESHOLD {
+            if triggers.0 > TRIGGER_THRESHOLD {
                 return Some(Nav::PageLeft);
             }
         }
@@ -285,10 +321,19 @@ impl Gamepads {
             return self.poll_events(dt, settings, capture);
         }
         self.last_sync = Some(Instant::now());
-        let mut connected: HashMap<GamepadId, (String, bool)> = HashMap::new();
+        // Сырые оси нужны при создании состояния: начальное
+        // значение gilrs может не прийти событием, а калибровка
+        // должна видеть реальный покой/смещение с первого кадра.
+        type RawAxes = ((f32, f32), (f32, f32), (f32, f32));
+        let mut connected: HashMap<GamepadId, (String, bool, RawAxes)> = HashMap::new();
         for (id, pad) in gilrs.gamepads() {
             if pad.is_connected() {
-                connected.insert(id, (pad.name().to_string(), pad.is_ff_supported()));
+                let axes = (
+                    (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)),
+                    (pad.value(Axis::RightStickX), pad.value(Axis::RightStickY)),
+                    (pad.value(Axis::LeftZ), pad.value(Axis::RightZ)),
+                );
+                connected.insert(id, (pad.name().to_string(), pad.is_ff_supported(), axes));
             }
         }
         self.connected_count = connected.len();
@@ -296,7 +341,7 @@ impl Gamepads {
         // опросом. Первый опрос — базовый набор без событий.
         let now_known: HashMap<GamepadId, (String, PadKind)> = connected
             .iter()
-            .map(|(id, (name, _))| (*id, (name.clone(), Self::kind_of(name))))
+            .map(|(id, (name, _, _))| (*id, (name.clone(), Self::kind_of(name))))
             .collect();
         if self.baseline_done {
             for (id, (name, kind)) in &now_known {
@@ -320,12 +365,32 @@ impl Gamepads {
         }
         self.baseline_done = true;
         self.known = now_known;
+        // Отключение выбрасывает состояние целиком вместе с
+        // калибровкой: переподключение калибруется заново.
         self.pads.retain(|id, _| connected.contains_key(id));
-        for (id, (name, ff)) in &connected {
+        for (id, (name, ff, axes)) in &connected {
+            // Новое состояние или созданное событием Connected до
+            // синхронизации (имя ещё пустое): сырые оси нужно
+            // посеять из gilrs, событий о начальном значении
+            // может не быть.
+            let is_new = self
+                .pads
+                .get(id)
+                .map(|state| state.name.is_empty())
+                .unwrap_or(true);
             let state = self.pads.entry(*id).or_default();
             state.kind = Self::kind_of(name);
             state.name = name.clone();
             state.ff_supported = *ff;
+            if is_new {
+                // Новое подключение (или старт с подключённым):
+                // сырые оси — как отдаёт gilrs, калибровка с нуля.
+                // Устаревшее смещение навигацию не двигает, пока
+                // стик не побывает в центре (calibration.rs).
+                state.left_stick = axes.0;
+                state.right_stick = axes.1;
+                state.triggers = axes.2;
+            }
         }
         // Заряд опрашиваем не каждый кадр (на Windows это COM-вызов
         // WGI / XInput), а раз в две секунды и при смене активного.
@@ -366,6 +431,30 @@ impl Gamepads {
         };
         while let Some(event) = gilrs.next_event() {
             let id = event.id;
+            match event.event {
+                EventType::Connected => {
+                    // Состояние сразу, не дожидаясь синхронизации
+                    // списка (до 500 мс): начальные AxisChanged не
+                    // теряются, калибровка стартует с подключения.
+                    // Имя/вид/сырые оси дозаполнит ближайшая
+                    // синхронизация; тост — тоже она (known).
+                    self.pads.entry(id).or_default();
+                    continue;
+                }
+                EventType::Disconnected => {
+                    // Сразу выбрасываем состояние с калибровкой и
+                    // сбрасываем повторители: «залипшее» направление
+                    // отключённого геймпада не листает дальше.
+                    self.pads.remove(&id);
+                    if self.last_active == Some(id) {
+                        self.last_active = self.pads.keys().next().copied();
+                    }
+                    self.repeater.reset();
+                    self.page_repeater.reset();
+                    continue;
+                }
+                _ => {}
+            }
             if !self.pads.contains_key(&id) {
                 continue;
             }
@@ -420,11 +509,7 @@ impl Gamepads {
                     }
                 }
                 EventType::AxisChanged(axis, value, _) => {
-                    // Значимое движение стика/триггера делает геймпад
-                    // последним активным (подсказки переключатся на него).
-                    if value.abs() > 0.35 {
-                        self.last_active = Some(id);
-                    }
+                    let mut calibrated = 0.0;
                     if let Some(state) = self.pads.get_mut(&id) {
                         match axis {
                             Axis::LeftStickX => state.left_stick.0 = value,
@@ -435,10 +520,35 @@ impl Gamepads {
                             Axis::RightZ => state.triggers.1 = value,
                             _ => {}
                         }
+                        calibrated = match axis {
+                            Axis::LeftStickX => state.calibration.left_x.value(value),
+                            Axis::LeftStickY => state.calibration.left_y.value(value),
+                            Axis::RightStickX => state.calibration.right_x.value(value),
+                            Axis::RightStickY => state.calibration.right_y.value(value),
+                            Axis::LeftZ => state.calibration.left_trigger.value(value),
+                            Axis::RightZ => state.calibration.right_trigger.value(value),
+                            _ => 0.0,
+                        };
+                    }
+                    // Значимое движение делает геймпад последним
+                    // активным (подсказки переключатся на него).
+                    // Считаем по откалиброванному значению:
+                    // устаревшее смещение при подключении активный
+                    // геймпад не перехватывает.
+                    if calibrated.abs() > 0.35 {
+                        self.last_active = Some(id);
                     }
                 }
                 _ => {}
             }
+        }
+
+        // Калибровка осей каждый кадр по сырым значениям, в том
+        // числе в тестере: покой нужно наблюдать, а устаревшее
+        // начальное значение событий не порождает.
+        for state in self.pads.values_mut() {
+            let (left, right, triggers) = (state.left_stick, state.right_stick, state.triggers);
+            state.calibration.tick(left, right, triggers, dt);
         }
 
         // Удержание Confirm -> меню игры (один раз на нажатие).
@@ -461,9 +571,12 @@ impl Gamepads {
                 self.kind = state.kind;
                 self.name = Some(state.name.clone());
                 self.pressed = state.pressed.clone();
-                self.left_stick = state.left_stick;
-                self.right_stick = state.right_stick;
-                self.triggers = state.triggers;
+                self.left_stick = state.calibrated_left();
+                self.right_stick = state.calibrated_right();
+                self.triggers = state.calibrated_triggers();
+                self.raw_left_stick = state.left_stick;
+                self.raw_right_stick = state.right_stick;
+                self.sticks_calibrated = state.calibration.sticks_armed();
                 self.ff_supported = state.ff_supported;
                 self.power = state.power;
             }
@@ -474,6 +587,9 @@ impl Gamepads {
                 self.left_stick = (0.0, 0.0);
                 self.right_stick = (0.0, 0.0);
                 self.triggers = (0.0, 0.0);
+                self.raw_left_stick = (0.0, 0.0);
+                self.raw_right_stick = (0.0, 0.0);
+                self.sticks_calibrated = false;
                 self.ff_supported = false;
                 self.power = None;
                 self.repeater.reset();
