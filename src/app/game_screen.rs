@@ -174,7 +174,7 @@ impl PlayDeck {
         let title = ellipsize(
             &painter,
             &game.title,
-            extrabold(type_scale::HERO_SMALL),
+            display(type_scale::HERO_SMALL),
             self.theme.ink,
             max_w,
         );
@@ -182,7 +182,7 @@ impl PlayDeck {
             Pos2::new(x, y + 34.0),
             Align2::LEFT_CENTER,
             title,
-            extrabold(type_scale::HERO_SMALL),
+            display(type_scale::HERO_SMALL),
             self.theme.ink,
         );
         y += 84.0;
@@ -587,7 +587,7 @@ impl PlayDeck {
                     .unwrap_or(false);
                 (hovered, hovered && input.pointer.primary_clicked())
             });
-            if hovered && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if hovered && self.hover_select() {
                 if let Some(screen_state) = &mut self.game_screen {
                     screen_state.focus = i;
                 }

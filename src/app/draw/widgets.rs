@@ -4,9 +4,44 @@
 use super::super::*;
 use crate::theme::{layout, radius};
 
-/// Радиальное свечение одним мешем с плавным затуханием альфы и
-/// дрожанием по вершинам: концентрические круги давали видимые
-/// кольца бэндинга на тёмном фоне.
+/// Запечённый спрайт радиального свечения 256×256: альфа —
+/// плавное затухание (1-f)^1.8 плюс попиксельный дизер ±2
+/// против кольцевого бэндинга на тёмном фоне. Кэшируется в
+/// egui-контексте, как шумовой тайл фона.
+fn glow_texture(painter: &egui::Painter) -> TextureHandle {
+    let ctx = painter.ctx().clone();
+    let id = egui::Id::new("playdeck-radial-glow");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return tex;
+    }
+    const SIZE: usize = 256;
+    let mut rgba = Vec::with_capacity(SIZE * SIZE * 4);
+    let mut state: u32 = 0x9e37_79b9;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = (x as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+            let dy = (y as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+            let f = (dx * dx + dy * dy).sqrt().min(1.0);
+            // xorshift32: детерминированный дизер без зависимостей.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let jitter = (state % 5) as i16 - 2;
+            let a = ((1.0 - f).powf(1.8) * 255.0) as i16 + jitter;
+            rgba.extend_from_slice(&[255, 255, 255, a.clamp(0, 255) as u8]);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([SIZE, SIZE], &rgba);
+    let tex = ctx.load_texture("playdeck-radial-glow", image, TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
+/// Радиальное свечение запечённым спрайтом: восьмиугольный фан
+/// из 9 вершин вместо меша 10×44 с тригонометрией на вершину
+/// каждый кадр (3–5 вызовов на экран). Срезанные углы квадрата
+/// лежат там, где альфа спрайта уже ~0, поэтому силуэт тот же,
+/// а fill-rate ниже, чем у полного квада.
 pub(in crate::app) fn radial_glow(
     painter: &egui::Painter,
     center: Pos2,
@@ -14,53 +49,30 @@ pub(in crate::app) fn radial_glow(
     color: Color32,
     peak: u8,
 ) {
-    const RINGS: usize = 10;
-    const SEGMENTS: usize = 44;
-    let mut mesh = egui::epaint::Mesh::default();
+    if peak == 0 || radius <= 0.0 {
+        return;
+    }
+    let tex = glow_texture(painter);
+    let tint = alpha(color, peak);
+    let mut mesh = egui::epaint::Mesh::with_texture(tex.id());
     mesh.vertices.push(egui::epaint::Vertex {
         pos: center,
-        uv: Pos2::ZERO,
-        color: alpha(color, peak),
+        uv: Pos2::new(0.5, 0.5),
+        color: tint,
     });
-    for ring in 1..=RINGS {
-        let f = ring as f32 / RINGS as f32;
-        let a = (peak as f32 * (1.0 - f).powf(1.8)) as u8;
-        for seg in 0..SEGMENTS {
-            let ang = seg as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-            // Лёгкое дрожание альфы ломает кольцевой бэндинг, но
-            // гладкое по углу: резкий хэш давал видимые «лучи».
-            let jitter = if ring < RINGS {
-                ((seg as f32 / SEGMENTS as f32 * std::f32::consts::TAU * 3.0 + ring as f32 * 1.7)
-                    .sin()
-                    * 1.5) as i16
-            } else {
-                0
-            };
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: center + Vec2::new(ang.cos(), ang.sin()) * radius * f,
-                uv: Pos2::ZERO,
-                color: alpha(color, (a as i16 + jitter).clamp(0, 255) as u8),
-            });
-        }
+    const SEGMENTS: usize = 8;
+    for seg in 0..SEGMENTS {
+        let ang = seg as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+        let dir = Vec2::new(ang.cos(), ang.sin());
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: center + dir * radius,
+            uv: Pos2::new(0.5 + dir.x * 0.5, 0.5 + dir.y * 0.5),
+            color: tint,
+        });
     }
     for seg in 0..SEGMENTS as u32 {
         let next = (seg + 1) % SEGMENTS as u32;
         mesh.indices.extend_from_slice(&[0, 1 + seg, 1 + next]);
-    }
-    for ring in 0..(RINGS - 1) as u32 {
-        let inner = 1 + ring * SEGMENTS as u32;
-        let outer = inner + SEGMENTS as u32;
-        for seg in 0..SEGMENTS as u32 {
-            let next = (seg + 1) % SEGMENTS as u32;
-            mesh.indices.extend_from_slice(&[
-                inner + seg,
-                outer + seg,
-                outer + next,
-                inner + seg,
-                outer + next,
-                inner + next,
-            ]);
-        }
     }
     painter.add(Shape::mesh(mesh));
 }
@@ -110,7 +122,10 @@ pub(super) fn library_layout(rect: Rect) -> LibraryLayout {
     // Hero занимает верхние ~37.5% высоты; ряды делят остаток
     // ровно на два полных блока, карточка не выше премиального
     // максимума — лишнее место уходит в воздух над рядами.
-    let title_h = 34.0;
+    // Заголовок ряда + резерв под подъём выбранной карточки и её
+    // кольцо фокуса: при 34 карточка с кольцом заезжала на низ
+    // заголовка («Все игры» частично перекрывалась карточкой).
+    let title_h = 46.0;
     // gap — горизонтальный между карточками; вертикальный зазор
     // блока меньше, чтобы карточка была крупнее.
     let gap = 20.0;
@@ -210,8 +225,46 @@ pub(super) fn focus_ring_strength(
     );
 }
 
-/// Мягкая тень панели/карточки: три слоя со сдвигом вниз вместо
-/// одного жёсткого прямоугольника. На светлой теме тень
+/// Запечённый спрайт мягкой тени 128×128: альфа — затухание от
+/// SDF скруглённого прямоугольника (внутри — плато, снаружи —
+/// smoothstep к нулю на поле спрайта). Кэшируется в контексте.
+fn shadow_texture(painter: &egui::Painter) -> TextureHandle {
+    let ctx = painter.ctx().clone();
+    let id = egui::Id::new("playdeck-soft-shadow");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return tex;
+    }
+    const SIZE: usize = 128;
+    // Поле размытия и радиус углов в долях спрайта: силуэт тени
+    // занимает центральную часть, края растворяются.
+    const MARGIN: f32 = 0.18;
+    const CORNER: f32 = 0.14;
+    let mut rgba = Vec::with_capacity(SIZE * SIZE * 4);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = (x as f32 + 0.5) / SIZE as f32;
+            let py = (y as f32 + 0.5) / SIZE as f32;
+            // SDF скруглённого прямоугольника [MARGIN, 1-MARGIN]^2.
+            let qx = (px - 0.5).abs() - (0.5 - MARGIN - CORNER);
+            let qy = (py - 0.5).abs() - (0.5 - MARGIN - CORNER);
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let sdf = outside + qx.max(qy).min(0.0) - CORNER;
+            // 1 внутри силуэта, 0 на расстоянии MARGIN снаружи.
+            let a = smoothstep((1.0 - (sdf / MARGIN).clamp(0.0, 1.0)).clamp(0.0, 1.0));
+            rgba.extend_from_slice(&[255, 255, 255, (a * 255.0) as u8]);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([SIZE, SIZE], &rgba);
+    let tex = ctx.load_texture("playdeck-soft-shadow", image, TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
+/// Мягкая тень панели/карточки одним запечённым спрайтом вместо
+/// трёх слоёв rounded-rect на каждый элемент (карточки, пилюли,
+/// панели — десятки форм тесселяции на кадр). Спрайт растягивается
+/// на rect с полем размытия и сдвигом вниз; углы при растяжении
+/// эллиптичны, но размытие это скрывает. На светлой теме тень
 /// холодная и прозрачнее (см. Theme::shadow).
 pub(in crate::app) fn soft_shadow(
     painter: &egui::Painter,
@@ -221,13 +274,49 @@ pub(in crate::app) fn soft_shadow(
     strength: f32,
 ) {
     let base = theme.shadow.a() as f32 * strength.clamp(0.0, 1.5);
-    for (dy, expand, part) in [(16.0, 6.0, 0.32), (9.0, 3.0, 0.42), (4.0, 0.0, 0.55)] {
-        painter.rect_filled(
-            rect.expand(expand).translate(Vec2::new(0.0, dy)),
-            radius::corner(radius + expand),
-            alpha(theme.shadow, (base * part) as u8),
-        );
+    if base < 1.0 {
+        return;
     }
+    let _ = radius;
+    let tex = shadow_texture(painter);
+    // 9-slice: поле размытия фиксированное в пикселях, а не в
+    // долях rect — иначе широкая пилюля получила бы ореол на
+    // пол-экрана вбок. Силуэт спрайта совпадает с rect, сдвиг
+    // тени вниз — 8 px.
+    const MARGIN_PX: f32 = 18.0;
+    let rect = rect.translate(Vec2::new(0.0, 8.0));
+    let xs = [
+        rect.left() - MARGIN_PX,
+        rect.left(),
+        rect.right(),
+        rect.right() + MARGIN_PX,
+    ];
+    let ys = [
+        rect.top() - MARGIN_PX,
+        rect.top(),
+        rect.bottom(),
+        rect.bottom() + MARGIN_PX,
+    ];
+    let uvs = [0.0, 0.18, 0.82, 1.0];
+    let tint = alpha(theme.shadow, (base * 0.92) as u8);
+    let mut mesh = egui::epaint::Mesh::with_texture(tex.id());
+    for (j, &y) in ys.iter().enumerate() {
+        for (i, &x) in xs.iter().enumerate() {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(x, y),
+                uv: Pos2::new(uvs[i], uvs[j]),
+                color: tint,
+            });
+        }
+    }
+    for j in 0..3u32 {
+        for i in 0..3u32 {
+            let a = j * 4 + i;
+            mesh.indices
+                .extend_from_slice(&[a, a + 1, a + 5, a, a + 5, a + 4]);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 /// Детерминированный хэш названия (FNV-1a + финализатор):
@@ -252,6 +341,34 @@ pub(in crate::app) fn title_hash(title: &str) -> u32 {
 /// «Counter-Strike 2» → CS). Одна буква выглядит бедно, полная
 /// монограмма — как логотип.
 pub(in crate::app) fn cover_monogram(title: &str) -> String {
+    // Монограмма считается каждый кадр на каждой заглушке
+    // (split + to_lowercase по словам): кэш по хэшу названия
+    // с верификацией текста, ограниченный сбросом целиком.
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<u32, (String, String)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let hash = title_hash(title);
+    if let Some(hit) = CACHE.with(|c| {
+        c.borrow()
+            .get(&hash)
+            .filter(|(text, _)| text == title)
+            .map(|(_, mono)| mono.clone())
+    }) {
+        return hit;
+    }
+    let mono = cover_monogram_uncached(title);
+    CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(hash, (title.to_string(), mono.clone()));
+    });
+    mono
+}
+
+fn cover_monogram_uncached(title: &str) -> String {
     const SKIP: [&str; 6] = ["the", "a", "an", "of", "and", "игра"];
     let words: Vec<&str> = title
         .split(|c: char| !c.is_alphanumeric())
@@ -370,8 +487,8 @@ pub(in crate::app) fn draw_cover_image_masked(
     // Растворение: слева — 55% ширины зоны, снизу — 60% высоты.
     // Арт читается акцентом справа сверху и полностью исчезает
     // к hero-тексту слева и к рядам снизу.
-    const COLS: usize = 28;
-    const ROWS: usize = 18;
+    const COLS: usize = 20;
+    const ROWS: usize = 12;
     let mut mesh = egui::epaint::Mesh::with_texture(tex.id());
     for j in 0..=ROWS {
         let fy = j as f32 / ROWS as f32;
@@ -418,8 +535,8 @@ pub(in crate::app) fn gradient_rect(painter: &egui::Painter, rect: Rect, corners
         return;
     }
     // Мелкие прямоугольники не нуждаются в плотной сетке.
-    let cols = ((rect.width() / 72.0) as usize).clamp(2, 28);
-    let rows = ((rect.height() / 56.0) as usize).clamp(2, 18);
+    let cols = ((rect.width() / 96.0) as usize).clamp(2, 18);
+    let rows = ((rect.height() / 80.0) as usize).clamp(2, 12);
     let lerp = |a: Color32, b: Color32, t: f32| {
         let c = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
         Color32::from_rgba_unmultiplied(
@@ -643,6 +760,56 @@ pub(in crate::app) fn badge_width(kind: PadKind, keyboard_label: &str, radius: f
 /// Ужать текст многоточием под ширину (ellipsis вместо обрезки
 /// клипом): бинарный поиск по числу символов.
 pub(in crate::app) fn ellipsize(
+    painter: &egui::Painter,
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+    max_w: f32,
+) -> String {
+    // Кэш результата по (хэш текста, шрифт, ширина): без него
+    // каждый кадр — бинарный поиск с layout_no_wrap и аллокацией
+    // строки-кандидата на шаг, на каждой карточке/строке списка.
+    // Ширина округляется вниз до целого пикселя: результат не
+    // вылезает за исходную ширину, а ключ стабилен при анимации
+    // масштаба карточки. Цвет в ключ не входит — на ширину не
+    // влияет. Кэш ограничен сбросом целиком.
+    type EllipsizeCache = std::collections::HashMap<(u32, u32, u32, i32), (String, String)>;
+    thread_local! {
+        static CACHE: std::cell::RefCell<EllipsizeCache> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let max_w = max_w.floor().max(0.0);
+    let family = match &font_id.family {
+        egui::FontFamily::Proportional => 0u32,
+        egui::FontFamily::Monospace => 1,
+        egui::FontFamily::Name(name) => title_hash(name) | 2,
+    };
+    let key = (
+        title_hash(text),
+        font_id.size.to_bits(),
+        family,
+        max_w as i32,
+    );
+    if let Some(hit) = CACHE.with(|c| {
+        c.borrow()
+            .get(&key)
+            .filter(|(cached_text, _)| cached_text == text)
+            .map(|(_, result)| result.clone())
+    }) {
+        return hit;
+    }
+    let result = ellipsize_uncached(painter, text, font_id, color, max_w);
+    CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, (text.to_string(), result.clone()));
+    });
+    result
+}
+
+fn ellipsize_uncached(
     painter: &egui::Painter,
     text: &str,
     font_id: FontId,

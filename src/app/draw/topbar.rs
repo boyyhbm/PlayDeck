@@ -49,13 +49,13 @@ impl PlayDeck {
             Pos2::new(wordmark_x, y),
             Align2::LEFT_CENTER,
             "P L A Y D E C K",
-            extrabold(type_scale::SUBHEADING),
+            display(type_scale::SUBHEADING),
             self.theme.ink,
         );
         let wordmark_w = painter
             .layout_no_wrap(
                 "P L A Y D E C K".to_string(),
-                extrabold(type_scale::SUBHEADING),
+                display(type_scale::SUBHEADING),
                 self.theme.ink,
             )
             .size()
@@ -157,7 +157,7 @@ impl PlayDeck {
                     self.theme.surface,
                     if focused {
                         225
-                    } else if resp.hovered() {
+                    } else if resp.hovered() && self.hover_highlight() {
                         195
                     } else {
                         150
@@ -231,7 +231,7 @@ impl PlayDeck {
                     );
                 }
             }
-            if resp.hovered() && self.mouse_moved && self.last_input_kind == InputKind::Mouse {
+            if resp.hovered() && self.hover_select() {
                 self.focus_zone = FocusZone::TopBar;
                 self.top_focus = idx;
             }
