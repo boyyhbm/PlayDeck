@@ -93,7 +93,11 @@ fn install_panic_hook() {
 fn main() -> eframe::Result<()> {
     let _ = PROCESS_START.set(Instant::now());
     log::init(&model::Library::config_dir());
-    log::info(format!("PlayDeck {} запущен", env!("CARGO_PKG_VERSION")));
+    log::info(format!(
+        "PlayDeck {} запущен (git {})",
+        updates::current_build().display(true),
+        updates::current_build().git_sha
+    ));
     install_panic_hook();
     // Один экземпляр: второй запуск передаёт фокус существующему
     // окну и завершается, не открывая второе.
@@ -110,7 +114,7 @@ fn main() -> eframe::Result<()> {
     // подтверждаем успех (процесс дожил и работает).
     if let Ok(exe) = std::env::current_exe() {
         let config_dir = model::Library::config_dir();
-        match self_update::check_pending_update(&config_dir, &exe, env!("CARGO_PKG_VERSION")) {
+        match self_update::check_pending_update(&config_dir, &exe, &updates::current_build().id()) {
             self_update::StartupUpdateAction::RolledBack(restored) => {
                 log::error("самообновление: запускаем восстановленную предыдущую версию");
                 let _ = std::process::Command::new(&restored).spawn();
@@ -189,24 +193,31 @@ fn main() -> eframe::Result<()> {
     result
 }
 
-/// Onest (SIL OFL 1.1, см. assets/fonts/OFL.txt) — шрифт, спроектированный
-/// под кириллицу: весь русский интерфейс на нём. Три начертания:
-/// обычное (Proportional), полужирное и экстражирное для заголовков.
-/// Встроенные шрифты egui остаются запасными для символов ▶ ✕ ○ □ △.
+/// Пара шрифтов уровня консольного UI (оба SIL OFL 1.1, см.
+/// assets/fonts/InterTight-OFL.txt и assets/fonts/Unbounded-OFL.txt):
+/// Inter Tight — нейтральный интерфейсный шрифт с полной кириллицей
+/// (обычное начертание Proportional, полужирное и экстражирное для
+/// заголовков), Unbounded Bold — дисплейный только для hero-заголовка,
+/// названия на экране игры и логотипа PLAYDECK. Встроенные шрифты
+/// egui остаются запасными для символов ▶ ✕ ○ □ △.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     for (name, bytes) in [
         (
-            "Onest",
-            include_bytes!(concat!(env!("OUT_DIR"), "/Onest-Regular.ttf")).as_slice(),
+            "InterTight",
+            include_bytes!(concat!(env!("OUT_DIR"), "/InterTight-Regular.ttf")).as_slice(),
         ),
         (
-            "Onest-SemiBold",
-            include_bytes!(concat!(env!("OUT_DIR"), "/Onest-SemiBold.ttf")).as_slice(),
+            "InterTight-SemiBold",
+            include_bytes!(concat!(env!("OUT_DIR"), "/InterTight-SemiBold.ttf")).as_slice(),
         ),
         (
-            "Onest-ExtraBold",
-            include_bytes!(concat!(env!("OUT_DIR"), "/Onest-ExtraBold.ttf")).as_slice(),
+            "InterTight-ExtraBold",
+            include_bytes!(concat!(env!("OUT_DIR"), "/InterTight-ExtraBold.ttf")).as_slice(),
+        ),
+        (
+            "Unbounded-Bold",
+            include_bytes!(concat!(env!("OUT_DIR"), "/Unbounded-Bold.ttf")).as_slice(),
         ),
     ] {
         fonts
@@ -218,13 +229,13 @@ fn install_fonts(ctx: &egui::Context) {
             .families
             .entry(family)
             .or_default()
-            .insert(0, "Onest".to_owned());
+            .insert(0, "InterTight".to_owned());
     }
     fonts.families.insert(
         egui::FontFamily::Name("semibold".into()),
         vec![
-            "Onest-SemiBold".to_owned(),
-            "Onest".to_owned(),
+            "InterTight-SemiBold".to_owned(),
+            "InterTight".to_owned(),
             "Ubuntu-Light".to_owned(),
             "NotoEmoji-Regular".to_owned(),
             "emoji-icon-font".to_owned(),
@@ -233,8 +244,18 @@ fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(
         egui::FontFamily::Name("extrabold".into()),
         vec![
-            "Onest-ExtraBold".to_owned(),
-            "Onest-SemiBold".to_owned(),
+            "InterTight-ExtraBold".to_owned(),
+            "InterTight-SemiBold".to_owned(),
+            "Ubuntu-Light".to_owned(),
+            "NotoEmoji-Regular".to_owned(),
+            "emoji-icon-font".to_owned(),
+        ],
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("display".into()),
+        vec![
+            "Unbounded-Bold".to_owned(),
+            "InterTight-ExtraBold".to_owned(),
             "Ubuntu-Light".to_owned(),
             "NotoEmoji-Regular".to_owned(),
             "emoji-icon-font".to_owned(),

@@ -29,16 +29,33 @@ pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-/// Нужно ли обновлять установленную копию до версии текущего exe.
+/// Нужно ли обновлять установленную копию до текущего exe.
+/// Идентификаторы — как теги релизов: `v<номер сборки>` у CI-exe,
+/// семвер у локальной сборки (см. updates::BuildInfo::id).
 /// Неизвестная установленная версия (нет version.txt) считается старой.
 #[cfg_attr(not(windows), allow(dead_code))] // на Windows + в тестах
 pub fn should_update(current: &str, installed: Option<&str>) -> bool {
-    let Some(current) = parse_version(current) else {
-        return false;
-    };
-    match installed.and_then(parse_version) {
-        None => true,
-        Some(installed) => current > installed,
+    use crate::updates::parse_build_tag;
+    match (
+        parse_build_tag(current),
+        installed.and_then(parse_build_tag),
+    ) {
+        // Обе сборки CI: сравниваем номера, а не семвер (он у
+        // соседних сборок одинаковый).
+        (Some(current), Some(installed)) => current > installed,
+        // CI-сборка поверх дорелизной установленной копии.
+        (Some(_), None) => true,
+        // Локальная сборка без номера не перезаписывает CI-установку.
+        (None, Some(_)) => false,
+        (None, None) => {
+            let Some(current) = parse_version(current) else {
+                return false;
+            };
+            match installed.and_then(parse_version) {
+                None => true,
+                Some(installed) => current > installed,
+            }
+        }
     }
 }
 
@@ -119,7 +136,10 @@ mod windows {
     }
 
     pub fn maybe_self_install() -> Option<String> {
-        let current = env!("CARGO_PKG_VERSION");
+        // version.txt хранит идентификатор сборки (v<номер> у
+        // CI-exe), иначе соседние сборки с одним семвером не
+        // обновляли бы установленную копию.
+        let current = crate::updates::current_build().id();
         let dir = install_dir().ok()?;
         let target = dir.join("playdeck.exe");
         let exe = std::env::current_exe().ok()?;
@@ -129,8 +149,8 @@ mod windows {
             // Запущены из установленной копии: подчистить хвост
             // прошлого обновления и зафиксировать версию.
             let _ = std::fs::remove_file(dir.join("playdeck.old.exe"));
-            if installed_version(&dir).as_deref() != Some(current) {
-                let _ = std::fs::write(dir.join("version.txt"), current);
+            if installed_version(&dir).as_deref() != Some(current.as_str()) {
+                let _ = std::fs::write(dir.join("version.txt"), &current);
             }
             if !marker.exists() {
                 // Ярлыки могли удалить вручную — пересоздать один раз.
@@ -148,7 +168,7 @@ mod windows {
         let installed = installed_version(&dir);
         let first_install = !target.exists();
         if !first_install
-            && !should_update(current, installed.as_deref())
+            && !should_update(&current, installed.as_deref())
             && !is_newer_build(&exe, &target)
         {
             // Установленная копия та же или новее: ничего не трогаем,
@@ -196,18 +216,21 @@ mod windows {
         let target = dir.join("playdeck.exe");
 
         if exe != target {
-            let current = env!("CARGO_PKG_VERSION");
+            let current = crate::updates::current_build().id();
             let installed = installed_version(&dir);
             if force
                 || !target.exists()
-                || should_update(current, installed.as_deref())
+                || should_update(&current, installed.as_deref())
                 || is_newer_build(&exe, &target)
             {
                 copy_over(&exe, &target)?;
-                let _ = std::fs::write(dir.join("version.txt"), current);
+                let _ = std::fs::write(dir.join("version.txt"), &current);
             }
         } else {
-            let _ = std::fs::write(dir.join("version.txt"), env!("CARGO_PKG_VERSION"));
+            let _ = std::fs::write(
+                dir.join("version.txt"),
+                crate::updates::current_build().id(),
+            );
         }
         let target = if target.exists() { target } else { exe };
         create_shortcuts(&target, &dir)
@@ -292,6 +315,14 @@ mod tests {
         assert!(!should_update("0.2.0", Some("0.2.0")));
         // Нет version.txt (установка от v0.2) — обновляемся.
         assert!(should_update("0.2.0", None));
+        // Сборки CI с одним семвером: решает номер сборки.
+        assert!(should_update("v124", Some("v123")));
+        assert!(!should_update("v123", Some("v123")));
+        assert!(!should_update("v122", Some("v123")));
+        // CI-сборка поверх дорелизной копии — да, локальная
+        // сборка без номера поверх CI-установки — нет.
+        assert!(should_update("v124", Some("0.6.2")));
+        assert!(!should_update("0.6.2", Some("v123")));
     }
 }
 
