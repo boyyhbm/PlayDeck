@@ -201,7 +201,7 @@ impl eframe::App for PlayDeck {
         let _ = self.lib.save_sync();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let perf_frame_start = Instant::now();
         let perf_interval_ms = self.perf.frame_start(perf_frame_start);
         self.screen_rect = ctx.screen_rect();
@@ -323,20 +323,39 @@ impl eframe::App for PlayDeck {
         // курсором, и при старте он был виден по центру экрана.
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let focused = ctx.input(|i| i.focused);
-        ctx.request_repaint_after(self.repaint_interval(focused));
-
-        // Мышь: ховер выбирает карточку, только если мышь реально
-        // двигалась — иначе лента, прокручиваясь под неподвижным
-        // курсором у края, листала бы всю библиотеку сама.
-        let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
-        self.mouse_moved = match (pointer_pos, self.last_mouse_pos) {
-            (Some(pos), Some(prev)) => pos.distance(prev) > 2.0,
-            _ => false,
-        };
-        if pointer_pos.is_some() {
-            self.last_mouse_pos = pointer_pos;
+        // Детект отсутствия vsync-пейсинга: кадры быстрее 2.6 мс
+        // подряд не даёт ни один реальный дисплей из целевых
+        // (240 Гц = 4.2 мс) — значит, swap не ждёт развёртку и
+        // request_repaint() превратился бы в busy-loop. Включаем
+        // пол 3 мс (~333 fps максимум) на сессию и честно пишем
+        // в лог: на таком драйвере темп задаёт таймер, не vsync.
+        if perf_interval_ms > 0.0 && perf_interval_ms < 2.6 {
+            self.fast_frames += 1;
+            if self.fast_frames >= 12 && !self.repaint_floor {
+                self.repaint_floor = true;
+                crate::log::warn(
+                    "vsync не пейсит кадры (интервалы <2.6 мс): активный repaint ограничен полом 3 мс",
+                );
+            }
+        } else {
+            self.fast_frames = 0;
         }
-        if self.mouse_moved {
+        match self.repaint_interval(focused) {
+            None if self.repaint_floor => {
+                ctx.request_repaint_after(Duration::from_millis(3));
+            }
+            None => ctx.request_repaint(),
+            Some(interval) => ctx.request_repaint_after(interval),
+        }
+
+        // Мышь: ховер выбирает элемент, только если мышь реально
+        // двигалась — иначе лента, прокручиваясь под неподвижным
+        // курсором, листала бы библиотеку сама. Детект —
+        // накоплением от опорной позиции (hover.rs): покадровый
+        // порог убивал ховер при медленном движении мыши.
+        let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
+        let mouse_moved = self.mouse_tracker.update(pointer_pos);
+        if mouse_moved {
             self.mouse_seen = true;
             self.last_mouse_move = Instant::now();
             self.last_input_kind = InputKind::Mouse;
@@ -345,8 +364,10 @@ impl eframe::App for PlayDeck {
             self.mouse_seen = true;
             self.last_input_kind = InputKind::Mouse;
             self.last_mouse_move = Instant::now();
+            // Клик выбрал элемент под курсором — опора здесь.
+            self.mouse_tracker.anchor_to(pointer_pos);
         }
-        if self.mouse_moved || ctx.input(|i| i.pointer.any_click()) {
+        if mouse_moved || ctx.input(|i| i.pointer.any_click()) {
             self.last_input = Instant::now();
         }
 
@@ -448,6 +469,7 @@ impl eframe::App for PlayDeck {
                             game_id,
                             full,
                             frames: data.frames.into(),
+                            half: None,
                             loaded_frames: Vec::new(),
                             loaded_blurred: Vec::new(),
                             brightness: Vec::new(),
@@ -476,10 +498,13 @@ impl eframe::App for PlayDeck {
         // Раньше бюджет был в штуках и кадр фона 1080p считался
         // за 2 — до 16 МБ glTexImage2D за кадр.
         {
-            // ~6 МБ RGBA за кадр: один кадр фона 720p (3.7 МБ) или
-            // несколько обложек. Первый элемент грузится всегда,
-            // иначе очередь встанет навсегда.
-            const TEXTURE_BUDGET_BYTES: usize = 6 * 1024 * 1024;
+            // ~3 МБ RGBA за кадр: кадр фона 720p (3.7 МБ) грузится
+            // один и всегда (иначе очередь встанет), обложек —
+            // несколько. На 144/240 Гц пропускная способность
+            // очереди всё равно выше, а спайк одного кадра ниже:
+            // раньше фон+blur+обложки одним кадром давали десятки
+            // мс на слабом GPU/драйвере.
+            const TEXTURE_BUDGET_BYTES: usize = 3 * 1024 * 1024;
             let mut spent = 0usize;
             while spent < TEXTURE_BUDGET_BYTES {
                 let Some(mut pending) = self.texture_queue.pop_front() else {
@@ -501,28 +526,35 @@ impl eframe::App for PlayDeck {
                     PendingTexture::Backdrop {
                         game_id,
                         frames,
+                        half,
                         loaded_frames,
                         loaded_blurred,
                         brightness,
                         ..
                     } => {
-                        if let Some(frame) = frames.pop_front() {
-                            spent += frame.image.size[0] * frame.image.size[1] * 4
-                                + frame.blurred.size[0] * frame.blurred.size[1] * 4;
+                        // Изображение и blur одного кадра — разными
+                        // кадрами: суммарная загрузка та же, спайк
+                        // одного кадра вдвое ниже.
+                        if let Some((blurred, bright)) = half.take() {
+                            spent += blurred.size[0] * blurred.size[1] * 4;
+                            let index = loaded_blurred.len();
+                            loaded_blurred.push(ctx.load_texture(
+                                format!("bg-blur:{game_id}:{index}"),
+                                blurred,
+                                TextureOptions::LINEAR,
+                            ));
+                            brightness.push(bright);
+                        } else if let Some(frame) = frames.pop_front() {
+                            spent += frame.image.size[0] * frame.image.size[1] * 4;
                             let index = loaded_frames.len();
                             loaded_frames.push(ctx.load_texture(
                                 format!("bg:{game_id}:{index}"),
                                 frame.image,
                                 TextureOptions::LINEAR,
                             ));
-                            loaded_blurred.push(ctx.load_texture(
-                                format!("bg-blur:{game_id}:{index}"),
-                                frame.blurred,
-                                TextureOptions::LINEAR,
-                            ));
-                            brightness.push(frame.brightness);
+                            *half = Some((frame.blurred, frame.brightness));
                         }
-                        if !frames.is_empty() {
+                        if !frames.is_empty() || half.is_some() {
                             self.texture_queue.push_front(pending);
                             continue;
                         }
@@ -626,10 +658,11 @@ impl eframe::App for PlayDeck {
                 None => self.apply_scan_failure(manual),
             }
         }
-        for (info, manual) in self.updates.poll() {
-            match info {
-                Some(info) => {
+        for (result, manual) in self.updates.poll() {
+            match result {
+                Ok(info) => {
                     self.offline = false;
+                    let current = crate::updates::current_build().display(self.lang() == Lang::Ru);
                     if info.is_newer {
                         let title = self.tf("notif_update", &[("v", &info.latest)]);
                         crate::product::push_notification(
@@ -642,20 +675,20 @@ impl eframe::App for PlayDeck {
                         let _ = self.lib.save();
                         self.toast(self.tf(
                             "toast_update_available",
-                            &[
-                                ("latest", &info.latest),
-                                ("current", env!("CARGO_PKG_VERSION")),
-                            ],
+                            &[("latest", &info.latest), ("current", &current)],
                         ));
                     } else if manual {
-                        self.toast(self.tf("toast_latest", &[("v", env!("CARGO_PKG_VERSION"))]));
+                        // Релиз есть, но не новее нашей сборки —
+                        // честное «обновлений нет», не ошибка.
+                        self.toast(self.tf("toast_latest", &[("v", &current)]));
                     }
                 }
-                None => {
-                    self.offline = true;
+                Err(error) => {
+                    // 404/rate limit — GitHub достижим, офлайна нет.
+                    self.offline = error.is_offline();
+                    crate::log::warn(error.log_detail());
                     if manual {
-                        crate::log::warn("проверка обновлений не удалась (сеть/GitHub)");
-                        self.toast_error(self.t("toast_update_failed"));
+                        self.toast_error(self.t(error.i18n_key()));
                         self.feedback_error();
                     }
                 }
@@ -788,7 +821,9 @@ impl eframe::App for PlayDeck {
 
         let perf_pre_end = Instant::now();
         // --- Ввод: геймпад
-        let capture = if self.show_settings && self.settings_mode != SettingsMode::List {
+        let capture = if self.show_settings
+            && !matches!(self.settings_mode, SettingsMode::List | SettingsMode::Rows)
+        {
             Capture::SettingsMode
         } else {
             Capture::Normal
@@ -812,6 +847,9 @@ impl eframe::App for PlayDeck {
             self.last_pad_nav = Instant::now();
             self.last_input = Instant::now();
             self.last_input_kind = InputKind::Pad;
+            // Геймпад забрал фокус: мышь должна снова пройти
+            // порог от текущего курсора, чтобы его вернуть.
+            self.mouse_tracker.reanchor(pointer_pos);
         }
         // --- Confirm по нажатию, Y — детали, RB — избранное.
         // Backend эмитит Confirm при отпускании, а удержание
@@ -840,6 +878,7 @@ impl eframe::App for PlayDeck {
                 self.last_pad_nav = Instant::now();
                 self.last_input = Instant::now();
                 self.last_input_kind = InputKind::Pad;
+                self.mouse_tracker.reanchor(pointer_pos);
             }
             let hold_mode = self.lib.settings().hold_mode.clone();
             let mut transformed = Vec::with_capacity(navs.len() + 1);
@@ -964,7 +1003,9 @@ impl eframe::App for PlayDeck {
                     if dir == Nav::Left || dir == Nav::Right {
                         self.adjust_deadzone(dir);
                     }
-                } else if !(self.show_settings && self.settings_mode != SettingsMode::List) {
+                } else if !(self.show_settings
+                    && !matches!(self.settings_mode, SettingsMode::List | SettingsMode::Rows))
+                {
                     key_navs.push(dir);
                 }
             }
@@ -976,6 +1017,7 @@ impl eframe::App for PlayDeck {
         if !pressed.is_empty() {
             self.last_input = Instant::now();
             self.last_input_kind = InputKind::Keyboard;
+            self.mouse_tracker.reanchor(pointer_pos);
         }
         // Tab листает разделы настроек с клавиатуры.
         if self.show_settings
@@ -1216,14 +1258,23 @@ impl eframe::App for PlayDeck {
             pre_ms: ms(perf_frame_start, perf_pre_end),
             input_ms: ms(perf_pre_end, perf_input_end),
             draw_ms: ms(perf_input_end, perf_end),
+            total_ms: frame.info().cpu_usage.unwrap_or(0.0) * 1000.0,
         });
         // Dev-замеры: PLAYDECK_PERF=1 — сводка в лог каждые 5 с.
+        // После 8 с прогрева кольцо сбрасывается один раз: старт,
+        // декод обложек и загрузка текстур не загрязняют p95
+        // установившегося кадра.
         #[cfg(any(debug_assertions, feature = "dev-hooks"))]
-        if std::env::var_os("PLAYDECK_PERF").is_some()
-            && self.perf_log_at.elapsed() >= Duration::from_secs(5)
-        {
-            self.perf_log_at = Instant::now();
-            crate::log::info(format!("perf: {}", self.perf.summary_line()));
+        if std::env::var_os("PLAYDECK_PERF").is_some() {
+            if !self.perf_warmed && self.started.elapsed() >= Duration::from_secs(8) {
+                self.perf_warmed = true;
+                self.perf.reset_samples();
+                crate::log::info("perf: прогрев завершён, образцы сброшены");
+            }
+            if self.perf_log_at.elapsed() >= Duration::from_secs(5) {
+                self.perf_log_at = Instant::now();
+                crate::log::info(format!("perf: {}", self.perf.summary_line()));
+            }
         }
     }
 }
