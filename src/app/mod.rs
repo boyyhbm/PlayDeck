@@ -1,7 +1,7 @@
 use crate::exe_icon;
 use crate::gamepad::{
     apply_remap, bound_button, button_color, button_label, pattern_steps, sanitize_bindings,
-    Capture, DirectionRepeater, Gamepads, HomeCombo, HomeHoldDetector, Nav, PadEvent, PadKind,
+    Capture, DirectionRepeater, Gamepads, HomeCombo, HomeWatcher, Nav, PadEvent, PadKind,
     VibratePattern, ACTIONS,
 };
 use crate::i18n::{tr, trf, Lang};
@@ -671,9 +671,13 @@ pub struct PlayDeck {
     /// время засчитывается профилю запустившего.
     child_watcher: crate::proc_watch::ChildWatcher,
     detached_watcher: crate::proc_watch::DetachedWatcher,
-    /// «Кнопка PS»: детектор удержания Guide/Select+Start, пока
-    /// запущена игра; канал исхода фонового закрытия игры.
-    home_detector: HomeHoldDetector,
+    /// «Кнопка PS»: фоновый наблюдатель удержания Select+Start
+    /// (Guide на Windows не отдаётся), пока запущена игра;
+    /// канал исхода фонового закрытия игры. Игра, от запуска
+    /// которой возврат вооружён, даже если её процесс ещё не
+    /// нашёлся наблюдателем: (game_id, title, target).
+    home_watcher: HomeWatcher,
+    home_armed_game: Option<(String, String, Option<String>)>,
     home_close_rx: Option<(
         String,
         std::sync::mpsc::Receiver<crate::game_close::CloseOutcome>,
