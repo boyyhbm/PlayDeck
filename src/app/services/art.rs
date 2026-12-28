@@ -18,13 +18,16 @@ use crate::model::Source;
 use crate::steam;
 use crate::tasks::{Priority, TaskFailure, TaskKind, TaskPool};
 use eframe::egui::{self, TextureHandle};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Загруженный фон одной игры: кадры-текстуры + описание и жанры.
 pub(crate) struct LoadedBackdrop {
+    /// Все кадры (hero + скриншоты) или только hero соседа.
+    pub full: bool,
     pub frames: Vec<TextureHandle>,
     /// Размытые копии кадров (предобработка) под оверлеями.
     pub blurred: Vec<TextureHandle>,
@@ -89,6 +92,7 @@ pub(crate) enum ArtEvent {
     BackdropLoaded {
         game_id: String,
         data: BackdropData,
+        full: bool,
     },
     // На не-Windows иконки из exe не извлекаются, вариант не строится.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -101,6 +105,14 @@ pub(crate) enum ArtEvent {
 pub(crate) struct ArtService {
     textures: HashMap<String, TextureHandle>,
     backdrops: HashMap<String, LoadedBackdrop>,
+    /// Порядок загрузки фонов для LRU: держим последние 6,
+    /// а не только ±1 — листание туда-обратно не пере­декодирует.
+    backdrop_order: VecDeque<String>,
+    /// Негативный кэш фона: Steam не отдал арт — не дёргать
+    /// сеть каждый кадр, повтор через TTL.
+    backdrop_failed: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Негативный кэш скачивания обложек (тот же TTL).
+    cover_failed: Arc<Mutex<HashMap<String, Instant>>>,
     decode_failed: HashSet<String>,
     /// Игры, для которых задача уже в очереди/работе (по видам).
     /// Сбрасываются в completion-колбэках пула (паника/отмена/
@@ -121,6 +133,9 @@ impl ArtService {
         Self {
             textures: HashMap::new(),
             backdrops: HashMap::new(),
+            backdrop_order: VecDeque::new(),
+            backdrop_failed: Arc::new(Mutex::new(HashMap::new())),
+            cover_failed: Arc::new(Mutex::new(HashMap::new())),
             decode_failed: HashSet::new(),
             download_pending: Arc::new(Mutex::new(HashMap::new())),
             decode_pending: Arc::new(Mutex::new(HashMap::new())),
@@ -148,7 +163,13 @@ impl ArtService {
     }
 
     pub(crate) fn insert_backdrop(&mut self, game_id: String, backdrop: LoadedBackdrop) {
+        self.backdrop_order.retain(|id| id != &game_id);
+        self.backdrop_order.push_back(game_id.clone());
         self.backdrops.insert(game_id, backdrop);
+    }
+
+    pub(crate) fn backdrop_is_full(&self, game_id: &str) -> bool {
+        self.backdrops.get(game_id).map(|b| b.full).unwrap_or(false)
     }
 
     pub(crate) fn remove_texture(&mut self, game_id: &str) {
@@ -173,7 +194,11 @@ impl ArtService {
     pub(crate) fn clear_all_textures(&mut self) {
         self.textures.clear();
         self.backdrops.clear();
+        self.backdrop_order.clear();
         self.decode_failed.clear();
+        if let Ok(mut failed) = self.backdrop_failed.lock() {
+            failed.clear();
+        }
     }
 
     fn fresh_token(&mut self) -> u64 {
@@ -244,14 +269,38 @@ impl ArtService {
         priority_game: Option<&str>,
         tasks: &TaskPool,
     ) {
-        for game in &library.games {
-            if game.cover.is_some() {
-                continue;
+        // Не вся библиотека разом: 350 недостающих обложек при
+        // старте — шторм сети/лога/сохранений. Берём ближайшие к
+        // выбранной (порядок библиотеки), остальные подтянутся
+        // при листании/следующем скане.
+        const MAX_COVER_QUEUE: usize = 24;
+        let center = priority_game
+            .and_then(|id| library.games.iter().position(|g| g.id == id))
+            .unwrap_or(0);
+        let mut missing: Vec<(usize, &crate::model::Game)> = library
+            .games
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.cover.is_none() && g.appid.is_some())
+            .collect();
+        missing.sort_by_key(|(idx, _)| idx.abs_diff(center));
+        let mut queued = 0usize;
+        for (_, game) in missing {
+            if queued >= MAX_COVER_QUEUE {
+                break;
             }
             let Some(appid) = game.appid else { continue };
             if pending_contains(&self.download_pending, &game.id) {
                 continue;
             }
+            if let Ok(failed) = self.cover_failed.lock() {
+                if let Some(at) = failed.get(&game.id) {
+                    if at.elapsed() < Duration::from_secs(15 * 60) {
+                        continue;
+                    }
+                }
+            }
+            queued += 1;
             let priority = if priority_game == Some(game.id.as_str()) {
                 Priority::High
             } else {
@@ -262,6 +311,8 @@ impl ArtService {
             let id = game.id.clone();
             let done_id = id.clone();
             let pending = self.download_pending.clone();
+            let failed = self.cover_failed.clone();
+            let fail_id = game.id.clone();
             let token_id = self.fresh_token();
             let submitted = tasks.submit_with_completion(
                 TaskKind::CoverDownload,
@@ -298,7 +349,14 @@ impl ArtService {
                         }
                     }
                 },
-                move |_outcome| pending_remove_token(&pending, &done_id, token_id),
+                move |outcome| {
+                    pending_remove_token(&pending, &done_id, token_id);
+                    if matches!(outcome, crate::tasks::TaskOutcome::Failed(_)) {
+                        if let Ok(mut map) = failed.lock() {
+                            map.insert(fail_id, Instant::now());
+                        }
+                    }
+                },
             );
             if submitted {
                 pending_insert(&self.download_pending, &game.id, token_id);
@@ -378,17 +436,31 @@ impl ArtService {
         game_id: &str,
         appid: u32,
         priority: bool,
+        full: bool,
         tasks: &TaskPool,
     ) {
-        if self.backdrops.contains_key(game_id) || pending_contains(&self.backdrop_pending, game_id)
-        {
+        if pending_contains(&self.backdrop_pending, game_id) {
             return;
+        }
+        if self.backdrops.contains_key(game_id) && (!full || self.backdrop_is_full(game_id)) {
+            return;
+        }
+        // Негативный кэш: недавняя неудача — не спамим сеть и лог
+        // каждый кадр (офлайн/нет арта = бесконечный ретрай раньше).
+        if let Ok(failed) = self.backdrop_failed.lock() {
+            if let Some(at) = failed.get(game_id) {
+                if at.elapsed() < Duration::from_secs(15 * 60) {
+                    return;
+                }
+            }
         }
         let tx = self.tx.clone();
         let generation = self.generation;
         let id = game_id.to_string();
         let done_id = id.clone();
         let pending = self.backdrop_pending.clone();
+        let failed = self.backdrop_failed.clone();
+        let fail_id = game_id.to_string();
         let token_id = self.fresh_token();
         let submitted = tasks.submit_with_completion(
             TaskKind::Backdrop,
@@ -403,7 +475,11 @@ impl ArtService {
                     return Err(TaskFailure::Cancelled);
                 }
                 let cancelled = || token.is_cancelled();
-                let data = backdrop::fetch_cancellable(appid, &cancelled);
+                let data = if full {
+                    backdrop::fetch_cancellable(appid, &cancelled)
+                } else {
+                    backdrop::fetch_hero_cancellable(appid, &cancelled)
+                };
                 if token.is_cancelled() {
                     return Err(TaskFailure::Cancelled);
                 }
@@ -413,10 +489,24 @@ impl ArtService {
                 if data.is_empty() {
                     return Err(format!("Steam не отдал арт фона для appid {appid}").into());
                 }
-                let _ = tx.send((generation, ArtEvent::BackdropLoaded { game_id: id, data }));
+                let _ = tx.send((
+                    generation,
+                    ArtEvent::BackdropLoaded {
+                        game_id: id,
+                        data,
+                        full,
+                    },
+                ));
                 Ok(())
             },
-            move |_outcome| pending_remove_token(&pending, &done_id, token_id),
+            move |outcome| {
+                pending_remove_token(&pending, &done_id, token_id);
+                if matches!(outcome, crate::tasks::TaskOutcome::Failed(_)) {
+                    if let Ok(mut map) = failed.lock() {
+                        map.insert(fail_id, Instant::now());
+                    }
+                }
+            },
         );
         if submitted {
             pending_insert(&self.backdrop_pending, game_id, token_id);
@@ -474,7 +564,11 @@ impl ArtService {
         });
         self.textures.clear();
         self.backdrops.clear();
+        self.backdrop_order.clear();
         self.decode_failed.clear();
+        if let Ok(mut failed) = self.backdrop_failed.lock() {
+            failed.clear();
+        }
         pending_clear(&self.download_pending);
         pending_clear(&self.decode_pending);
         pending_clear(&self.backdrop_pending);
@@ -487,7 +581,19 @@ impl ArtService {
         keep_backdrops: &HashSet<String>,
         keep_covers: &HashSet<String>,
     ) {
-        self.backdrops.retain(|id, _| keep_backdrops.contains(id));
+        // LRU: окно keep + последние загруженные, всего до 6
+        // фонов. Раньше держались только ±1 и каждый шаг
+        // выбрасывал соседа, которого тут же декодировали заново.
+        const MAX_BACKDROPS: usize = 6;
+        let mut keep: HashSet<String> = keep_backdrops.clone();
+        for id in self.backdrop_order.iter().rev() {
+            if keep.len() >= MAX_BACKDROPS {
+                break;
+            }
+            keep.insert(id.clone());
+        }
+        self.backdrops.retain(|id, _| keep.contains(id));
+        self.backdrop_order.retain(|id| keep.contains(id));
         if !keep_covers.is_empty() {
             self.textures.retain(|id, _| keep_covers.contains(id));
         }
@@ -533,9 +639,14 @@ impl ArtService {
 
     /// Забрать готовые результаты. События прошлого поколения
     /// (прошлого профиля) отбрасываются.
-    pub(crate) fn poll(&mut self) -> Vec<ArtEvent> {
+    /// Не больше limit событий за кадр: шторм готового арта не
+    /// должен ронять один кадр десятками сохранений/перестроек.
+    pub(crate) fn poll_limited(&mut self, limit: usize) -> Vec<ArtEvent> {
         let mut events = Vec::new();
-        while let Ok((generation, event)) = self.rx.try_recv() {
+        while events.len() < limit {
+            let Ok((generation, event)) = self.rx.try_recv() else {
+                break;
+            };
             if generation != self.generation {
                 continue;
             }

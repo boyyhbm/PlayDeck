@@ -123,21 +123,36 @@ impl PlayDeck {
                 self.theme.accent,
                 if self.theme.light { 26 } else { 40 },
             );
-            // Тонкий точечный паттерн в правой половине.
+            // Тонкий точечный паттерн в правой половине — одним
+            // мешем, а не ~420 отдельными фигурами каждый кадр.
             let step = 46.0;
+            let color = alpha(self.theme.ink, if self.theme.light { 22 } else { 30 });
+            let mut mesh = egui::epaint::Mesh::default();
             let mut y = screen.top() + 60.0;
             while y < screen.bottom() - 40.0 {
                 let mut x = screen.center().x + 80.0;
                 while x < screen.right() - 40.0 {
-                    painter.circle_filled(
-                        Pos2::new(x, y),
-                        2.0,
-                        alpha(self.theme.ink, if self.theme.light { 22 } else { 30 }),
-                    );
+                    let base = mesh.vertices.len() as u32;
+                    for (dx, dy) in [(0.0, -2.0), (2.0, 0.0), (0.0, 2.0), (-2.0, 0.0)] {
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(x + dx, y + dy),
+                            uv: Pos2::ZERO,
+                            color,
+                        });
+                    }
+                    mesh.indices.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 2,
+                        base,
+                        base + 2,
+                        base + 3,
+                    ]);
                     x += step;
                 }
                 y += step;
             }
+            painter.add(Shape::mesh(mesh));
         }
     }
 
