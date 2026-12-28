@@ -42,6 +42,7 @@ pub(super) enum HubAction {
     DiscordId,
 }
 
+#[derive(Clone)]
 pub(super) struct HubItem {
     pub label: String,
     pub value: String,

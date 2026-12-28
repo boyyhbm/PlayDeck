@@ -193,15 +193,14 @@ impl PlayDeck {
         // Чистка пружин карточек: держим только ряды рядом с
         // фокусом, иначе карта растёт со всей библиотекой.
         if self.card_anim.len() > 192 {
-            let keep: Vec<String> = self
+            let keep: Vec<u32> = self
                 .rows
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| idx.abs_diff(self.row_focus) <= 1)
-                .map(|(_, row)| format!("{}:", row.id.as_str()))
+                .map(|(_, row)| title_hash(&row.id))
                 .collect();
-            self.card_anim
-                .retain(|key, _| keep.iter().any(|prefix| key.starts_with(prefix)));
+            self.card_anim.retain(|key, _| keep.contains(&key.0));
         }
         // Приоритет последнего ввода явный: ховер выбирает только
         // когда последний ввод — мышь и она реально двигалась.
@@ -216,10 +215,16 @@ impl PlayDeck {
         ));
 
         for row_idx in 0..self.rows.len() {
-            // Без клона всего ряда: вид + индексы видимого ряда.
-            let row = self.rows[row_idx].clone();
+            // Ряд забираем из вектора на время отрисовки и
+            // возвращаем: клон ряда с 350 индексами каждый кадр
+            // был чистой аллокацией. Пустой ряд-заглушка на месте.
+            let row = std::mem::replace(
+                &mut self.rows[row_idx],
+                Row::new(crate::rows::RowKind::Continue, Vec::new()),
+            );
             let block_y = rows_top + (row_idx as f32 - self.rows_scroll) * block_h;
             if block_y + block_h < rows_top - 10.0 || block_y > rows_bottom {
+                self.rows[row_idx] = row;
                 continue;
             }
             let focused_row = row_idx == self.row_focus;
@@ -338,10 +343,10 @@ impl PlayDeck {
                 let is_selected = focused_row
                     && game_idx == self.selected
                     && self.focus_zone == FocusZone::Library;
-                let game_id = &self.lib.library().games[game_idx].id;
                 // Пружина по (ряд, игра): одна игра в нескольких
                 // рядах не дёргает карточку в соседнем ряду.
-                let anim_key = format!("{}:{game_id}", row.id.as_str());
+                // Ключ — хэш id ряда + индекс, без format! на карточку.
+                let anim_key = (title_hash(&row.id), game_idx);
                 let anim_entry = self.card_anim.entry(anim_key).or_insert((0.0, 0.0));
                 let anim_target = if is_selected { 1.0 } else { 0.0 };
                 if self.lib.settings().reduce_motion {
@@ -376,6 +381,7 @@ impl PlayDeck {
                     row_idx,
                 );
             }
+            self.rows[row_idx] = row;
         }
     }
 
@@ -400,7 +406,7 @@ impl PlayDeck {
         };
         // Градиент полосами с округлёнными только крайними:
         // силуэт карточки круглый, как у настоящей обложки.
-        const BANDS: usize = 20;
+        const BANDS: usize = 7;
         for step in 0..BANDS {
             let f = step as f32 / (BANDS - 1) as f32;
             let c = mix(glow, deep, f.powf(1.15));

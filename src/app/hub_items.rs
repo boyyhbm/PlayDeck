@@ -8,7 +8,18 @@ use crate::system_ctl;
 impl PlayDeck {
     /// Пункты текущего раздела. Собираются при навигации и
     /// отрисовке из живых данных профиля.
-    pub(super) fn hub_items(&self, section: HubSection) -> Vec<HubItem> {
+    pub(super) fn hub_items(&mut self, section: HubSection) -> Vec<HubItem> {
+        if let Some((cached_section, at, items)) = &self.hub_items_cache {
+            if *cached_section == section && at.elapsed() < Duration::from_millis(500) {
+                return items.clone();
+            }
+        }
+        let items = self.build_hub_items(section);
+        self.hub_items_cache = Some((section, Instant::now(), items.clone()));
+        items
+    }
+
+    fn build_hub_items(&self, section: HubSection) -> Vec<HubItem> {
         let library = self.lib.library();
         match section {
             HubSection::Collections => {
@@ -281,7 +292,7 @@ impl PlayDeck {
                         String::new()
                     },
                 )];
-                for (id, title, bytes, _) in &report.biggest {
+                for (id, title, bytes, _) in report.biggest.iter().take(30) {
                     items.push(HubItem::new(
                         title.clone(),
                         format_size_or_empty(self.lang(), *bytes),
