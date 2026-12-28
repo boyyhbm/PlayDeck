@@ -113,6 +113,7 @@ pub(super) fn lookup(key: &str) -> Option<(&'static str, &'static str)> {
         "set_repeat_speed" => ("Скорость повтора при удержании", "Hold-to-repeat speed"),
         "set_invert_x" => ("Инверсия стика: влево/вправо", "Invert stick left/right"),
         "set_invert_y" => ("Инверсия стика: вверх/вниз", "Invert stick up/down"),
+        "set_swap_axes" => ("Поменять оси геймпада местами", "Swap gamepad axes"),
         "set_cache_limit" => ("Лимит кэша арта", "Art cache limit"),
         "set_clear_cache" => ("Очистить кэш арта", "Clear art cache"),
         "cache_unlimited" => ("Без лимита", "Unlimited"),

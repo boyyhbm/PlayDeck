@@ -13,6 +13,7 @@ pub(super) fn lookup(key: &str) -> Option<(&'static str, &'static str)> {
         "desc_vibrate" => ("Короткий сильный импульс на геймпад", "A short strong pulse to the gamepad"),
         "desc_repeat_speed" => ("Как быстро фокус листается при удержании направления", "How fast focus repeats while holding a direction"),
         "desc_invert" => ("Перевернуть ось стиков навигации", "Flip this navigation stick axis"),
+        "desc_swap_axes" => ("Если вправо листает вверх, а вверх — вправо: драйвер переставил оси стика и крестовины", "If right scrolls up and up scrolls right: the driver swapped stick and D-pad axes"),
         "desc_unhide" => ("Скрытые игры вернутся при следующем обновлении источника", "Hidden games return on the next source refresh"),
         "desc_rescan" => ("Пересканировать Steam, Epic, GOG и Xbox сейчас", "Rescan Steam, Epic, GOG and Xbox now"),
         "desc_add_game" => ("Выбрать exe, ярлык или html на компьютере", "Pick an exe, shortcut or html on this PC"),
