@@ -225,13 +225,18 @@ pub(super) fn source_label(lang: Lang, source: &Source) -> &'static str {
 /// точка положения, человеческая подпись под кругом.
 pub(super) fn stick_visualizer(
     ui: &mut egui::Ui,
-    lang: Lang,
     title: &str,
+    // Подпись под стиком (format_stick у вызывающего).
+    caption: &str,
+    // Откалиброванное значение — то, что видит навигация.
     value: (f32, f32),
+    // Сырое значение gilrs: бледная точка, чтобы калибровка
+    // центра не прятала дрейф/устаревшее смещение при подключении.
+    raw: (f32, f32),
     deadzone: f32,
     theme: Theme,
-    size: f32,
 ) {
+    let size = 250.0;
     ui.vertical(|ui| {
         ui.set_width(size);
         ui.label(
@@ -277,6 +282,14 @@ pub(super) fn stick_visualizer(
             ],
             Stroke::new(1.0_f32, alpha(theme.ink, 90)),
         );
+        let raw_dot = Pos2::new(
+            center.x + raw.0.clamp(-1.0, 1.0) * radius,
+            center.y - raw.1.clamp(-1.0, 1.0) * radius,
+        );
+        if (raw.0 - value.0).abs() > 0.01 || (raw.1 - value.1).abs() > 0.01 {
+            painter.circle_filled(raw_dot, 7.0, alpha(theme.ink, 70));
+            painter.circle_stroke(raw_dot, 7.0, Stroke::new(1.0_f32, alpha(theme.ink, 120)));
+        }
         let dot = Pos2::new(
             center.x + value.0.clamp(-1.0, 1.0) * radius,
             center.y - value.1.clamp(-1.0, 1.0) * radius,
@@ -295,7 +308,7 @@ pub(super) fn stick_visualizer(
             },
         );
         ui.label(
-            egui::RichText::new(format_stick(lang, value, deadzone))
+            egui::RichText::new(caption)
                 .color(theme.muted)
                 .size(type_scale::CAPTION),
         );

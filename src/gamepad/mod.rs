@@ -8,7 +8,10 @@
 //! Навигация направлениями (крестовина и оба стика) идёт через
 //! повторитель: первое срабатывание сразу, затем начальная задержка
 //! и умеренный повтор — удержание не пролетает всю библиотеку.
-//! Мёртвая зона из настроек применяется честно, без скрытого клампа.
+//! Мёртвая зона из настроек применяется честно, без скрытого клампа,
+//! к откалиброванным значениям: при подключении центр каждой оси
+//! калибруется по покою, устаревшее начальное значение навигацию
+//! не двигает (calibration.rs).
 
 #[cfg(test)]
 use crate::model::Settings;
@@ -109,6 +112,7 @@ pub enum Capture {
 }
 
 mod bindings;
+mod calibration;
 mod pads;
 mod repeater;
 
@@ -117,6 +121,8 @@ pub use bindings::{
     apply_remap, bound_button, button_color, button_from_name, button_label, button_name,
     default_binding, sanitize_bindings, validate_remap, ACTIONS,
 };
+#[allow(unused_imports)]
+pub use calibration::{AxisCalibration, PadCalibration};
 #[allow(unused_imports)]
 pub use pads::{pattern_steps, Gamepads, VibratePattern, CONFIRM_HOLD_SECS, TRIGGER_THRESHOLD};
 #[allow(unused_imports)]
