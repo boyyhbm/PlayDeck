@@ -113,6 +113,7 @@ pub enum Capture {
 
 mod bindings;
 mod calibration;
+mod dualsense;
 mod home;
 mod pads;
 mod repeater;
@@ -125,7 +126,7 @@ pub use bindings::{
 #[allow(unused_imports)]
 pub use calibration::{AxisCalibration, PadCalibration};
 #[allow(unused_imports)]
-pub use home::{HomeCombo, HomeHoldDetector, HOME_HOLD};
+pub use home::{HomeCombo, HomeHoldDetector, HomeWatchStatus, HomeWatcher, HOME_HOLD};
 #[allow(unused_imports)]
 pub use pads::{pattern_steps, Gamepads, VibratePattern, CONFIRM_HOLD_SECS, TRIGGER_THRESHOLD};
 #[allow(unused_imports)]
