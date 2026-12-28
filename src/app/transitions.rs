@@ -90,6 +90,37 @@ impl PlayDeck {
         dim: u8,
     ) {
         let progress = self.transition_progress(kind);
+        // Экран игры согласован с библиотекой: в акцентном
+        // режиме арт — та же верхняя правая зона с растворением
+        // краёв поверх спокойного фона темы, а не размытые обои
+        // на весь экран; без арта — только фон темы. Остальные
+        // оверлеи (настройки/хаб/диалоги) не меняются.
+        if matches!(kind, ScreenKind::Game) && self.lib.settings().backdrop_style != "full" {
+            gradient_rect(
+                painter,
+                screen,
+                [
+                    self.theme.surface2,
+                    self.theme.bg,
+                    self.theme.bg,
+                    mix(self.theme.bg, self.theme.surface2, 0.55),
+                ],
+            );
+            radial_glow(
+                painter,
+                Pos2::new(screen.right() - screen.width() * 0.18, screen.top() + 90.0),
+                520.0,
+                self.theme.accent,
+                if self.theme.light { 26 } else { 40 },
+            );
+            if self.lib.settings().backdrop_style != "none" {
+                if let Some(tex) = self.current_frame() {
+                    let a = (255.0 * progress) as u8;
+                    draw_cover_image_masked(painter, accent_zone(screen), &tex, a, 0.5, 1.0, 0.0);
+                }
+            }
+            return;
+        }
         if let Some(tex) = self.current_blurred_frame() {
             let a = (255.0 * progress) as u8;
             draw_cover_image(painter, screen, &tex, a, 0.5, 1.0, 0.0);

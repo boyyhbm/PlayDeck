@@ -95,6 +95,7 @@ impl PlayDeck {
             SettingsSection::Appearance => vec![
                 SettingsRow::Theme,
                 SettingsRow::Accent,
+                SettingsRow::BackdropStyle,
                 SettingsRow::UiScale,
                 SettingsRow::ReduceMotion,
                 SettingsRow::Screensaver,
@@ -166,6 +167,7 @@ impl PlayDeck {
             SettingsRow::Screensaver => "desc_screensaver",
             SettingsRow::Theme => "desc_theme",
             SettingsRow::Accent => "desc_accent",
+            SettingsRow::BackdropStyle => "desc_backdrop_style",
             SettingsRow::UiScale => "desc_ui_scale",
             SettingsRow::ReduceMotion => "desc_reduce_motion",
             SettingsRow::HighContrast => "desc_high_contrast",
@@ -211,6 +213,7 @@ impl PlayDeck {
                 | SettingsRow::BootAnimation
                 | SettingsRow::Theme
                 | SettingsRow::Accent
+                | SettingsRow::BackdropStyle
                 | SettingsRow::UiScale
                 | SettingsRow::ReduceMotion
                 | SettingsRow::HighContrast
@@ -539,6 +542,7 @@ impl PlayDeck {
             },
             SettingsRow::Theme => self.cycle_theme(1),
             SettingsRow::Accent => self.cycle_accent(1),
+            SettingsRow::BackdropStyle => self.cycle_backdrop_style(1),
             SettingsRow::Volume => {
                 let next = self.lib.settings().sound_volume + 0.1;
                 self.lib.settings_mut().sound_volume = if next > 1.001 { 0.0 } else { next };
@@ -703,6 +707,7 @@ impl PlayDeck {
             }
             SettingsRow::Theme => self.cycle_theme(if on { 1 } else { -1 }),
             SettingsRow::Accent => self.cycle_accent(if on { 1 } else { -1 }),
+            SettingsRow::BackdropStyle => self.cycle_backdrop_style(if on { 1 } else { -1 }),
             SettingsRow::Volume => {
                 let delta = if on { 0.05 } else { -0.05 };
                 self.lib.settings_mut().sound_volume =

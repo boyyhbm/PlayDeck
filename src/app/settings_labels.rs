@@ -219,6 +219,17 @@ impl PlayDeck {
                     })
                 ),
             ),
+            SettingsRow::BackdropStyle => (
+                self.t("set_backdrop_style").into(),
+                format!(
+                    "{}  ›",
+                    self.t(match self.lib.settings().backdrop_style.as_str() {
+                        "full" => "backdrop_full",
+                        "none" => "backdrop_none",
+                        _ => "backdrop_accent",
+                    })
+                ),
+            ),
             SettingsRow::Volume => (
                 self.t("set_volume").into(),
                 format!(
