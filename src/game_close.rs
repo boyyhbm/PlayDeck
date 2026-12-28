@@ -2,17 +2,17 @@
 //!
 //! Сначала мягко: WM_CLOSE главным окнам дерева процессов игры
 //! (игра успевает сохранить прогресс и спросить про выход сама),
-//! ожидание до 5 с. Если процесс жив — TerminateProcess дерева,
+//! ожидание до 3 с. Если процесс жив — TerminateProcess дерева,
 //! дети раньше родителя. Для Steam-игр root — процесс самой игры,
 //! не Steam: предки в дерево не попадают, лаунчер не трогаем.
 //! Работа идёт в фоновом потоке, UI не блокируется.
 
-use crate::proc_watch::{list_processes_fresh, process_alive, ProcInfo};
+use crate::proc_watch::{list_processes_fresh, process_alive, processes_in_install_dir, ProcInfo};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 /// Сколько ждём мягкого закрытия после WM_CLOSE.
-pub const GRACEFUL_TIMEOUT: Duration = Duration::from_secs(5);
+pub const GRACEFUL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Сколько ждём после TerminateProcess.
 const TERMINATE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -50,15 +50,38 @@ pub enum CloseOutcome {
     Failed,
 }
 
-/// Закрыть игру в фоне. Возвращает канал с исходом; вызывающий
-/// опрашивает его из UI и показывает тост.
-pub fn close_game_async(root_pid: u32, title: String) -> Receiver<CloseOutcome> {
+/// Все pid, которые надо закрыть: дерево root плюс процессы
+/// из папки установки (Steam: дочерние процессы игры могли
+/// оторваться от root, а root мог быть лаунчер-стабом).
+/// Steam по имени исключён в processes_in_install_dir.
+pub fn close_pids(processes: &[ProcInfo], root_pid: u32, install_dir: Option<&str>) -> Vec<u32> {
+    let mut pids = tree_pids(processes, root_pid);
+    if let Some(dir) = install_dir {
+        for proc in processes_in_install_dir(processes, dir, &[]) {
+            if !pids.contains(&proc.pid) {
+                pids.push(proc.pid);
+            }
+        }
+    }
+    pids
+}
+
+/// Закрыть игру в фоне. `wake` будит UI по завершении:
+/// окно PlayDeck перекрыто игрой, update() сам может не
+/// вызываться, и исход закрытия иначе никто не заберёт.
+pub fn close_game_async(
+    root_pid: u32,
+    title: String,
+    install_dir: Option<String>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Receiver<CloseOutcome> {
     let (tx, rx) = channel();
     let spawned = std::thread::Builder::new()
         .name("playdeck-close-game".into())
         .spawn(move || {
-            let outcome = close_game(root_pid, &title);
+            let outcome = close_game(root_pid, &title, install_dir.as_deref());
             let _ = tx.send(outcome);
+            wake();
         });
     if spawned.is_err() {
         let (tx2, rx2) = channel();
@@ -68,77 +91,110 @@ pub fn close_game_async(root_pid: u32, title: String) -> Receiver<CloseOutcome> 
     rx
 }
 
-fn close_game(root_pid: u32, title: &str) -> CloseOutcome {
+fn close_game(root_pid: u32, title: &str, install_dir: Option<&str>) -> CloseOutcome {
     let processes = list_processes_fresh();
-    let tree = tree_pids(&processes, root_pid);
-    if tree.is_empty() {
+    let pids = close_pids(&processes, root_pid, install_dir);
+    if pids.is_empty() {
         crate::log::info(format!(
             "кнопка PS: процесс игры «{title}» (pid {root_pid}) уже не существует"
         ));
         return CloseOutcome::AlreadyGone;
     }
     crate::log::info(format!(
-        "кнопка PS: мягко закрываем «{title}» (pid {root_pid}, дерево {} процессов)",
-        tree.len()
+        "кнопка PS: закрываем «{title}» (root pid {root_pid}, процессов {}, папка {:?})",
+        pids.len(),
+        install_dir
     ));
-    graceful_close(&tree);
-    if wait_until_gone(root_pid, GRACEFUL_TIMEOUT) {
+    let posted = graceful_close(&pids);
+    crate::log::info(format!(
+        "кнопка PS: WM_CLOSE/SIGTERM отправлен ({posted} окнам/процессам), ждём {} с",
+        GRACEFUL_TIMEOUT.as_secs()
+    ));
+    if wait_until_all_gone(&pids, install_dir, GRACEFUL_TIMEOUT) {
+        crate::log::info(format!("кнопка PS: «{title}» закрылась мягко"));
         return CloseOutcome::Graceful;
     }
-    // Игра не закрылась сама (зависла или ждёт подтверждения
-    // внутри себя) — убиваем дерево, дети раньше родителя.
-    // Дерево пересобираем: за время ожидания могли появиться
-    // новые дочерние процессы.
-    let processes = list_processes_fresh();
-    let mut tree = tree_pids(&processes, root_pid);
-    if tree.is_empty() {
-        return CloseOutcome::Graceful;
-    }
-    tree.reverse();
-    crate::log::warn(format!(
-        "кнопка PS: «{title}» не закрылась мягко за {} с, завершаем дерево ({} процессов)",
-        GRACEFUL_TIMEOUT.as_secs(),
-        tree.len()
-    ));
-    for pid in &tree {
-        terminate_process(*pid);
-    }
-    if wait_until_gone(root_pid, TERMINATE_TIMEOUT) {
-        CloseOutcome::Terminated
-    } else {
-        crate::log::error(format!(
-            "кнопка PS: процесс «{title}» (pid {root_pid}) не удалось завершить"
+    // Игра не закрылась сама (игнорирует WM_CLOSE, ждёт
+    // подтверждения внутри себя, зависла) — завершаем дерево
+    // гарантированно, двумя проходами по свежему списку:
+    // за время ожидания могли появиться новые процессы, а
+    // первый проход мог не взять часть pid (права/гонки).
+    for pass in 1..=2 {
+        let processes = list_processes_fresh();
+        let mut survivors = close_pids(&processes, root_pid, install_dir);
+        // Дети раньше родителя: root дерева был первым.
+        survivors.reverse();
+        if survivors.is_empty() {
+            return CloseOutcome::Graceful;
+        }
+        crate::log::warn(format!(
+            "кнопка PS: «{title}» не закрылась мягко, TerminateProcess проход {pass}: {:?}",
+            survivors
         ));
-        CloseOutcome::Failed
+        for pid in &survivors {
+            terminate_process(*pid);
+        }
+        if wait_until_all_gone(&survivors, install_dir, TERMINATE_TIMEOUT) {
+            crate::log::info(format!(
+                "кнопка PS: «{title}» завершена принудительно (проход {pass})"
+            ));
+            return CloseOutcome::Terminated;
+        }
     }
+    let processes = list_processes_fresh();
+    let survivors = close_pids(&processes, root_pid, install_dir);
+    crate::log::error(format!(
+        "кнопка PS: «{title}» не удалось закрыть, живы pid {survivors:?}          (античит/повышенные права игры?)"
+    ));
+    CloseOutcome::Failed
 }
 
-fn wait_until_gone(root_pid: u32, timeout: Duration) -> bool {
+fn wait_until_all_gone(pids: &[u32], install_dir: Option<&str>, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if !process_alive(&list_processes_fresh(), root_pid) {
+        let processes = list_processes_fresh();
+        let root = pids.first().copied().unwrap_or(0);
+        if close_pids(&processes, root, install_dir).is_empty()
+            && pids.iter().all(|pid| !process_alive(&processes, *pid))
+        {
             return true;
         }
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(150));
     }
 }
 
-/// Мягкое закрытие: Windows — WM_CLOSE окнам дерева, Linux —
-/// SIGTERM процессам дерева.
-fn graceful_close(tree: &[u32]) {
+/// Мягкое закрытие: Windows — WM_CLOSE всем окнам дерева
+/// (не только видимым: главное окно части игр скрыто за
+/// лаунчером), Linux — SIGTERM процессам дерева.
+/// Возвращает, скольким окнам/процессам сигнал реально ушёл.
+fn graceful_close(tree: &[u32]) -> usize {
     #[cfg(windows)]
-    windows::post_close_to_tree(tree);
+    {
+        windows::post_close_to_tree(tree)
+    }
     #[cfg(target_os = "linux")]
-    for pid in tree {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
+    {
+        let mut sent = 0;
+        for pid in tree {
+            if std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+            {
+                sent += 1;
+            }
+        }
+        sent
     }
     #[cfg(not(any(windows, target_os = "linux")))]
-    let _ = tree;
+    {
+        let _ = tree;
+        0
+    }
 }
 
 fn terminate_process(pid: u32) {
@@ -146,9 +202,19 @@ fn terminate_process(pid: u32) {
     windows::terminate(pid);
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("kill")
+        let ok = std::process::Command::new("kill")
             .args(["-KILL", &pid.to_string()])
-            .status();
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        crate::log::info(format!(
+            "кнопка PS: SIGKILL pid {pid}: {}",
+            if ok {
+                "отправлен"
+            } else {
+                "не удался"
+            }
+        ));
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = pid;
@@ -160,13 +226,14 @@ mod windows {
 
     const WM_CLOSE: u32 = 0x0010;
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
 
     #[link(name = "user32")]
     extern "system" {
         fn EnumWindows(callback: extern "system" fn(isize, isize) -> i32, param: isize) -> i32;
         fn GetWindowThreadProcessId(window: isize, process_id: *mut u32) -> u32;
-        fn IsWindowVisible(window: isize) -> i32;
         fn PostMessageW(window: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetLastError() -> u32;
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -178,39 +245,54 @@ mod windows {
     thread_local! {
         /// Pid дерева на время EnumWindows: callback без замыканий.
         static TREE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static POSTED: RefCell<usize> = const { RefCell::new(0) };
     }
 
     extern "system" fn enum_callback(window: isize, _param: isize) -> i32 {
         unsafe {
-            if IsWindowVisible(window) == 0 {
-                return 1;
-            }
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(window, &mut pid);
             let in_tree = TREE.with(|tree| tree.borrow().contains(&pid));
-            if in_tree {
-                PostMessageW(window, WM_CLOSE, 0, 0);
+            if in_tree && PostMessageW(window, WM_CLOSE, 0, 0) != 0 {
+                POSTED.with(|posted| *posted.borrow_mut() += 1);
             }
         }
         1 // продолжать перечисление
     }
 
-    /// WM_CLOSE всем видимым окнам дерева процессов игры.
-    pub fn post_close_to_tree(tree: &[u32]) {
+    /// WM_CLOSE всем top-level окнам дерева процессов игры,
+    /// включая скрытые: главное окно части игр не видимо, а
+    /// видимое — сплэш лаунчера, закрытие которого игру не
+    /// останавливает.
+    pub fn post_close_to_tree(tree: &[u32]) -> usize {
         TREE.with(|cell| *cell.borrow_mut() = tree.to_vec());
+        POSTED.with(|cell| *cell.borrow_mut() = 0);
         unsafe {
             EnumWindows(enum_callback, 0);
         }
         TREE.with(|cell| cell.borrow_mut().clear());
+        POSTED.with(|cell| *cell.borrow())
     }
 
     pub fn terminate(pid: u32) {
         unsafe {
-            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if process != 0 {
-                TerminateProcess(process, 1);
-                CloseHandle(process);
+            let process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+            if process == 0 {
+                crate::log::warn(format!(
+                    "кнопка PS: OpenProcess(pid {pid}) не удался, ошибка {}                      (игра с повышенными правами/античит?)",
+                    GetLastError()
+                ));
+                return;
             }
+            if TerminateProcess(process, 1) == 0 {
+                crate::log::warn(format!(
+                    "кнопка PS: TerminateProcess(pid {pid}) не удался, ошибка {}",
+                    GetLastError()
+                ));
+            } else {
+                crate::log::info(format!("кнопка PS: TerminateProcess(pid {pid}) отправлен"));
+            }
+            CloseHandle(process);
         }
     }
 }
@@ -249,6 +331,24 @@ mod tests {
         let mut kill_order = tree.clone();
         kill_order.reverse();
         assert_eq!(*kill_order.last().unwrap(), 200);
+    }
+
+    #[test]
+    fn close_pids_unions_tree_and_install_dir_not_steam() {
+        // Root — стаб лаунчера, настоящая игра оторвалась от
+        // дерева, но лежит в папке установки: закрываем обоих,
+        // Steam не трогаем.
+        let mut stub = proc(200, 100);
+        stub.exe_path = Some(r"D:\Steam\steamapps\common\My Game\stub.exe".into());
+        let mut game = proc(300, 999);
+        game.exe_path = Some(r"D:\Steam\steamapps\common\My Game\game.exe".into());
+        let mut steam = proc(100, 1);
+        steam.exe_name = "steam.exe".into();
+        steam.exe_path = Some(r"D:\Steam\steam.exe".into());
+        let processes = vec![steam, stub, game];
+        let pids = close_pids(&processes, 200, Some(r"D:\Steam\steamapps\common\My Game"));
+        assert!(pids.contains(&200) && pids.contains(&300));
+        assert!(!pids.contains(&100));
     }
 
     #[test]

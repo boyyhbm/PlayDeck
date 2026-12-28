@@ -682,6 +682,12 @@ pub struct PlayDeck {
         String,
         std::sync::mpsc::Receiver<crate::game_close::CloseOutcome>,
     )>,
+    /// Восстановление окна после возврата из игры по кадрам:
+    /// fullscreen(false) -> fullscreen(true) + foreground.
+    /// Одним кадром нельзя: winit считает окно уже fullscreen
+    /// и игнорирует повторную команду, хотя ОС вывела его
+    /// в оконный режим под игрой.
+    pending_return_restore: Option<u8>,
     launch_guard: LaunchGuard,
     started: Instant,
     last_input: Instant,
