@@ -330,16 +330,16 @@ impl ChildWatcher {
 /// раз синхронно. Значение может отставать на один цикл опроса
 /// (обновление стартует при возрасте >750 мс); для момента запуска
 /// игры, где нужны точные preexisting pid, — `list_processes_fresh`.
-pub fn list_processes() -> Vec<ProcInfo> {
+pub fn list_processes() -> std::sync::Arc<Vec<ProcInfo>> {
     struct ProcCache {
-        value: Vec<ProcInfo>,
+        value: std::sync::Arc<Vec<ProcInfo>>,
         updated: Option<Instant>,
         refreshing: bool,
     }
     static CACHE: std::sync::OnceLock<std::sync::Mutex<ProcCache>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| {
         std::sync::Mutex::new(ProcCache {
-            value: Vec::new(),
+            value: std::sync::Arc::new(Vec::new()),
             updated: None,
             refreshing: false,
         })
@@ -353,7 +353,7 @@ pub fn list_processes() -> Vec<ProcInfo> {
         if guard.updated.is_none() {
             // Первый вызов: заполняем синхронно, иначе наблюдатель
             // решит, что игра уже завершилась.
-            guard.value = list_processes_fresh();
+            guard.value = std::sync::Arc::new(list_processes_fresh());
             guard.updated = Some(Instant::now());
         } else {
             guard.refreshing = true;
@@ -362,7 +362,7 @@ pub fn list_processes() -> Vec<ProcInfo> {
                 .spawn(move || {
                     let fresh = list_processes_fresh();
                     if let Ok(mut guard) = cache.lock() {
-                        guard.value = fresh;
+                        guard.value = std::sync::Arc::new(fresh);
                         guard.updated = Some(Instant::now());
                         guard.refreshing = false;
                     }

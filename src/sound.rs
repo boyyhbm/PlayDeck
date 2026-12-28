@@ -253,69 +253,86 @@ pub fn ambient_on() -> bool {
 #[cfg(windows)]
 mod windows {
     use super::{synth_wav_volume, UiSound};
-    use std::sync::Mutex;
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::OnceLock;
 
-    // PlaySound с SND_MEMORY читает буфер асинхронно: держим последний
-    // WAV живым в статике до следующего звука.
-    static CURRENT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    /// PlaySoundW синхронно на UI-потоке мог блокировать кадр на
+    /// открытии/ресете wave-устройства (особенно Bluetooth/HDMI
+    /// аудио) ровно в момент нажатия. Все вызовы winmm — в
+    /// выделенном аудиопотоке, буферы живут там же (SND_MEMORY
+    /// читает память асинхронно).
+    enum Cmd {
+        Play(Vec<u8>),
+        Ambient(Vec<u8>),
+        Stop,
+    }
 
     #[link(name = "winmm")]
     extern "system" {
         fn PlaySoundW(sound: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
     }
 
-    /// Остановить текущий звук. Обязательно перед заменой буфера:
-    /// PlaySound с SND_MEMORY читает память асинхронно, и замена
-    /// Vec под играющим звуком — use-after-free.
-    fn stop_locked() {
-        unsafe {
-            PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
-        }
+    fn sender() -> &'static Sender<Cmd> {
+        static TX: OnceLock<Sender<Cmd>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = channel::<Cmd>();
+            std::thread::Builder::new()
+                .name("playdeck-audio".into())
+                .spawn(move || {
+                    const SND_ASYNC: u32 = 0x0001;
+                    const SND_MEMORY: u32 = 0x0004;
+                    const SND_NODEFAULT: u32 = 0x0002;
+                    const SND_LOOP: u32 = 0x0008;
+                    let mut current: Vec<u8> = Vec::new();
+                    while let Ok(cmd) = rx.recv() {
+                        // Остановить предыдущий до замены буфера:
+                        // иначе use-after-free играющего звука.
+                        unsafe {
+                            PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+                        }
+                        match cmd {
+                            Cmd::Play(wav) => {
+                                current = wav;
+                                unsafe {
+                                    PlaySoundW(
+                                        current.as_ptr(),
+                                        std::ptr::null_mut(),
+                                        SND_ASYNC | SND_MEMORY | SND_NODEFAULT,
+                                    );
+                                }
+                            }
+                            Cmd::Ambient(wav) => {
+                                current = wav;
+                                unsafe {
+                                    PlaySoundW(
+                                        current.as_ptr(),
+                                        std::ptr::null_mut(),
+                                        SND_ASYNC | SND_MEMORY | SND_NODEFAULT | SND_LOOP,
+                                    );
+                                }
+                            }
+                            Cmd::Stop => {
+                                current = Vec::new();
+                            }
+                        }
+                    }
+                })
+                .ok();
+            tx
+        })
     }
 
     pub fn play(sound: UiSound, volume: f32) {
-        const SND_ASYNC: u32 = 0x0001;
-        const SND_MEMORY: u32 = 0x0004;
-        const SND_NODEFAULT: u32 = 0x0002;
-        // Синтез до лока и до остановки предыдущего звука.
         let wav = synth_wav_volume(sound, volume);
-        if let Ok(mut current) = CURRENT.lock() {
-            stop_locked();
-            *current = wav;
-            unsafe {
-                PlaySoundW(
-                    current.as_ptr(),
-                    std::ptr::null_mut(),
-                    SND_ASYNC | SND_MEMORY | SND_NODEFAULT,
-                );
-            }
-        }
+        let _ = sender().send(Cmd::Play(wav));
     }
 
-    /// Амбиент зациклен (SND_LOOP); буфер живёт в CURRENT.
-    /// WAV синтезируется вызывающим в фоне (ambient_wav_cached).
     pub fn play_ambient_wav(wav: Vec<u8>) {
-        const SND_ASYNC: u32 = 0x0001;
-        const SND_MEMORY: u32 = 0x0004;
-        const SND_NODEFAULT: u32 = 0x0002;
-        const SND_LOOP: u32 = 0x0008;
-        if let Ok(mut current) = CURRENT.lock() {
-            stop_locked();
-            *current = wav;
-            unsafe {
-                PlaySoundW(
-                    current.as_ptr(),
-                    std::ptr::null_mut(),
-                    SND_ASYNC | SND_MEMORY | SND_NODEFAULT | SND_LOOP,
-                );
-            }
-        }
+        let _ = sender().send(Cmd::Ambient(wav));
     }
 
     pub fn stop() {
-        if let Ok(_guard) = CURRENT.lock() {
-            stop_locked();
-        }
+        let _ = sender().send(Cmd::Stop);
     }
 }
 
