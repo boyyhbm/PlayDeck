@@ -144,10 +144,19 @@ impl PlayDeck {
         if !game.trusted {
             self.lib.mark_trusted(game_id);
         }
+        self.pending_launch_cause = "диалог подтверждения запуска";
         self.launch_game(&game);
     }
 
     fn launch_game(&mut self, game: &Game) {
+        // Каждый запуск в лог с причиной: какое событие его
+        // вызвало. Повторные запуски подряд при лагах должны
+        // быть видны и объяснимы по playdeck.log.
+        crate::log::info(format!(
+            "запуск игры «{}» ({}), причина: {}",
+            game.title, game.id, self.pending_launch_cause
+        ));
+        self.pending_launch_cause = "ui";
         let now_ms = self.started.elapsed().as_millis() as u64;
         if let Err(msg) = self.launch_guard.try_acquire(&game.id, now_ms) {
             // Двойной запуск: человеческий локализованный тост,
@@ -255,6 +264,9 @@ impl PlayDeck {
                     "PlayDeck".into(),
                 );
                 self.lib.mark_launched(&game.id);
+                // Защёлка: Confirm не сработает повторно, пока
+                // кнопку/Enter полностью не отпустят.
+                self.confirm_launch_latched = true;
                 self.restore_selection(Some(game.id.clone()));
                 self.feedback(UiSound::Launch);
                 // «Кнопка PS» вооружается от факта запуска, а не
@@ -262,11 +274,24 @@ impl PlayDeck {
                 // отдать процесс наблюдателю (другой exe), и
                 // раньше возврат молча не работал. Pid при
                 // срабатывании ищем ещё раз по target.
-                self.home_armed_game =
-                    Some((game.id.clone(), game.title.clone(), process_target.clone()));
+                // Вооружаем только отслеживаемые игры: браузерная
+                // игра или игра без цели процесса не создаёт
+                // наблюдателя, и вооружение висело бы навсегда
+                // (фоновый опрос + ложное running-состояние).
+                let trackable = game.source != Source::Browser
+                    && (self.child_watcher.is_watching(&game.id)
+                        || self.detached_watcher.is_watching(&game.id)
+                        || process_target.is_some());
+                self.home_armed_game = trackable
+                    .then(|| (game.id.clone(), game.title.clone(), process_target.clone()));
                 crate::log::info(format!(
-                    "кнопка PS: игра «{}» запущена из PlayDeck, возврат будет вооружён",
-                    game.title
+                    "кнопка PS: игра «{}» запущена из PlayDeck, возврат {}",
+                    game.title,
+                    if trackable {
+                        "будет вооружён"
+                    } else {
+                        "не вооружается (игра не отслеживается)"
+                    }
                 ));
                 if self.lib.settings().home_button {
                     // Подсказка называет реальные кнопки этого
@@ -301,7 +326,7 @@ impl PlayDeck {
     /// Опрос наблюдателей запущенных игр (несколько одновременно):
     /// завершение засчитывает время профилю запустившего, даже
     /// если активный профиль уже сменился.
-    pub(super) fn poll_watchers(&mut self) {
+    pub(super) fn poll_watchers(&mut self, ctx: &egui::Context, focused: bool) {
         let now = Instant::now();
         let mut events = self.child_watcher.poll(now);
         if !self.detached_watcher.is_empty() {
@@ -378,13 +403,42 @@ impl PlayDeck {
                     crate::log::info(format!(
                         "игра {title} завершена, засчитано {secs} с времени в игре"
                     ));
+                    // Игра завершилась любым способом (вручную,
+                    // краш, кнопка PS): PlayDeck обязан вернуться
+                    // в активный режим. Раньше окно могло остаться
+                    // без фокуса, и repaint навсегда уходил в
+                    // троттлинг 500 мс (~2-3 fps). Если других игр
+                    // не осталось и фокуса нет — поднимаем окно в
+                    // fullscreen и включаем watchdog фокуса.
+                    if !self.any_game_running() && !focused {
+                        self.return_focus_pending_since = Some(Instant::now());
+                        self.last_focus_reclaim = Some(Instant::now());
+                        crate::log::info(
+                            "окно: игра завершена, возвращаем PlayDeck на передний план",
+                        );
+                        self.bring_to_front(ctx);
+                    }
+                    ctx.request_repaint();
                 }
                 crate::proc_watch::WatchEvent::NotFound { game_id, title, .. } => {
+                    // Процесс не нашёлся за таймаут: вооружение
+                    // кнопки PS снимаем, иначе home_armed_game
+                    // висел навсегда (фоновый опрос геймпада и
+                    // ложное «игра запущена»). Закрывать всё равно
+                    // нечего — pid неизвестен.
+                    if self
+                        .home_armed_game
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == game_id)
+                    {
+                        self.home_armed_game = None;
+                    }
                     crate::log::warn(format!(
                         "процесс игры {title} не найден, время в игре не засчитается; \
-                         возврат из игры остаётся вооружён, pid поищем при срабатывании"
+                         возврат из игры снят с вооружения"
                     ));
                     self.launch_guard.mark_finished(&game_id);
+                    ctx.request_repaint();
                 }
             }
         }
