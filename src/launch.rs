@@ -24,6 +24,11 @@ pub struct LaunchGuard {
     last_launch_ms: HashMap<String, u64>,
     /// Игры с живым дочерним процессом.
     running: std::collections::HashSet<String>,
+    /// Момент последнего запуска ЛЮБОЙ игры: защита глобальная,
+    /// а не только от той же игры. Залипший/повторный Confirm при
+    /// листании открывал игры подряд — каждая следующая была
+    /// «другой» и per-game кулдаун её не останавливал.
+    last_any_launch_ms: Option<u64>,
 }
 
 /// Сколько миллисекунд после запуска той же игры повторный запуск
@@ -40,12 +45,26 @@ impl LaunchGuard {
         if self.running.contains(game_id) {
             return Err("err_already_running".into());
         }
+        // Пока какая-то игра запущена, другую не запускаем:
+        // приставка играет в одну игру, а повторный Confirm при
+        // листании не должен открывать библиотеку подряд.
+        if !self.running.is_empty() {
+            return Err("err_already_running".into());
+        }
         if let Some(&last) = self.last_launch_ms.get(game_id) {
             if now_ms.saturating_sub(last) < RELAUNCH_COOLDOWN_MS {
                 return Err("err_already_launching".into());
             }
         }
+        // Глобальный кулдаун: detached-игра (Steam/браузер) ещё
+        // не помечена running, а Confirm уже может повториться.
+        if let Some(last) = self.last_any_launch_ms {
+            if now_ms.saturating_sub(last) < RELAUNCH_COOLDOWN_MS {
+                return Err("err_already_launching".into());
+            }
+        }
         self.last_launch_ms.insert(game_id.to_string(), now_ms);
+        self.last_any_launch_ms = Some(now_ms);
         Ok(())
     }
 
@@ -55,8 +74,12 @@ impl LaunchGuard {
 
     pub fn mark_finished(&mut self, game_id: &str) {
         self.running.remove(game_id);
-        // После честного завершения кулдаун не нужен.
+        // После честного завершения кулдаун не нужен — ни для
+        // этой игры, ни глобальный: можно запускать следующую.
         self.last_launch_ms.remove(game_id);
+        if self.running.is_empty() {
+            self.last_any_launch_ms = None;
+        }
     }
 }
 
@@ -379,8 +402,9 @@ mod tests {
         assert!(guard.try_acquire("steam:570", 1_000).is_ok());
         // Повторный запуск в кулдауне — отказ.
         assert!(guard.try_acquire("steam:570", 1_500).is_err());
-        // Другая игра запускается свободно.
-        assert!(guard.try_acquire("steam:730", 1_500).is_ok());
+        // Другая игра сразу следом — тоже отказ: защита
+        // глобальная, залипший Confirm не открывает игры подряд.
+        assert!(guard.try_acquire("steam:730", 1_500).is_err());
         // После кулдауна снова можно.
         assert!(guard
             .try_acquire("steam:570", 1_000 + RELAUNCH_COOLDOWN_MS)
@@ -388,6 +412,8 @@ mod tests {
         // Живой процесс блокирует запуск до завершения.
         guard.mark_running("local:/games/a.exe");
         assert!(guard.try_acquire("local:/games/a.exe", 999_999).is_err());
+        // Пока игра запущена, другая тоже не запустится.
+        assert!(guard.try_acquire("steam:730", 999_999).is_err());
         guard.mark_finished("local:/games/a.exe");
         assert!(guard.try_acquire("local:/games/a.exe", 999_999).is_ok());
     }
