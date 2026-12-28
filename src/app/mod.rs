@@ -726,6 +726,17 @@ pub struct PlayDeck {
     repaint_floor: bool,
     /// Сколько кадров подряд пришло быстрее 2.6 мс.
     fast_frames: u32,
+    /// Текущий режим repaint: переходы пишутся в лог, режим
+    /// виден в диагностике. После игры интерфейс обязан
+    /// вернуться в Active (vsync), а не остаться в троттлинге.
+    repaint_mode: RepaintMode,
+    /// Игра только что завершилась, а окно ещё не в фокусе:
+    /// watchdog возвращает foreground/fullscreen, пока фокус
+    /// не вернётся (или не пройдёт окно попыток).
+    return_focus_pending_since: Option<Instant>,
+    /// Последняя попытка вернуть фокус после игры (троттлинг
+    /// попыток, чтобы не дёргать ОС каждый кадр).
+    last_focus_reclaim: Option<Instant>,
     /// Dev-замеры: кольцо perf сброшено после прогрева.
     #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     perf_warmed: bool,
@@ -786,6 +797,13 @@ pub struct PlayDeck {
     prev_pad_pressed: HashSet<Button>,
     /// Последнее нажатие Confirm (двойное нажатие вместо удержания).
     last_confirm_press: Option<Instant>,
+    /// Защёлка запуска: после запуска игры Confirm игнорируется,
+    /// пока кнопку/Enter полностью не отпустят. Залипшее или
+    /// повторное срабатывание Confirm при лагах открывало игры
+    /// подряд при листании.
+    confirm_launch_latched: bool,
+    /// Причина следующего запуска для лога (какое событие).
+    pending_launch_cause: &'static str,
     /// Первое нажатие подтверждения удаления в режиме "double".
     uninstall_confirm_armed: Option<Instant>,
     /// Ревизия библиотеки для кэшей поиска/«Всех игр».
@@ -877,6 +895,7 @@ mod util;
 use dialogs::draw_power_glyph;
 use draw::widgets::*;
 use hover::MouseTracker;
+use nav::RepaintMode;
 use services::{
     ArtEvent, ArtService, LibraryService, LoadedBackdrop, ScanService, SelfUpdateState,
     UpdateService,
