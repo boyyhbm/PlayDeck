@@ -140,6 +140,7 @@ impl PlayDeck {
             home_watcher: HomeWatcher::new(),
             home_armed_game: None,
             home_close_rx: None,
+            pending_return_restore: None,
             launch_guard: LaunchGuard::new(),
             started: Instant::now(),
             last_input: Instant::now(),

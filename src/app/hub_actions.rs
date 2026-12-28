@@ -465,8 +465,9 @@ impl PlayDeck {
             }
             ConfirmAction::Power(action) => self.execute_power_action(action, ctx),
             ConfirmAction::CloseGame { pid, title, .. } => {
-                self.bring_to_front(ctx);
-                self.close_running_game(pid, title);
+                // Диалог уже вывел PlayDeck вперёд; fullscreen
+                // и foreground восстановит исход закрытия.
+                self.close_running_game(ctx, pid, title);
             }
             ConfirmAction::DeleteApp(id) => {
                 self.lib.library_mut().games.retain(|g| g.id != id);
